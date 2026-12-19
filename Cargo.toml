@@ -1,0 +1,56 @@
+[package]
+name = "imgview"
+version = "0.1.0"
+edition = "2024"
+description = "Ultra-fast, lightweight Windows 11 image viewer with JPEG XL and metadata rating support"
+
+[dependencies]
+image = { version = "0.25", default-features = false, features = [
+    "bmp",
+    "gif",
+    "ico",
+    "jpeg",
+    "png",
+    "qoi",
+    "tga",
+    "tiff",
+    "webp",
+] }
+jxl-oxide = "0.12"
+kamadak-exif = "0.6"
+qcms = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+windows-numerics = "0.1"
+
+[dependencies.windows]
+version = "0.60"
+features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_DirectWrite",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Imaging",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_UI_Controls",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
