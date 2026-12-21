@@ -50,6 +50,10 @@ const ID_SETTINGS: usize = 1016;
 const ID_EXPORT: usize = 1017;
 const ID_IMPORT: usize = 1018;
 const ID_CLOSE: usize = 1019;
+const ID_ACCEPT: usize = 1020;
+const ID_REJECT: usize = 1021;
+const ID_CLEAR_RATING: usize = 1022;
+const ID_UNDO_META: usize = 1023;
 
 fn fmt_menu_label(config: &AppConfig, text: &str, action: Option<Action>) -> Vec<u16> {
     let full = match action.and_then(|a| config.keybinds.get(&a)) {
@@ -67,6 +71,9 @@ pub struct ContextMenuFlags {
     pub gallery_visible: bool,
     pub toolbar_visible: bool,
     pub checkerboard: bool,
+    pub rating: u8,
+    pub pick_label: u8,
+    pub can_undo_meta: bool,
 }
 
 /// Displays the native Windows 11 RMB context menu at screen coordinates `(screen_x, screen_y)`.
@@ -122,6 +129,35 @@ pub fn show_canvas_context_menu(
             Some(Action::ToggleCheckerboard),
             flags.checkerboard,
             true,
+        );
+        sep();
+        add(
+            ID_ACCEPT,
+            "Accept (Pick)",
+            Some(Action::ToggleAccept),
+            flags.pick_label == 3,
+            flags.has_image,
+        );
+        add(
+            ID_REJECT,
+            "Reject",
+            Some(Action::ToggleReject),
+            flags.pick_label == 1,
+            flags.has_image,
+        );
+        add(
+            ID_CLEAR_RATING,
+            "Clear Star Rating",
+            Some(Action::ClearRating),
+            false,
+            flags.has_image && flags.rating > 0,
+        );
+        add(
+            ID_UNDO_META,
+            "Undo Rating / Flag",
+            Some(Action::UndoMetadata),
+            false,
+            flags.has_image && flags.can_undo_meta,
         );
         sep();
         add(ID_REVEAL, "Reveal in File Manager", Some(Action::RevealInExplorer), false, flags.has_image);
@@ -212,6 +248,10 @@ fn decode_menu_cmd(id: usize) -> Option<MenuCommand> {
         ID_EXPORT => Some(MenuCommand::ExportConfig),
         ID_IMPORT => Some(MenuCommand::ImportConfig),
         ID_CLOSE => Some(MenuCommand::Action(Action::CloseWindow)),
+        ID_ACCEPT => Some(MenuCommand::Action(Action::ToggleAccept)),
+        ID_REJECT => Some(MenuCommand::Action(Action::ToggleReject)),
+        ID_CLEAR_RATING => Some(MenuCommand::Action(Action::ClearRating)),
+        ID_UNDO_META => Some(MenuCommand::Action(Action::UndoMetadata)),
         _ => None,
     }
 }

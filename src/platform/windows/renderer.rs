@@ -5,7 +5,8 @@ use crate::core::decode::ImageMeta;
 use crate::core::thumbnails::DecodedThumbnail;
 use crate::platform::windows::ui::{
     compute_settings_layout, ordered_titlebar_fields, DipRect, GalleryState, SettingsState,
-    SettingsTab, ToolbarIcon, ToolbarLayout, GALLERY_HEIGHT_DIP, SEPARATORS, TOOLBAR_HEIGHT_DIP,
+    SettingsTab, ToolbarIcon, ToolbarLayout, TooltipState, GALLERY_HEIGHT_DIP, SEPARATORS,
+    TOOLBAR_HEIGHT_DIP,
 };
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -120,6 +121,7 @@ pub struct RenderFrameParams<'a> {
     pub gallery_state: &'a GalleryState,
     pub settings: &'a SettingsState,
     pub toast_message: Option<&'a str>,
+    pub tooltip: Option<&'a TooltipState>,
     pub interactive_motion: bool,
     pub status_hint: Option<&'a str>,
     pub suppress_empty_prompt: bool,
@@ -775,7 +777,12 @@ impl D2DRenderer {
         }
         let show_empty_text =
             self.current_image.is_none() && (p.status_hint.is_some() || !p.suppress_empty_prompt);
-        if show_empty_text || show_gallery || p.toast_message.is_some() || p.settings.open {
+        if show_empty_text
+            || show_gallery
+            || p.toast_message.is_some()
+            || p.tooltip.is_some()
+            || p.settings.open
+        {
             let _ = self.ensure_text_resources();
         }
 
@@ -889,6 +896,10 @@ impl D2DRenderer {
 
             if p.settings.open {
                 self.draw_settings_modal(client_w_dip, client_h_dip, p.settings, p.config);
+            }
+
+            if let Some(tip) = p.tooltip {
+                self.draw_tooltip(client_w_dip, client_h_dip, tip);
             }
 
             if let Err(err) = ctx.EndDraw(None, None) {
@@ -1101,6 +1112,34 @@ impl D2DRenderer {
             ctx.FillRoundedRectangle(&rr, &self.dev.toast_bg_brush);
             ctx.DrawRoundedRectangle(&rr, &self.dev.border_brush, 1.0, None);
             draw_text(ctx, message, &tr.ui_center, rect, &self.dev.text_brush, true);
+        }
+    }
+
+    unsafe fn draw_tooltip(
+        &self,
+        client_w_dip: f32,
+        client_h_dip: f32,
+        tip: &TooltipState,
+    ) {
+        let Some(tr) = &self.text_res else {
+            return;
+        };
+        let ctx = &self.dev.d2d_context;
+        let w = ((tip.text.chars().count() as f32) * 6.6 + 18.0)
+            .clamp(56.0, (client_w_dip - 16.0).max(56.0));
+        let h = 24.0;
+        let x = (tip.anchor_x_dip - w * 0.5).clamp(8.0, (client_w_dip - w - 8.0).max(8.0));
+        let y = if tip.below {
+            (tip.anchor_y_dip + 6.0).min((client_h_dip - h - 8.0).max(4.0))
+        } else {
+            (tip.anchor_y_dip - h - 6.0).max(4.0)
+        };
+        let rect = DipRect::new(x, y, w, h);
+        let rr = to_rounded(rect, 5.0);
+        unsafe {
+            ctx.FillRoundedRectangle(&rr, &self.dev.toast_bg_brush);
+            ctx.DrawRoundedRectangle(&rr, &self.dev.border_brush, 1.0, None);
+            draw_text(ctx, &tip.text, &tr.small_center, rect, &self.dev.text_brush, true);
         }
     }
 

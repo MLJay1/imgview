@@ -420,6 +420,8 @@ dependencies = [
 name = "imgview"
 version = "0.1.0"
 dependencies = [
+ "brotli-decompressor",
+ "crc32fast",
  "image",
  "jxl-oxide",
  "kamadak-exif",

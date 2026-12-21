@@ -29,10 +29,12 @@ impl FolderIndex {
         })
     }
 
+    #[allow(dead_code)]
     pub fn len(&self) -> usize {
         self.items.len()
     }
 
+    #[allow(dead_code)]
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
     }
@@ -173,5 +175,27 @@ mod tests {
         let mut names = vec!["img10.jpg", "img2.jpg", "img1.jpg", "IMG20.jpg"];
         names.sort_by(|a, b| natural_cmp_fallback(a, b));
         assert_eq!(names, vec!["img1.jpg", "img2.jpg", "img10.jpg", "IMG20.jpg"]);
+    }
+
+    #[test]
+    fn large_2000_item_folder_natural_sort_and_prefetch_are_fast() {
+        let mut items: Vec<PathBuf> = (0..2000)
+            .rev()
+            .map(|i| PathBuf::from(format!("DSC_{i}.JPG")))
+            .collect();
+        items.sort_by(|a, b| {
+            natural_cmp_fallback(
+                &a.file_name().unwrap().to_string_lossy(),
+                &b.file_name().unwrap().to_string_lossy(),
+            )
+        });
+        assert_eq!(items[0], PathBuf::from("DSC_0.JPG"));
+        assert_eq!(items[10], PathBuf::from("DSC_10.JPG"));
+        assert_eq!(items[1999], PathBuf::from("DSC_1999.JPG"));
+
+        let mut idx = FolderIndex::default();
+        idx.set_items(PathBuf::from("."), items, Some(Path::new("DSC_1000.JPG")));
+        assert_eq!(idx.display_position(), Some((1001, 2000)));
+        assert_eq!(idx.prefetch_neighbors(2).len(), 4);
     }
 }

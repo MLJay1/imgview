@@ -39,9 +39,11 @@ pub struct ImageMeta {
     pub base_orientation: ViewTransform,
     /// True if any pixel has alpha < 255 (controls checkerboard & D2D alpha mode).
     pub has_alpha: bool,
+    #[allow(dead_code)]
     pub is_raw: bool,
     pub is_raw_demosaiced: bool,
     pub file_size_bytes: u64,
+    #[allow(dead_code)]
     pub format_name: &'static str,
     pub color_space: String,
     pub date_label: Option<String>,
@@ -946,6 +948,33 @@ mod tests {
             0x00, 0x00, 0x00, 0x0C, 0x4A, 0x58, 0x4C, 0x20, 0x0D, 0x0A, 0x87, 0x0A
         ]));
         assert!(!is_jxl_magic(&[0x89, 0x50, 0x4E, 0x47]));
+    }
+
+    #[test]
+    fn handles_corrupt_and_empty_files_gracefully() {
+        assert!(decode_bytes(&[], 0, Path::new("empty.jpg")).is_err());
+        assert!(decode_bytes(b"not an image at all!", 20, Path::new("corrupt.png")).is_err());
+        assert!(decode_bytes(&[0xFF, 0xD8, 0xFF, 0x00], 4, Path::new("trunc.jpg")).is_err());
+    }
+
+    #[test]
+    fn caps_oversized_20k_image_to_d3d11_texture_limit() {
+        let img = image::RgbImage::from_pixel(20_000, 16, image::Rgb([40, 120, 220]));
+        let mut png_bytes = Vec::new();
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .unwrap();
+
+        let decoded = decode_bytes(&png_bytes, png_bytes.len() as u64, Path::new("wide.png"))
+            .expect("should decode and downscale oversized PNG");
+        assert_eq!(decoded.meta.natural_width, 20_000);
+        assert_eq!(decoded.meta.natural_height, 16);
+        assert!(decoded.meta.texture_width <= MAX_GPU_TEXTURE_DIM);
+        assert!(decoded.meta.texture_height <= MAX_GPU_TEXTURE_DIM);
+        assert_eq!(
+            decoded.bgra.len(),
+            (decoded.meta.texture_width as usize) * (decoded.meta.texture_height as usize) * 4
+        );
     }
 
     #[test]

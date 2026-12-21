@@ -291,6 +291,72 @@ impl GalleryState {
     }
 }
 
+/// Delayed hover tooltip anchored to a toolbar button, gallery card, or settings control.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TooltipState {
+    pub text: String,
+    pub anchor_x_dip: f32,
+    pub anchor_y_dip: f32,
+    /// If true, draws below `anchor_y_dip`; if false, draws above `anchor_y_dip`.
+    pub below: bool,
+}
+
+fn fmt_shortcut(config: &AppConfig, label: &str, action: Option<Action>) -> String {
+    match action.and_then(|a| config.keybinds.get(&a)) {
+        Some(chord) => format!("{label} ({})", chord.display()),
+        None => label.to_string(),
+    }
+}
+
+pub fn toolbar_tooltip(icon: ToolbarIcon, config: &AppConfig) -> String {
+    match icon {
+        ToolbarIcon::Prev => fmt_shortcut(config, "Previous Image", Some(Action::PrevImage)),
+        ToolbarIcon::Next => fmt_shortcut(config, "Next Image", Some(Action::NextImage)),
+        ToolbarIcon::RotateCcw => fmt_shortcut(config, "Rotate Left", Some(Action::RotateCcw)),
+        ToolbarIcon::RotateCw => fmt_shortcut(config, "Rotate Right", Some(Action::RotateCw)),
+        ToolbarIcon::FlipH => fmt_shortcut(config, "Flip Horizontal", Some(Action::FlipHorizontal)),
+        ToolbarIcon::FlipV => fmt_shortcut(config, "Flip Vertical", Some(Action::FlipVertical)),
+        ToolbarIcon::Fit => fmt_shortcut(config, "Fit to Window", Some(Action::ZoomFit)),
+        ToolbarIcon::Zoom100 => fmt_shortcut(config, "Actual Size 100%", Some(Action::Zoom100)),
+        ToolbarIcon::Checkerboard => {
+            fmt_shortcut(config, "Transparency Checkerboard", Some(Action::ToggleCheckerboard))
+        }
+        ToolbarIcon::RawDemosaic => {
+            fmt_shortcut(config, "Direct RAW Demosaic", Some(Action::ToggleRawDemosaic))
+        }
+        ToolbarIcon::Gallery => fmt_shortcut(config, "Gallery Strip", Some(Action::ToggleGallery)),
+        ToolbarIcon::Reveal => {
+            fmt_shortcut(config, "Reveal in File Manager", Some(Action::RevealInExplorer))
+        }
+        ToolbarIcon::OpenFile => fmt_shortcut(config, "Open File", Some(Action::OpenFile)),
+        ToolbarIcon::Menu => "Menu & Settings".to_string(),
+    }
+}
+
+pub fn settings_tooltip(hit: &SettingsHit) -> Option<&'static str> {
+    match hit {
+        SettingsHit::CloseButton => Some("Close Settings (Esc)"),
+        SettingsHit::ToggleSingleInstance => Some("Open new files in this window instead of spawning a new window"),
+        SettingsHit::ToggleGallery => Some("Show or hide the bottom thumbnail strip"),
+        SettingsHit::ToggleToolbar => Some("Show or hide the top control bar"),
+        SettingsHit::ToggleCheckerboard => Some("Show checkerboard behind transparent images"),
+        SettingsHit::ToggleSidecars => Some("Write .xmp sidecars for RAW and unsupported formats"),
+        SettingsHit::TogglePreserveMtime => Some("Keep original Date Modified when rating or flagging"),
+        SettingsHit::SetFileManager(FileManagerPreference::Auto) => Some("Use RustyFiles if installed, else Windows Explorer"),
+        SettingsHit::SetFileManager(FileManagerPreference::RustyFiles) => Some("Always reveal files in RustyFiles"),
+        SettingsHit::SetFileManager(FileManagerPreference::WindowsExplorer) => Some("Always reveal files in Windows Explorer"),
+        SettingsHit::PickRustyFilesPath => Some("Browse for rustyfiles.exe"),
+        SettingsHit::MoveTitlebarFieldUp(_) => Some("Move column left"),
+        SettingsHit::MoveTitlebarFieldDown(_) => Some("Move column right"),
+        SettingsHit::CaptureKeybind(_) => Some("Click, then press a key combo (Esc cancels)"),
+        SettingsHit::ResetKeybinds => Some("Restore all default keyboard shortcuts"),
+        SettingsHit::ExportConfig => Some("Save all settings and keybinds to a JSON file"),
+        SettingsHit::ImportConfig => Some("Load settings and keybinds from a JSON file"),
+        SettingsHit::ResetAllSettings => Some("Reset all preferences and keybinds to defaults"),
+        _ => None,
+    }
+}
+
 /// Non-blocking subtle bottom toast message.
 #[derive(Debug, Clone)]
 pub struct ToastState {
