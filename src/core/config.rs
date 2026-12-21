@@ -71,6 +71,7 @@ pub enum Action {
     ToggleReject,
     ToggleRawDemosaic,
     ToggleGallery,
+    ToggleCheckerboard,
     RevealInExplorer,
     UndoMetadata,
     OpenFile,
@@ -99,6 +100,7 @@ impl Action {
             Self::ToggleReject => "Reject (DigiKam Reject)",
             Self::ToggleRawDemosaic => "Toggle RAW Direct Demosaic",
             Self::ToggleGallery => "Toggle Gallery Strip",
+            Self::ToggleCheckerboard => "Toggle Transparency Checkerboard",
             Self::RevealInExplorer => "Reveal in File Manager",
             Self::UndoMetadata => "Undo Metadata Edit",
             Self::OpenFile => "Open File",
@@ -108,7 +110,7 @@ impl Action {
     }
 }
 
-/// Portable keybinding representation (modifiers + key name).
+/// Portable keybinding representation (modifiers + normalized key name).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct KeyChord {
     #[serde(default)]
@@ -162,13 +164,28 @@ pub enum FileManagerPreference {
     WindowsExplorer,
 }
 
+pub fn default_rustyfiles_path() -> String {
+    std::env::var_os("LOCALAPPDATA")
+        .map(|base| {
+            PathBuf::from(base)
+                .join("rustyfiles")
+                .join("current")
+                .join("rustyfiles.exe")
+                .to_string_lossy()
+                .into_owned()
+        })
+        .unwrap_or_default()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
     pub single_instance: bool,
     pub gallery_visible: bool,
     pub toolbar_visible: bool,
+    pub checkerboard_transparency: bool,
     pub enable_xmp_sidecars: bool,
+    pub preserve_mtime_on_rate: bool,
     pub file_manager: FileManagerPreference,
     pub rustyfiles_path: String,
     pub titlebar_separator: String,
@@ -182,11 +199,11 @@ impl Default for AppConfig {
             single_instance: false,
             gallery_visible: true,
             toolbar_visible: true,
+            checkerboard_transparency: true,
             enable_xmp_sidecars: false,
+            preserve_mtime_on_rate: true,
             file_manager: FileManagerPreference::Auto,
-            rustyfiles_path: String::from(
-                r"C:\Users\Johann\AppData\Local\rustyfiles\current\rustyfiles.exe",
-            ),
+            rustyfiles_path: default_rustyfiles_path(),
             titlebar_separator: String::from("  |  "),
             titlebar_fields: vec![
                 TitlebarField::Filename,
@@ -225,6 +242,7 @@ pub fn default_keybinds() -> BTreeMap<Action, KeyChord> {
     map.insert(Action::ToggleReject, KeyChord::new("R"));
     map.insert(Action::ToggleRawDemosaic, KeyChord::new("D"));
     map.insert(Action::ToggleGallery, KeyChord::new("G"));
+    map.insert(Action::ToggleCheckerboard, KeyChord::new("B"));
     map.insert(Action::RevealInExplorer, KeyChord::new("L"));
     map.insert(Action::UndoMetadata, KeyChord::ctrl("Z"));
     map.insert(Action::OpenFile, KeyChord::ctrl("O"));
@@ -239,10 +257,14 @@ impl AppConfig {
     }
 
     pub fn action_for_chord(&self, chord: &KeyChord) -> Option<Action> {
-        self.keybinds
-            .iter()
-            .find(|(_, bound)| *bound == chord)
-            .map(|(action, _)| *action)
+        if let Some((action, _)) = self.keybinds.iter().find(|(_, bound)| *bound == chord) {
+            return Some(*action);
+        }
+        // Built-in ergonomic alias: Ctrl+0 always triggers 100% zoom if unbound elsewhere.
+        if chord.ctrl && !chord.shift && !chord.alt && chord.key == "0" {
+            return Some(Action::Zoom100);
+        }
+        None
     }
 
     pub fn default_config_path() -> Option<PathBuf> {
@@ -254,9 +276,11 @@ impl AppConfig {
             return Self::default();
         };
         let mut cfg: Self = serde_json::from_str(&raw).unwrap_or_default();
-        // Ensure any newly introduced actions still receive default bindings.
         for (action, chord) in default_keybinds() {
             cfg.keybinds.entry(action).or_insert(chord);
+        }
+        if cfg.rustyfiles_path.is_empty() {
+            cfg.rustyfiles_path = default_rustyfiles_path();
         }
         cfg
     }
@@ -297,6 +321,13 @@ mod tests {
                 action
             );
         }
+    }
+
+    #[test]
+    fn ctrl_zero_aliases_to_zoom_100() {
+        let cfg = AppConfig::default();
+        assert_eq!(cfg.action_for_chord(&KeyChord::ctrl("0")), Some(Action::Zoom100));
+        assert_eq!(cfg.action_for_chord(&KeyChord::new("Z")), Some(Action::Zoom100));
     }
 
     #[test]
