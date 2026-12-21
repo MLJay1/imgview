@@ -1,9 +1,24 @@
-use crate::core::canvas::{CanvasCamera, ViewTransform};
+use crate::core::cache::{
+    CacheKey, DecodeEvent, DecodeScheduler, DecodedRamCache, DEFAULT_RAM_CACHE_BYTES,
+};
+use crate::core::canvas::{CanvasCamera, ViewTransform, ViewportRect};
 use crate::core::config::{Action, AppConfig, KeyChord, TitlebarField};
-use crate::core::decode::{decode_file, DecodedImage, ImageMeta};
-use crate::platform::windows::renderer::{D2DRenderer, RenderOutcome};
+use crate::core::decode::{decode_file, is_raw_extension, DecodeMode, DecodedImage, ImageMeta};
+use crate::core::folder::FolderIndex;
+use crate::core::thumbnails::{DecodedThumbnail, ThumbnailScheduler};
+use crate::platform::windows::folder_watch::{scan_folder_natural, FolderWatcher};
+use crate::platform::windows::menu::{
+    copy_path_to_clipboard, export_config_dialog, import_config_dialog, open_image_dialog,
+    pick_executable_dialog, show_canvas_context_menu, show_hamburger_menu, ContextMenuFlags,
+    MenuCommand,
+};
+use crate::platform::windows::renderer::{D2DRenderer, RenderFrameParams, RenderOutcome};
+use crate::platform::windows::ui::{
+    compute_settings_layout, compute_toolbar_layout, hit_test_settings, GalleryState, SettingsHit,
+    SettingsState, ToastState, ToolbarIcon, ToolbarLayout, GALLERY_HEIGHT_DIP, TOOLBAR_HEIGHT_DIP,
+};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
@@ -12,11 +27,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
-use windows::Win32::Graphics::Gdi::{InvalidateRect, ScreenToClient, ValidateRect};
-use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
-    COINIT_APARTMENTTHREADED,
-};
+use windows::Win32::Graphics::Gdi::{ClientToScreen, InvalidateRect, ScreenToClient, ValidateRect};
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -24,31 +36,33 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_MENU, VK_RMENU, VK_SHIFT,
 };
-use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
-use windows::Win32::UI::Shell::{
-    DragAcceptFiles, DragFinish, DragQueryFileW, FileOpenDialog, IFileOpenDialog, FOS_FILEMUSTEXIST,
-    FOS_FORCEFILESYSTEM, HDROP, SIGDN_FILESYSPATH,
-};
+use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, GetWindowLongPtrW,
     KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW, SetTimer,
     SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, CW_USEDEFAULT,
     GWLP_USERDATA, IDC_ARROW, MSG, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOW, WM_APP,
     WM_CAPTURECHANGED, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_SIZE,
-    WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT,
+    WM_RBUTTONUP, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW, WS_EX_APPWINDOW,
+    WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{w, PCWSTR};
 
-const WM_APP_DECODED: u32 = WM_APP + 1;
+const WM_APP_DECODE_EVENT: u32 = WM_APP + 1;
+const WM_APP_FOLDER_SCANNED: u32 = WM_APP + 2;
+const WM_APP_FOLDER_DIRTY: u32 = WM_APP + 3;
+const WM_APP_THUMB_READY: u32 = WM_APP + 4;
 const TIMER_SETTLE_HQ: usize = 1;
+const TIMER_TOAST_EXPIRE: usize = 2;
 const SETTLE_HQ_DELAY_MS: u32 = 80;
+const TOAST_DURATION_MS: u32 = 2450;
 const TITLEBAR_THROTTLE_MS: u64 = 50;
+const PREFETCH_RADIUS: usize = 2;
 
-struct DecodeResultMsg {
-    path: PathBuf,
-    generation: u64,
-    result: Result<DecodedImage, String>,
+struct FolderScanMsg {
+    folder: PathBuf,
+    items: Vec<PathBuf>,
 }
 
 /// Zero-bridge-thread handoff for the initial CLI image decoded in parallel with window creation.
@@ -59,7 +73,7 @@ pub struct EarlyDecodeHandle {
 
 enum EarlyDelivery {
     Pending,
-    Finished(Result<DecodedImage, String>),
+    Finished(Result<Arc<DecodedImage>, String>),
     Bound {
         hwnd_raw: isize,
         alive: Arc<AtomicBool>,
@@ -74,7 +88,7 @@ pub fn start_early_decode(path: PathBuf) -> EarlyDecodeHandle {
     let path_bg = path.clone();
 
     std::thread::spawn(move || {
-        let result = decode_file(&path_bg);
+        let result = decode_file(&path_bg).map(Arc::new);
         let mut guard = state_bg.lock().unwrap();
         match &*guard {
             EarlyDelivery::Bound {
@@ -86,7 +100,16 @@ pub fn start_early_decode(path: PathBuf) -> EarlyDecodeHandle {
                 let alive_clone = Arc::clone(alive);
                 let gen_id = *generation;
                 drop(guard);
-                post_decode_result(target_raw, &alive_clone, path_bg, gen_id, result);
+                post_decode_event(
+                    target_raw,
+                    &alive_clone,
+                    DecodeEvent {
+                        key: CacheKey::new(path_bg, DecodeMode::FastPreview),
+                        generation: gen_id,
+                        is_target: true,
+                        result,
+                    },
+                );
             }
             _ => {
                 *guard = EarlyDelivery::Finished(result);
@@ -97,39 +120,98 @@ pub fn start_early_decode(path: PathBuf) -> EarlyDecodeHandle {
     EarlyDecodeHandle { path, state }
 }
 
-fn post_decode_result(
-    hwnd_raw: isize,
-    alive: &AtomicBool,
-    path: PathBuf,
-    generation: u64,
-    result: Result<DecodedImage, String>,
-) {
+fn post_decode_event(hwnd_raw: isize, alive: &AtomicBool, event: DecodeEvent) {
     if !alive.load(Ordering::Acquire) {
         return;
     }
-    let payload = Box::new(DecodeResultMsg {
-        path,
-        generation,
-        result,
-    });
-    let ptr = Box::into_raw(payload);
+    let ptr = Box::into_raw(Box::new(event));
     unsafe {
         let target = HWND(hwnd_raw as *mut std::ffi::c_void);
-        if PostMessageW(Some(target), WM_APP_DECODED, WPARAM(0), LPARAM(ptr as isize)).is_err() {
+        if PostMessageW(
+            Some(target),
+            WM_APP_DECODE_EVENT,
+            WPARAM(0),
+            LPARAM(ptr as isize),
+        )
+        .is_err()
+        {
             drop(Box::from_raw(ptr));
         }
     }
 }
 
+fn post_thumb_ready(hwnd_raw: isize, alive: &AtomicBool, thumb: DecodedThumbnail) {
+    if !alive.load(Ordering::Acquire) {
+        return;
+    }
+    let ptr = Box::into_raw(Box::new(thumb));
+    unsafe {
+        let target = HWND(hwnd_raw as *mut std::ffi::c_void);
+        if PostMessageW(
+            Some(target),
+            WM_APP_THUMB_READY,
+            WPARAM(0),
+            LPARAM(ptr as isize),
+        )
+        .is_err()
+        {
+            drop(Box::from_raw(ptr));
+        }
+    }
+}
+
+fn spawn_folder_scan(hwnd: HWND, alive: Arc<AtomicBool>, folder: PathBuf) {
+    let hwnd_raw = hwnd.0 as isize;
+    std::thread::spawn(move || {
+        let items = scan_folder_natural(&folder);
+        if !alive.load(Ordering::Acquire) {
+            return;
+        }
+        let ptr = Box::into_raw(Box::new(FolderScanMsg { folder, items }));
+        unsafe {
+            let target = HWND(hwnd_raw as *mut std::ffi::c_void);
+            if PostMessageW(
+                Some(target),
+                WM_APP_FOLDER_SCANNED,
+                WPARAM(0),
+                LPARAM(ptr as isize),
+            )
+            .is_err()
+            {
+                drop(Box::from_raw(ptr));
+            }
+        }
+    });
+}
+
 /// Deferred Win32 side effects executed AFTER dropping `RefCell<WindowState>` borrow
-/// so synchronous Win32 re-entrancy (`OpenFileDialog`, `DestroyWindow`, `SetWindowPos`, `SetWindowTextW`)
-/// can never alias `&mut WindowState`.
+/// so synchronous Win32 re-entrancy (`OpenFileDialog`, `TrackPopupMenuEx`, `DestroyWindow`,
+/// `SetWindowPos`, `SetWindowTextW`) can never alias `&mut WindowState`.
 enum DeferredOp {
     None,
     SetTitle(String),
     OpenFileDialog,
+    PickRustyFiles,
+    ExportConfig,
+    ImportConfig,
+    ShowContextMenu {
+        screen_x: i32,
+        screen_y: i32,
+        config: AppConfig,
+        flags: ContextMenuFlags,
+    },
+    ShowHamburgerMenu {
+        screen_x: i32,
+        screen_y: i32,
+        config: AppConfig,
+        gallery_visible: bool,
+        toolbar_visible: bool,
+    },
     DestroyWindow,
-    ApplyDpiRect { rect: RECT, title: Option<String> },
+    ApplyDpiRect {
+        rect: RECT,
+        title: Option<String>,
+    },
     CaptureMouse,
     ReleaseMouse,
 }
@@ -138,14 +220,28 @@ struct WindowState {
     hwnd: HWND,
     alive: Arc<AtomicBool>,
     renderer: D2DRenderer,
+    scheduler: DecodeScheduler,
+    thumb_scheduler: ThumbnailScheduler,
+    ram_cache: DecodedRamCache,
+    folder_index: FolderIndex,
+    folder_watcher: Option<FolderWatcher>,
     config: AppConfig,
     camera: CanvasCamera,
     current_path: Option<PathBuf>,
     current_meta: Option<ImageMeta>,
+    /// Per-image view-only rotations & flips remembered within this window instance.
     user_transforms: HashMap<PathBuf, ViewTransform>,
+    /// Per-image RAW direct demosaic toggles remembered within this window instance.
+    raw_demosaic_toggled: HashSet<PathBuf>,
+    /// True while an async `D` RAW demosaic is actively running for the current image.
+    demosaicing_current: bool,
     decode_generation: u64,
     loading_initial: bool,
     status_hint: Option<String>,
+    hovered_toolbar: Option<ToolbarIcon>,
+    gallery_state: GalleryState,
+    settings: SettingsState,
+    toast: Option<ToastState>,
     dragging: bool,
     interactive_motion: bool,
     last_mouse_px: (i32, i32),
@@ -155,6 +251,80 @@ struct WindowState {
 }
 
 impl WindowState {
+    fn is_gallery_shown(&self) -> bool {
+        self.config.gallery_visible && !self.folder_index.items.is_empty()
+    }
+
+    fn viewport_px(&self) -> ViewportRect {
+        self.renderer
+            .canvas_viewport_px(self.config.toolbar_visible, self.is_gallery_shown())
+    }
+
+    fn px_to_dip(&self, x_px: i32, y_px: i32) -> (f32, f32) {
+        let scale = 96.0 / self.dpi.max(1.0);
+        (x_px as f32 * scale, y_px as f32 * scale)
+    }
+
+    fn current_is_raw(&self) -> bool {
+        self.current_path
+            .as_deref()
+            .is_some_and(is_raw_extension)
+    }
+
+    fn current_raw_demosaiced(&self) -> bool {
+        self.current_path
+            .as_ref()
+            .is_some_and(|p| self.raw_demosaic_toggled.contains(p))
+    }
+
+    fn toolbar_layout(&self) -> ToolbarLayout {
+        let (client_w_dip, _) = self.renderer.client_size_dip();
+        let zoom_100 = !self.camera.fit_mode && (self.camera.zoom - 1.0).abs() < 0.005;
+        compute_toolbar_layout(
+            client_w_dip,
+            self.camera.fit_mode,
+            zoom_100,
+            self.config.checkerboard_transparency,
+            self.current_is_raw(),
+            self.current_raw_demosaiced(),
+            self.config.gallery_visible,
+        )
+    }
+
+    fn save_config(&self) {
+        if let Some(path) = AppConfig::default_config_path() {
+            let _ = self.config.save_to_path(&path);
+        }
+    }
+
+    fn show_toast(&mut self, msg: impl Into<String>) {
+        self.toast = Some(ToastState::show(msg));
+        unsafe {
+            let _ = SetTimer(Some(self.hwnd), TIMER_TOAST_EXPIRE, TOAST_DURATION_MS, None);
+        }
+        self.invalidate();
+    }
+
+    fn active_toast_text(&self) -> Option<&str> {
+        self.toast
+            .as_ref()
+            .filter(|t| t.is_active())
+            .map(|t| t.message.as_str())
+    }
+
+    fn decode_mode_for(&self, path: &Path) -> DecodeMode {
+        if is_raw_extension(path) && self.raw_demosaic_toggled.contains(path) {
+            DecodeMode::RawDemosaic
+        } else {
+            DecodeMode::FastPreview
+        }
+    }
+
+    fn current_cache_key(&self) -> Option<CacheKey> {
+        let p = self.current_path.as_ref()?;
+        Some(CacheKey::new(p.clone(), self.decode_mode_for(p)))
+    }
+
     fn user_transform(&self) -> ViewTransform {
         self.current_path
             .as_ref()
@@ -179,13 +349,18 @@ impl WindowState {
     }
 
     fn format_current_title(&self) -> String {
-        format_titlebar(
+        let mut title = format_titlebar(
             &self.config,
             self.current_path.as_deref(),
+            self.folder_index.display_position(),
             self.current_meta.as_ref(),
             self.combined_transform(),
             self.camera.zoom,
-        )
+        );
+        if self.demosaicing_current {
+            title.push_str("  —  Demosaicing RAW…");
+        }
+        title
     }
 
     fn invalidate(&self) {
@@ -201,30 +376,228 @@ impl WindowState {
         }
     }
 
-    fn apply_decoded(&mut self, path: PathBuf, result: Result<DecodedImage, String>) -> String {
+    fn refit_if_needed(&mut self) {
+        if self.camera.fit_mode
+            && let Some((ew, eh)) = self.effective_texture_size()
+        {
+            let vp = self.viewport_px();
+            self.camera.fit_to_viewport(ew, eh, vp);
+        }
+    }
+
+    fn request_visible_thumbnails(&self) {
+        if !self.is_gallery_shown() {
+            return;
+        }
+        let (client_w_dip, client_h_dip) = self.renderer.client_size_dip();
+        let count = self.folder_index.items.len();
+        let visible = self
+            .gallery_state
+            .visible_items(count, client_w_dip, client_h_dip);
+        if visible.is_empty() {
+            return;
+        }
+        let first = visible.first().map_or(0, |v| v.index);
+        let last = visible.last().map_or(0, |v| v.index);
+        let start = first.saturating_sub(12);
+        let end = (last + 13).min(count);
+
+        // Prioritize currently visible cards first, then the surrounding ±12 buffer.
+        let mut wanted = Vec::with_capacity(end.saturating_sub(start));
+        for item in &visible {
+            let p = &self.folder_index.items[item.index];
+            if !self.renderer.has_thumbnail(p) {
+                wanted.push(p.clone());
+            }
+        }
+        for idx in start..end {
+            if idx >= first && idx <= last {
+                continue;
+            }
+            let p = &self.folder_index.items[idx];
+            if !self.renderer.has_thumbnail(p) {
+                wanted.push(p.clone());
+            }
+        }
+        if !wanted.is_empty() {
+            self.thumb_scheduler.request_visible(wanted);
+        }
+    }
+
+    fn sync_gallery_to_active(&mut self) {
+        if let Some(active) = self.folder_index.current_index {
+            let (client_w_dip, _) = self.renderer.client_size_dip();
+            self.gallery_state
+                .ensure_visible(active, self.folder_index.items.len(), client_w_dip);
+            self.request_visible_thumbnails();
+        }
+    }
+
+    fn ensure_folder_loaded(&mut self, path: &Path) {
+        let Some(parent) = path.parent().map(Path::to_path_buf) else {
+            return;
+        };
+        if self.folder_index.folder.as_ref() == Some(&parent) {
+            self.folder_index.set_active_path(path);
+            self.sync_gallery_to_active();
+            return;
+        }
+        self.folder_index.folder = Some(parent.clone());
+        self.folder_index.items.clear();
+        self.folder_index.current_index = None;
+        self.gallery_state.scroll_x_dip = 0.0;
+        self.gallery_state.hovered_index = None;
+        spawn_folder_scan(self.hwnd, Arc::clone(&self.alive), parent.clone());
+
+        let hwnd_raw = self.hwnd.0 as isize;
+        let alive_w = Arc::clone(&self.alive);
+        self.folder_watcher = FolderWatcher::start(parent, move || {
+            if alive_w.load(Ordering::Acquire) {
+                unsafe {
+                    let target = HWND(hwnd_raw as *mut std::ffi::c_void);
+                    let _ = PostMessageW(Some(target), WM_APP_FOLDER_DIRTY, WPARAM(0), LPARAM(0));
+                }
+            }
+        });
+    }
+
+    fn schedule_neighbor_prefetch(&mut self) {
+        let neighbors = self.folder_index.prefetch_neighbors(PREFETCH_RADIUS);
+        let mut to_decode = Vec::new();
+        for (idx, path) in neighbors.into_iter().enumerate() {
+            let mode = self.decode_mode_for(&path);
+            let key = CacheKey::new(path, mode);
+            if idx < 2 && !self.renderer.has_vram_cached(&key) {
+                if let Some(decoded) = self.ram_cache.get(&key) {
+                    let _ = self.renderer.upload_and_cache(
+                        key.clone(),
+                        decoded.meta.clone(),
+                        &decoded.bgra,
+                        false,
+                    );
+                    continue;
+                }
+            }
+            if !self.renderer.has_vram_cached(&key) && !self.ram_cache.contains(&key) {
+                to_decode.push(key);
+            }
+        }
+        if !to_decode.is_empty() {
+            self.scheduler
+                .schedule_prefetch(to_decode, self.decode_generation);
+        }
+    }
+
+    /// Switches to `path` using the fastest available tier:
+    /// 1. **VRAM GPU Cache HIT** (`< 0.5 ms` — zero decode, zero upload!)
+    /// 2. **RAM Decoded Cache HIT** (`~3–10 ms` — zero disk/decode, direct GPU upload!)
+    /// 3. **Dedicated Priority-0 Worker** (async decode, never blocked behind prefetches!)
+    fn open_path(&mut self, path: PathBuf, preserve_camera_for_same_path: bool) -> String {
+        self.decode_generation = self.decode_generation.wrapping_add(1);
+        let generation = self.decode_generation;
+        self.scheduler.set_generation(generation);
+
+        let mode = self.decode_mode_for(&path);
+        let key = CacheKey::new(path.clone(), mode);
+        let prev_effective_w = if preserve_camera_for_same_path {
+            self.effective_texture_size().map(|(w, _)| w)
+        } else {
+            None
+        };
+
+        self.current_path = Some(path.clone());
+        self.ensure_folder_loaded(&path);
+
+        // Tier 1: Instant VRAM hit!
+        if let Some(meta) = self.renderer.activate_vram_cached(&key) {
+            self.loading_initial = false;
+            self.demosaicing_current = false;
+            self.status_hint = None;
+            self.current_meta = Some(meta);
+            self.apply_camera_after_switch(prev_effective_w);
+            self.schedule_neighbor_prefetch();
+            self.invalidate();
+            self.last_titlebar_update = Instant::now();
+            self.titlebar_dirty = false;
+            return self.format_current_title();
+        }
+
+        // Tier 2: RAM cache hit -> direct upload to VRAM!
+        if let Some(decoded) = self.ram_cache.get(&key) {
+            self.demosaicing_current = false;
+            let title = self.finish_target_decoded(key, Ok(decoded), prev_effective_w);
+            self.schedule_neighbor_prefetch();
+            return title;
+        }
+
+        // Tier 3: Async Priority-0 decode on dedicated interactive lane
+        if preserve_camera_for_same_path && mode == DecodeMode::RawDemosaic {
+            self.demosaicing_current = true;
+        } else {
+            self.demosaicing_current = false;
+            self.status_hint = Some(format!(
+                "Loading {}...",
+                path.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.display().to_string())
+            ));
+        }
+        self.scheduler.request_target(key, generation);
+        self.schedule_neighbor_prefetch();
+        self.invalidate();
+        self.format_current_title()
+    }
+
+    fn apply_camera_after_switch(&mut self, prev_effective_w: Option<u32>) {
+        let Some((ew, eh)) = self.effective_texture_size() else {
+            return;
+        };
+        let vp = self.viewport_px();
+        if let Some(old_w) = prev_effective_w
+            && !self.camera.fit_mode
+            && old_w > 0
+            && ew > 0
+        {
+            let ratio = f64::from(old_w) / f64::from(ew);
+            self.camera.zoom =
+                (self.camera.zoom * ratio).clamp(CanvasCamera::MIN_ZOOM, CanvasCamera::MAX_ZOOM);
+            self.camera.center_x /= ratio;
+            self.camera.center_y /= ratio;
+        } else {
+            self.camera.fit_to_viewport(ew, eh, vp);
+        }
+    }
+
+    fn finish_target_decoded(
+        &mut self,
+        key: CacheKey,
+        result: Result<Arc<DecodedImage>, String>,
+        prev_effective_w: Option<u32>,
+    ) -> String {
         self.loading_initial = false;
+        self.demosaicing_current = false;
         match result {
             Ok(decoded) => {
-                let upload_res = self.renderer.upload_image(
-                    decoded.meta.texture_width,
-                    decoded.meta.texture_height,
+                let upload_res = self.renderer.upload_and_cache(
+                    key.clone(),
+                    decoded.meta.clone(),
                     &decoded.bgra,
-                    decoded.meta.has_alpha,
+                    true,
                 );
-                // `decoded.bgra` drops right here after GPU upload — zero duplicate RAM held!
                 match upload_res {
                     Ok(()) => {
-                        self.current_path = Some(path);
-                        self.current_meta = Some(decoded.meta);
+                        self.current_path = Some(key.path.clone());
+                        self.current_meta = Some(decoded.meta.clone());
                         self.status_hint = None;
-                        if let Some((ew, eh)) = self.effective_texture_size() {
-                            let vp = self.renderer.canvas_viewport_px(self.config.toolbar_visible);
-                            self.camera.fit_to_viewport(ew, eh, vp);
+                        if decoded.meta.is_raw_demosaiced {
+                            let pinned = self.current_cache_key();
+                            self.ram_cache.insert(key, decoded, pinned.as_ref());
                         }
+                        self.apply_camera_after_switch(prev_effective_w);
                     }
                     Err(err) => {
                         self.renderer.clear_image();
-                        self.current_path = Some(path);
+                        self.current_path = Some(key.path);
                         self.current_meta = None;
                         self.status_hint = Some(format!("GPU upload failed: {err:?}"));
                     }
@@ -232,36 +605,56 @@ impl WindowState {
             }
             Err(err) => {
                 self.renderer.clear_image();
-                self.current_path = Some(path);
+                self.current_path = Some(key.path);
                 self.current_meta = None;
                 self.status_hint = Some(err);
             }
         }
         self.last_titlebar_update = Instant::now();
         self.titlebar_dirty = false;
+        self.invalidate();
         self.format_current_title()
     }
 
-    fn start_open_path(&mut self, path: PathBuf) -> String {
-        self.decode_generation = self.decode_generation.wrapping_add(1);
-        let generation = self.decode_generation;
-        self.current_path = Some(path.clone());
-        self.status_hint = Some(format!("Loading {}...", path.display()));
-        spawn_decode_job(self.hwnd, Arc::clone(&self.alive), path, generation);
-        self.invalidate();
-        self.format_current_title()
+    fn handle_decode_event(&mut self, event: DecodeEvent) -> Option<String> {
+        if event.is_target {
+            if event.generation != self.decode_generation {
+                return None;
+            }
+            let same_path_toggle = self.current_path.as_ref() == Some(&event.key.path)
+                && self.current_meta.is_some();
+            let prev_w = if same_path_toggle {
+                self.effective_texture_size().map(|(w, _)| w)
+            } else {
+                None
+            };
+            let title = self.finish_target_decoded(event.key, event.result, prev_w);
+            self.schedule_neighbor_prefetch();
+            Some(title)
+        } else {
+            if let Ok(decoded) = event.result {
+                let immediate_neighbors = self.folder_index.prefetch_neighbors(1);
+                let is_immediate = immediate_neighbors.contains(&event.key.path);
+                if is_immediate && !self.renderer.has_vram_cached(&event.key) {
+                    let _ = self.renderer.upload_and_cache(
+                        event.key.clone(),
+                        decoded.meta.clone(),
+                        &decoded.bgra,
+                        false,
+                    );
+                }
+                let pinned = self.current_cache_key();
+                self.ram_cache.insert(event.key, decoded, pinned.as_ref());
+            }
+            None
+        }
     }
 
     fn mutate_user_transform(&mut self, f: impl FnOnce(&mut ViewTransform)) -> Option<String> {
         let path = self.current_path.clone()?;
         let entry = self.user_transforms.entry(path).or_default();
         f(entry);
-        if self.camera.fit_mode
-            && let Some((ew, eh)) = self.effective_texture_size()
-        {
-            let vp = self.renderer.canvas_viewport_px(self.config.toolbar_visible);
-            self.camera.fit_to_viewport(ew, eh, vp);
-        }
+        self.refit_if_needed();
         self.invalidate();
         Some(self.format_current_title())
     }
@@ -272,31 +665,268 @@ impl WindowState {
             .as_ref()
             .map(|m| (m.texture_width, m.texture_height));
         let has_alpha = self.current_meta.as_ref().is_some_and(|m| m.has_alpha);
-        let outcome = self.renderer.render(
-            &self.camera,
-            self.combined_transform(),
+        let toolbar = self.toolbar_layout();
+        let toast_message = self.active_toast_text().map(str::to_string);
+        let params = RenderFrameParams {
+            camera: &self.camera,
+            transform: self.combined_transform(),
             img_tex_size,
-            has_alpha,
-            self.config.checkerboard_transparency,
-            self.config.toolbar_visible,
-            self.interactive_motion,
-            self.status_hint.as_deref(),
-            self.loading_initial,
-        );
+            img_has_alpha: has_alpha,
+            config: &self.config,
+            toolbar: &toolbar,
+            hovered_toolbar: self.hovered_toolbar,
+            gallery_items: &self.folder_index.items,
+            active_folder_index: self.folder_index.current_index,
+            gallery_state: &self.gallery_state,
+            settings: &self.settings,
+            toast_message: toast_message.as_deref(),
+            interactive_motion: self.interactive_motion,
+            status_hint: self.status_hint.as_deref(),
+            suppress_empty_prompt: self.loading_initial,
+        };
+        let outcome = self.renderer.render(&params);
         if let Ok(RenderOutcome::DeviceLost) = outcome {
-            if self.renderer.recreate_device().is_ok()
-                && let Some(path) = self.current_path.clone()
-            {
-                let _ = self.start_open_path(path);
+            if self.renderer.recreate_device().is_ok() {
+                if let Some(path) = self.current_path.clone() {
+                    let _ = self.open_path(path, true);
+                }
+                self.request_visible_thumbnails();
             }
+        }
+    }
+
+    fn handle_toolbar_click(&mut self, icon: ToolbarIcon, btn_right_dip: f32) -> DeferredOp {
+        match icon {
+            ToolbarIcon::Prev => self.handle_action(Action::PrevImage),
+            ToolbarIcon::Next => self.handle_action(Action::NextImage),
+            ToolbarIcon::RotateCcw => self.handle_action(Action::RotateCcw),
+            ToolbarIcon::RotateCw => self.handle_action(Action::RotateCw),
+            ToolbarIcon::FlipH => self.handle_action(Action::FlipHorizontal),
+            ToolbarIcon::FlipV => self.handle_action(Action::FlipVertical),
+            ToolbarIcon::Fit => self.handle_action(Action::ZoomFit),
+            ToolbarIcon::Zoom100 => self.handle_action(Action::Zoom100),
+            ToolbarIcon::Checkerboard => self.handle_action(Action::ToggleCheckerboard),
+            ToolbarIcon::RawDemosaic => self.handle_action(Action::ToggleRawDemosaic),
+            ToolbarIcon::Gallery => self.handle_action(Action::ToggleGallery),
+            ToolbarIcon::Reveal => self.handle_action(Action::RevealInExplorer),
+            ToolbarIcon::OpenFile => DeferredOp::OpenFileDialog,
+            ToolbarIcon::Menu => {
+                let scale = self.dpi / 96.0;
+                let mut pt = POINT {
+                    x: ((btn_right_dip - 160.0).max(0.0) * scale).round() as i32,
+                    y: (TOOLBAR_HEIGHT_DIP * scale).round() as i32,
+                };
+                unsafe {
+                    let _ = ClientToScreen(self.hwnd, &mut pt);
+                }
+                DeferredOp::ShowHamburgerMenu {
+                    screen_x: pt.x,
+                    screen_y: pt.y,
+                    config: self.config.clone(),
+                    gallery_visible: self.config.gallery_visible,
+                    toolbar_visible: self.config.toolbar_visible,
+                }
+            }
+        }
+    }
+
+    fn handle_settings_click(&mut self, x_dip: f32, y_dip: f32) -> DeferredOp {
+        let (client_w_dip, client_h_dip) = self.renderer.client_size_dip();
+        let layout = compute_settings_layout(client_w_dip, client_h_dip, &self.settings, &self.config);
+        let Some(hit) = hit_test_settings(&layout, x_dip, y_dip) else {
+            return DeferredOp::None;
+        };
+
+        // Clicking anything else cancels active keybind capture.
+        if !matches!(hit, SettingsHit::CaptureKeybind(_)) {
+            self.settings.capturing_action = None;
+        }
+
+        match hit {
+            SettingsHit::BackdropClose | SettingsHit::CloseButton => {
+                self.settings.open = false;
+                self.settings.capturing_action = None;
+                self.invalidate();
+                DeferredOp::None
+            }
+            SettingsHit::Tab(tab) => {
+                self.settings.tab = tab;
+                self.settings.scroll_y_dip = 0.0;
+                self.invalidate();
+                DeferredOp::None
+            }
+            SettingsHit::ToggleSingleInstance => {
+                self.config.single_instance = !self.config.single_instance;
+                self.save_config();
+                self.invalidate();
+                DeferredOp::None
+            }
+            SettingsHit::ToggleGallery => {
+                self.config.gallery_visible = !self.config.gallery_visible;
+                self.save_config();
+                self.refit_if_needed();
+                self.sync_gallery_to_active();
+                self.invalidate();
+                DeferredOp::SetTitle(self.format_current_title())
+            }
+            SettingsHit::ToggleToolbar => {
+                self.config.toolbar_visible = !self.config.toolbar_visible;
+                self.save_config();
+                self.refit_if_needed();
+                self.invalidate();
+                DeferredOp::SetTitle(self.format_current_title())
+            }
+            SettingsHit::ToggleCheckerboard => {
+                self.config.checkerboard_transparency = !self.config.checkerboard_transparency;
+                self.save_config();
+                self.invalidate();
+                DeferredOp::None
+            }
+            SettingsHit::ToggleSidecars => {
+                self.config.enable_xmp_sidecars = !self.config.enable_xmp_sidecars;
+                self.save_config();
+                self.invalidate();
+                DeferredOp::None
+            }
+            SettingsHit::TogglePreserveMtime => {
+                self.config.preserve_mtime_on_rate = !self.config.preserve_mtime_on_rate;
+                self.save_config();
+                self.invalidate();
+                DeferredOp::None
+            }
+            SettingsHit::SetFileManager(pref) => {
+                self.config.file_manager = pref;
+                self.save_config();
+                self.invalidate();
+                DeferredOp::None
+            }
+            SettingsHit::PickRustyFilesPath => DeferredOp::PickRustyFiles,
+            SettingsHit::ToggleTitlebarField(field) => {
+                if let Some(pos) = self.config.titlebar_fields.iter().position(|f| *f == field) {
+                    self.config.titlebar_fields.remove(pos);
+                } else {
+                    self.config.titlebar_fields.push(field);
+                }
+                self.save_config();
+                self.invalidate();
+                DeferredOp::SetTitle(self.format_current_title())
+            }
+            SettingsHit::MoveTitlebarFieldUp(field) => {
+                if let Some(pos) = self.config.titlebar_fields.iter().position(|f| *f == field)
+                    && pos > 0
+                {
+                    self.config.titlebar_fields.swap(pos, pos - 1);
+                    self.save_config();
+                    self.invalidate();
+                    return DeferredOp::SetTitle(self.format_current_title());
+                }
+                DeferredOp::None
+            }
+            SettingsHit::MoveTitlebarFieldDown(field) => {
+                if let Some(pos) = self.config.titlebar_fields.iter().position(|f| *f == field)
+                    && pos + 1 < self.config.titlebar_fields.len()
+                {
+                    self.config.titlebar_fields.swap(pos, pos + 1);
+                    self.save_config();
+                    self.invalidate();
+                    return DeferredOp::SetTitle(self.format_current_title());
+                }
+                DeferredOp::None
+            }
+            SettingsHit::SetSeparator(sep) => {
+                self.config.titlebar_separator = sep.to_string();
+                self.save_config();
+                self.invalidate();
+                DeferredOp::SetTitle(self.format_current_title())
+            }
+            SettingsHit::CaptureKeybind(action) => {
+                self.settings.capturing_action = if self.settings.capturing_action == Some(action) {
+                    None
+                } else {
+                    Some(action)
+                };
+                self.invalidate();
+                DeferredOp::None
+            }
+            SettingsHit::ResetKeybinds => {
+                self.config.reset_keybinds();
+                self.save_config();
+                self.show_toast("Keybinds reset to defaults");
+                DeferredOp::None
+            }
+            SettingsHit::ExportConfig => DeferredOp::ExportConfig,
+            SettingsHit::ImportConfig => DeferredOp::ImportConfig,
+            SettingsHit::ResetAllSettings => {
+                self.config = AppConfig::default();
+                self.save_config();
+                self.refit_if_needed();
+                self.sync_gallery_to_active();
+                self.show_toast("All settings reset to defaults");
+                DeferredOp::SetTitle(self.format_current_title())
+            }
+        }
+    }
+
+    fn handle_menu_command(&mut self, cmd: MenuCommand) -> DeferredOp {
+        match cmd {
+            MenuCommand::Action(action) => self.handle_action(action),
+            MenuCommand::ToggleToolbar => {
+                self.config.toolbar_visible = !self.config.toolbar_visible;
+                self.save_config();
+                self.refit_if_needed();
+                self.invalidate();
+                DeferredOp::SetTitle(self.format_current_title())
+            }
+            MenuCommand::CopyPath => {
+                if let Some(ref p) = self.current_path {
+                    if copy_path_to_clipboard(self.hwnd, p) {
+                        self.show_toast("Copied file path to clipboard");
+                    }
+                }
+                DeferredOp::None
+            }
+            MenuCommand::ExportConfig => DeferredOp::ExportConfig,
+            MenuCommand::ImportConfig => DeferredOp::ImportConfig,
         }
     }
 
     fn handle_action(&mut self, action: Action) -> DeferredOp {
         match action {
+            Action::NextImage => {
+                if let Some(next_path) = self.folder_index.step(1) {
+                    let title = self.open_path(next_path, false);
+                    return DeferredOp::SetTitle(title);
+                }
+                DeferredOp::None
+            }
+            Action::PrevImage => {
+                if let Some(prev_path) = self.folder_index.step(-1) {
+                    let title = self.open_path(prev_path, false);
+                    return DeferredOp::SetTitle(title);
+                }
+                DeferredOp::None
+            }
+            Action::ToggleRawDemosaic => {
+                let Some(path) = self.current_path.clone() else {
+                    return DeferredOp::None;
+                };
+                if !is_raw_extension(&path) {
+                    self.show_toast("Direct RAW demosaic only applies to camera RAW files");
+                    return DeferredOp::None;
+                }
+                if self.raw_demosaic_toggled.contains(&path) {
+                    self.raw_demosaic_toggled.remove(&path);
+                    self.show_toast("Switched back to embedded RAW preview");
+                } else {
+                    self.raw_demosaic_toggled.insert(path.clone());
+                    self.show_toast("Demosaicing full RAW sensor data…");
+                }
+                let title = self.open_path(path, true);
+                DeferredOp::SetTitle(title)
+            }
             Action::ZoomFit => {
                 if let Some((ew, eh)) = self.effective_texture_size() {
-                    let vp = self.renderer.canvas_viewport_px(self.config.toolbar_visible);
+                    let vp = self.viewport_px();
                     self.camera.fit_to_viewport(ew, eh, vp);
                     self.interactive_motion = false;
                     self.invalidate();
@@ -322,24 +952,47 @@ impl WindowState {
             Action::FlipVertical => self
                 .mutate_user_transform(|t| t.toggle_flip_v())
                 .map_or(DeferredOp::None, DeferredOp::SetTitle),
+            Action::ToggleGallery => {
+                self.config.gallery_visible = !self.config.gallery_visible;
+                self.save_config();
+                self.refit_if_needed();
+                self.sync_gallery_to_active();
+                self.invalidate();
+                DeferredOp::SetTitle(self.format_current_title())
+            }
             Action::ToggleCheckerboard => {
                 self.config.checkerboard_transparency = !self.config.checkerboard_transparency;
+                self.save_config();
+                self.invalidate();
+                DeferredOp::None
+            }
+            Action::OpenSettings => {
+                self.settings.open = !self.settings.open;
+                self.settings.capturing_action = None;
+                self.settings.scroll_y_dip = 0.0;
                 self.invalidate();
                 DeferredOp::None
             }
             Action::OpenFile => DeferredOp::OpenFileDialog,
             Action::CloseWindow => DeferredOp::DestroyWindow,
-            _ => DeferredOp::None,
+            Action::RevealInExplorer => {
+                self.show_toast("File manager reveal is wired in Milestone 4");
+                DeferredOp::None
+            }
+            Action::Rate1
+            | Action::Rate2
+            | Action::Rate3
+            | Action::Rate4
+            | Action::Rate5
+            | Action::ClearRating
+            | Action::ToggleAccept
+            | Action::ToggleReject
+            | Action::UndoMetadata => {
+                self.show_toast("Metadata rating & flags are wired in Milestone 4");
+                DeferredOp::None
+            }
         }
     }
-}
-
-fn spawn_decode_job(hwnd: HWND, alive: Arc<AtomicBool>, path: PathBuf, generation: u64) {
-    let hwnd_raw = hwnd.0 as isize;
-    std::thread::spawn(move || {
-        let result = decode_file(&path);
-        post_decode_result(hwnd_raw, &alive, path, generation, result);
-    });
 }
 
 fn set_window_title(hwnd: HWND, title: &str) {
@@ -399,19 +1052,42 @@ pub fn run(early_decode: Option<EarlyDecodeHandle>) -> windows::core::Result<()>
         let renderer = D2DRenderer::new(hwnd, dpi)?;
         let alive = Arc::new(AtomicBool::new(true));
 
+        let hwnd_raw = hwnd.0 as isize;
+        let alive_sched = Arc::clone(&alive);
+        let scheduler = DecodeScheduler::new(move |event| {
+            post_decode_event(hwnd_raw, &alive_sched, event);
+        });
+        scheduler.set_generation(1);
+
+        let alive_thumb = Arc::clone(&alive);
+        let thumb_scheduler = ThumbnailScheduler::new(move |thumb| {
+            post_thumb_ready(hwnd_raw, &alive_thumb, thumb);
+        });
+
         let initial_path = early_decode.as_ref().map(|h| h.path.clone());
         let mut state = WindowState {
             hwnd,
             alive: Arc::clone(&alive),
             renderer,
+            scheduler,
+            thumb_scheduler,
+            ram_cache: DecodedRamCache::new(DEFAULT_RAM_CACHE_BYTES),
+            folder_index: FolderIndex::default(),
+            folder_watcher: None,
             config,
             camera: CanvasCamera::default(),
-            current_path: initial_path,
+            current_path: initial_path.clone(),
             current_meta: None,
             user_transforms: HashMap::new(),
+            raw_demosaic_toggled: HashSet::new(),
+            demosaicing_current: false,
             decode_generation: 1,
             loading_initial: early_decode.is_some(),
             status_hint: None,
+            hovered_toolbar: None,
+            gallery_state: GalleryState::default(),
+            settings: SettingsState::default(),
+            toast: None,
             dragging: false,
             interactive_motion: false,
             last_mouse_px: (0, 0),
@@ -420,8 +1096,10 @@ pub fn run(early_decode: Option<EarlyDecodeHandle>) -> windows::core::Result<()>
             dpi,
         };
 
-        // Check if the parallel early decode already finished while D3D11 was initializing.
-        // If so, upload immediately so the VERY FIRST painted frame displays the image!
+        if let Some(ref p) = initial_path {
+            state.ensure_folder_loaded(p);
+        }
+
         let mut initial_title = state.format_current_title();
         if let Some(early) = early_decode {
             let ready = {
@@ -429,7 +1107,7 @@ pub fn run(early_decode: Option<EarlyDecodeHandle>) -> windows::core::Result<()>
                 match std::mem::replace(
                     &mut *guard,
                     EarlyDelivery::Bound {
-                        hwnd_raw: hwnd.0 as isize,
+                        hwnd_raw,
                         alive: Arc::clone(&alive),
                         generation: state.decode_generation,
                     },
@@ -439,7 +1117,8 @@ pub fn run(early_decode: Option<EarlyDecodeHandle>) -> windows::core::Result<()>
                 }
             };
             if let Some(result) = ready {
-                initial_title = state.apply_decoded(early.path, result);
+                let key = CacheKey::new(early.path, DecodeMode::FastPreview);
+                initial_title = state.finish_target_decoded(key, result, None);
             }
         }
 
@@ -455,7 +1134,6 @@ pub fn run(early_decode: Option<EarlyDecodeHandle>) -> windows::core::Result<()>
             DispatchMessageW(&msg);
         }
 
-        // If WM_NCDESTROY didn't already reclaim the state (safety net), clean up now.
         let remaining = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RefCell<WindowState>;
         if !remaining.is_null() {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -494,7 +1172,6 @@ unsafe extern "system" fn wnd_proc(
         return LRESULT(1);
     }
 
-    // Never panic on nested synchronous Win32 callbacks; fall back cleanly if already borrowed.
     let Ok(mut state) = cell.try_borrow_mut() else {
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     };
@@ -506,13 +1183,17 @@ unsafe extern "system" fn wnd_proc(
             let mut op = DeferredOp::None;
             if w > 0 && h > 0 {
                 let _ = state.renderer.resize(w, h);
+                let (client_w_dip, _) = state.renderer.client_size_dip();
+                let item_count = state.folder_index.items.len();
+                state.gallery_state.clamp_scroll(item_count, client_w_dip);
                 if state.camera.fit_mode
                     && let Some((ew, eh)) = state.effective_texture_size()
                 {
-                    let vp = state.renderer.canvas_viewport_px(state.config.toolbar_visible);
+                    let vp = state.viewport_px();
                     state.camera.fit_to_viewport(ew, eh, vp);
                     op = DeferredOp::SetTitle(state.format_current_title());
                 }
+                state.request_visible_thumbnails();
                 state.render_now();
             }
             (Some(LRESULT(0)), op)
@@ -525,7 +1206,7 @@ unsafe extern "system" fn wnd_proc(
             let title = if state.camera.fit_mode
                 && let Some((ew, eh)) = state.effective_texture_size()
             {
-                let vp = state.renderer.canvas_viewport_px(state.config.toolbar_visible);
+                let vp = state.viewport_px();
                 state.camera.fit_to_viewport(ew, eh, vp);
                 Some(state.format_current_title())
             } else {
@@ -540,16 +1221,52 @@ unsafe extern "system" fn wnd_proc(
                 },
             )
         }
-        WM_APP_DECODED => {
-            let msg_box = unsafe { Box::from_raw(lparam.0 as *mut DecodeResultMsg) };
-            let op = if msg_box.generation == state.decode_generation {
-                let title = state.apply_decoded(msg_box.path, msg_box.result);
+        WM_APP_DECODE_EVENT => {
+            let event = unsafe { *Box::from_raw(lparam.0 as *mut DecodeEvent) };
+            let op = state
+                .handle_decode_event(event)
+                .map_or(DeferredOp::None, DeferredOp::SetTitle);
+            (Some(LRESULT(0)), op)
+        }
+        WM_APP_THUMB_READY => {
+            let thumb = unsafe { Box::from_raw(lparam.0 as *mut DecodedThumbnail) };
+            let _ = state.renderer.upload_thumbnail(&thumb);
+            if state.is_gallery_shown() {
                 state.invalidate();
-                DeferredOp::SetTitle(title)
+            }
+            (Some(LRESULT(0)), DeferredOp::None)
+        }
+        WM_APP_FOLDER_SCANNED => {
+            let scan = unsafe { Box::from_raw(lparam.0 as *mut FolderScanMsg) };
+            let op = if state.folder_index.folder.as_ref() == Some(&scan.folder) {
+                let active = state.current_path.clone();
+                let was_gallery_shown = state.is_gallery_shown();
+                state
+                    .folder_index
+                    .set_items(scan.folder, scan.items, active.as_deref());
+                if let Some(ref p) = active
+                    && !p.exists()
+                {
+                    state.ram_cache.remove_path(p);
+                    state.renderer.evict_path(p);
+                }
+                if was_gallery_shown != state.is_gallery_shown() {
+                    state.refit_if_needed();
+                }
+                state.sync_gallery_to_active();
+                state.schedule_neighbor_prefetch();
+                state.invalidate();
+                DeferredOp::SetTitle(state.format_current_title())
             } else {
                 DeferredOp::None
             };
             (Some(LRESULT(0)), op)
+        }
+        WM_APP_FOLDER_DIRTY => {
+            if let Some(folder) = state.folder_index.folder.clone() {
+                spawn_folder_scan(state.hwnd, Arc::clone(&state.alive), folder);
+            }
+            (Some(LRESULT(0)), DeferredOp::None)
         }
         WM_PAINT => {
             state.render_now();
@@ -573,24 +1290,109 @@ unsafe extern "system" fn wnd_proc(
                     DeferredOp::None
                 };
                 (Some(LRESULT(0)), op)
+            } else if wparam.0 == TIMER_TOAST_EXPIRE {
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), TIMER_TOAST_EXPIRE);
+                }
+                if state.toast.as_ref().is_some_and(|t| !t.is_active()) {
+                    state.toast = None;
+                }
+                state.invalidate();
+                (Some(LRESULT(0)), DeferredOp::None)
             } else {
                 (None, DeferredOp::None)
             }
         }
         WM_LBUTTONDOWN => {
-            state.dragging = true;
-            state.interactive_motion = true;
-            state.last_mouse_px = signed_point(lparam);
-            (Some(LRESULT(0)), DeferredOp::CaptureMouse)
+            let pt = signed_point(lparam);
+            let (x_dip, y_dip) = state.px_to_dip(pt.0, pt.1);
+            let (client_w_dip, client_h_dip) = state.renderer.client_size_dip();
+
+            if state.settings.open {
+                let op = state.handle_settings_click(x_dip, y_dip);
+                (Some(LRESULT(0)), op)
+            } else if state.config.toolbar_visible && y_dip < TOOLBAR_HEIGHT_DIP {
+                let layout = state.toolbar_layout();
+                if let Some(btn) = layout
+                    .buttons
+                    .iter()
+                    .find(|b| b.enabled && b.rect.contains(x_dip, y_dip))
+                {
+                    let op = state.handle_toolbar_click(btn.icon, btn.rect.right);
+                    (Some(LRESULT(0)), op)
+                } else {
+                    (Some(LRESULT(0)), DeferredOp::None)
+                }
+            } else if state.is_gallery_shown() && y_dip >= client_h_dip - GALLERY_HEIGHT_DIP {
+                if let Some(idx) = state.gallery_state.hit_test(
+                    x_dip,
+                    y_dip,
+                    state.folder_index.items.len(),
+                    client_w_dip,
+                    client_h_dip,
+                ) && let Some(path) = state.folder_index.items.get(idx).cloned()
+                {
+                    let title = state.open_path(path, false);
+                    (Some(LRESULT(0)), DeferredOp::SetTitle(title))
+                } else {
+                    (Some(LRESULT(0)), DeferredOp::None)
+                }
+            } else {
+                state.dragging = true;
+                state.interactive_motion = true;
+                state.last_mouse_px = pt;
+                (Some(LRESULT(0)), DeferredOp::CaptureMouse)
+            }
         }
         WM_MOUSEMOVE => {
+            let pt = signed_point(lparam);
             if state.dragging {
-                let pt = signed_point(lparam);
                 let dx_px = pt.0 - state.last_mouse_px.0;
                 let dy_px = pt.1 - state.last_mouse_px.1;
                 state.last_mouse_px = pt;
                 state.camera.pan_by(f64::from(dx_px), f64::from(dy_px));
                 state.invalidate();
+            } else if !state.settings.open {
+                let (x_dip, y_dip) = state.px_to_dip(pt.0, pt.1);
+                let (client_w_dip, client_h_dip) = state.renderer.client_size_dip();
+                let mut changed = false;
+
+                let next_tb = if state.config.toolbar_visible && y_dip < TOOLBAR_HEIGHT_DIP {
+                    state
+                        .toolbar_layout()
+                        .buttons
+                        .into_iter()
+                        .find(|b| b.enabled && b.rect.contains(x_dip, y_dip))
+                        .map(|b| b.icon)
+                } else {
+                    None
+                };
+                if next_tb != state.hovered_toolbar {
+                    state.hovered_toolbar = next_tb;
+                    changed = true;
+                }
+
+                let next_gal = if state.is_gallery_shown()
+                    && y_dip >= client_h_dip - GALLERY_HEIGHT_DIP
+                {
+                    state.gallery_state.hit_test(
+                        x_dip,
+                        y_dip,
+                        state.folder_index.items.len(),
+                        client_w_dip,
+                        client_h_dip,
+                    )
+                } else {
+                    None
+                };
+                if next_gal != state.gallery_state.hovered_index {
+                    state.gallery_state.hovered_index = next_gal;
+                    changed = true;
+                }
+
+                if changed {
+                    state.invalidate();
+                }
             }
             (Some(LRESULT(0)), DeferredOp::None)
         }
@@ -601,6 +1403,35 @@ unsafe extern "system" fn wnd_proc(
                 (Some(LRESULT(0)), DeferredOp::ReleaseMouse)
             } else {
                 (Some(LRESULT(0)), DeferredOp::None)
+            }
+        }
+        WM_RBUTTONUP => {
+            if state.settings.open || state.dragging {
+                (Some(LRESULT(0)), DeferredOp::None)
+            } else {
+                let pt = signed_point(lparam);
+                let mut screen_pt = POINT { x: pt.0, y: pt.1 };
+                unsafe {
+                    let _ = ClientToScreen(hwnd, &mut screen_pt);
+                }
+                let flags = ContextMenuFlags {
+                    has_image: state.current_path.is_some(),
+                    is_raw: state.current_is_raw(),
+                    raw_demosaiced: state.current_raw_demosaiced(),
+                    fit_mode: state.camera.fit_mode,
+                    gallery_visible: state.config.gallery_visible,
+                    toolbar_visible: state.config.toolbar_visible,
+                    checkerboard: state.config.checkerboard_transparency,
+                };
+                (
+                    Some(LRESULT(0)),
+                    DeferredOp::ShowContextMenu {
+                        screen_x: screen_pt.x,
+                        screen_y: screen_pt.y,
+                        config: state.config.clone(),
+                        flags,
+                    },
+                )
             }
         }
         WM_CAPTURECHANGED => {
@@ -622,29 +1453,96 @@ unsafe extern "system" fn wnd_proc(
                 unsafe {
                     let _ = ScreenToClient(hwnd, &mut client_pt);
                 }
-                let factor = 1.15_f64.powf(delta);
-                let vp = state.renderer.canvas_viewport_px(state.config.toolbar_visible);
-                state.camera.zoom_at_cursor(
-                    f64::from(client_pt.x),
-                    f64::from(client_pt.y),
-                    factor,
-                    vp,
-                );
-                state.schedule_hq_settle();
-                if state.last_titlebar_update.elapsed() >= Duration::from_millis(TITLEBAR_THROTTLE_MS)
-                {
-                    state.last_titlebar_update = Instant::now();
-                    state.titlebar_dirty = false;
-                    op = DeferredOp::SetTitle(state.format_current_title());
+                let (_x_dip, y_dip) = state.px_to_dip(client_pt.x, client_pt.y);
+                let (client_w_dip, client_h_dip) = state.renderer.client_size_dip();
+
+                if state.settings.open {
+                    let layout = compute_settings_layout(
+                        client_w_dip,
+                        client_h_dip,
+                        &state.settings,
+                        &state.config,
+                    );
+                    state.settings.scroll_y_dip = (state.settings.scroll_y_dip
+                        - (delta as f32) * 44.0)
+                        .clamp(0.0, layout.max_scroll);
+                    state.invalidate();
+                } else if state.is_gallery_shown() && y_dip >= client_h_dip - GALLERY_HEIGHT_DIP {
+                    let item_count = state.folder_index.items.len();
+                    state
+                        .gallery_state
+                        .scroll_by(-(delta as f32) * 168.0, item_count, client_w_dip);
+                    state.request_visible_thumbnails();
+                    state.invalidate();
                 } else {
-                    state.titlebar_dirty = true;
+                    let factor = 1.15_f64.powf(delta);
+                    let vp = state.viewport_px();
+                    state.camera.zoom_at_cursor(
+                        f64::from(client_pt.x),
+                        f64::from(client_pt.y),
+                        factor,
+                        vp,
+                    );
+                    state.schedule_hq_settle();
+                    if state.last_titlebar_update.elapsed()
+                        >= Duration::from_millis(TITLEBAR_THROTTLE_MS)
+                    {
+                        state.last_titlebar_update = Instant::now();
+                        state.titlebar_dirty = false;
+                        op = DeferredOp::SetTitle(state.format_current_title());
+                    } else {
+                        state.titlebar_dirty = true;
+                    }
+                    state.invalidate();
                 }
-                state.invalidate();
             }
             (Some(LRESULT(0)), op)
         }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
-            if let Some(chord) = vk_to_keychord(wparam.0 as u16)
+            let vk = wparam.0 as u16;
+            if let Some(target_action) = state.settings.capturing_action {
+                if vk == 0x1B {
+                    // Escape cancels keybind capture
+                    state.settings.capturing_action = None;
+                    state.invalidate();
+                    (Some(LRESULT(0)), DeferredOp::None)
+                } else if let Some(new_chord) = vk_to_keychord(vk) {
+                    let old_chord = state.config.keybinds.get(&target_action).cloned();
+                    let conflicting = state
+                        .config
+                        .keybinds
+                        .iter()
+                        .find(|(a, c)| **a != target_action && **c == new_chord)
+                        .map(|(&a, _)| a);
+                    if let (Some(other_action), Some(prev_chord)) = (conflicting, old_chord) {
+                        state.config.keybinds.insert(other_action, prev_chord);
+                        state.config.keybinds.insert(target_action, new_chord.clone());
+                        state.show_toast(format!(
+                            "Bound {} (swapped with {})",
+                            new_chord.display(),
+                            other_action.label()
+                        ));
+                    } else {
+                        state.config.keybinds.insert(target_action, new_chord.clone());
+                        state.show_toast(format!(
+                            "{} bound to {}",
+                            target_action.label(),
+                            new_chord.display()
+                        ));
+                    }
+                    state.settings.capturing_action = None;
+                    state.save_config();
+                    state.invalidate();
+                    (Some(LRESULT(0)), DeferredOp::None)
+                } else {
+                    // Ignore bare modifier presses while waiting for the actual key.
+                    (Some(LRESULT(0)), DeferredOp::None)
+                }
+            } else if state.settings.open && vk == 0x1B {
+                state.settings.open = false;
+                state.invalidate();
+                (Some(LRESULT(0)), DeferredOp::None)
+            } else if let Some(chord) = vk_to_keychord(vk)
                 && let Some(action) = state.config.action_for_chord(&chord)
             {
                 let op = state.handle_action(action);
@@ -663,7 +1561,7 @@ unsafe extern "system" fn wnd_proc(
                     let copied = DragQueryFileW(hdrop, 0, Some(&mut buf));
                     if copied > 0 {
                         let path = PathBuf::from(OsString::from_wide(&buf[..copied as usize]));
-                        let title = state.start_open_path(path);
+                        let title = state.open_path(path, false);
                         op = DeferredOp::SetTitle(title);
                     }
                 }
@@ -673,8 +1571,10 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_DESTROY => {
             state.alive.store(false, Ordering::Release);
+            state.folder_watcher = None;
             unsafe {
                 let _ = KillTimer(Some(hwnd), TIMER_SETTLE_HQ);
+                let _ = KillTimer(Some(hwnd), TIMER_TOAST_EXPIRE);
                 PostQuitMessage(0);
             }
             (Some(LRESULT(0)), DeferredOp::None)
@@ -682,16 +1582,95 @@ unsafe extern "system" fn wnd_proc(
         _ => (None, DeferredOp::None),
     };
 
-    // CRITICAL: Release mutable borrow BEFORE invoking any re-entrant Win32 API!
     drop(state);
 
+    execute_deferred(hwnd, cell, deferred);
+
+    match handled {
+        Some(res) => res,
+        None => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+fn execute_deferred(hwnd: HWND, cell: &RefCell<WindowState>, deferred: DeferredOp) {
     match deferred {
         DeferredOp::None => {}
         DeferredOp::SetTitle(title) => set_window_title(hwnd, &title),
         DeferredOp::OpenFileDialog => {
-            if let Some(path) = open_file_dialog(hwnd) {
-                let title = cell.borrow_mut().start_open_path(path);
+            if let Some(path) = open_image_dialog(hwnd) {
+                let title = cell.borrow_mut().open_path(path, false);
                 set_window_title(hwnd, &title);
+            }
+        }
+        DeferredOp::PickRustyFiles => {
+            if let Some(path) = pick_executable_dialog(hwnd) {
+                let mut st = cell.borrow_mut();
+                st.config.rustyfiles_path = path.to_string_lossy().into_owned();
+                st.save_config();
+                st.show_toast("Updated RustyFiles executable path");
+            }
+        }
+        DeferredOp::ExportConfig => {
+            if let Some(path) = export_config_dialog(hwnd) {
+                let mut st = cell.borrow_mut();
+                match st.config.save_to_path(&path) {
+                    Ok(()) => st.show_toast("Exported settings successfully"),
+                    Err(e) => st.show_toast(format!("Export failed: {e}")),
+                }
+            }
+        }
+        DeferredOp::ImportConfig => {
+            if let Some(path) = import_config_dialog(hwnd) {
+                let title = {
+                    let mut st = cell.borrow_mut();
+                    match AppConfig::import_from_path(&path) {
+                        Ok(new_cfg) => {
+                            st.config = new_cfg;
+                            st.save_config();
+                            st.refit_if_needed();
+                            st.sync_gallery_to_active();
+                            st.show_toast("Imported settings successfully");
+                            Some(st.format_current_title())
+                        }
+                        Err(e) => {
+                            st.show_toast(format!("Import failed: {e}"));
+                            None
+                        }
+                    }
+                };
+                if let Some(t) = title {
+                    set_window_title(hwnd, &t);
+                }
+            }
+        }
+        DeferredOp::ShowContextMenu {
+            screen_x,
+            screen_y,
+            config,
+            flags,
+        } => {
+            if let Some(cmd) = show_canvas_context_menu(hwnd, screen_x, screen_y, &config, &flags) {
+                let next_op = cell.borrow_mut().handle_menu_command(cmd);
+                execute_deferred(hwnd, cell, next_op);
+            }
+        }
+        DeferredOp::ShowHamburgerMenu {
+            screen_x,
+            screen_y,
+            config,
+            gallery_visible,
+            toolbar_visible,
+        } => {
+            if let Some(cmd) = show_hamburger_menu(
+                hwnd,
+                screen_x,
+                screen_y,
+                &config,
+                gallery_visible,
+                toolbar_visible,
+            ) {
+                let next_op = cell.borrow_mut().handle_menu_command(cmd);
+                execute_deferred(hwnd, cell, next_op);
             }
         }
         DeferredOp::DestroyWindow => unsafe {
@@ -719,11 +1698,6 @@ unsafe extern "system" fn wnd_proc(
         DeferredOp::ReleaseMouse => unsafe {
             let _ = ReleaseCapture();
         },
-    }
-
-    match handled {
-        Some(res) => res,
-        None => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
 }
 
@@ -782,7 +1756,6 @@ fn with_modifiers(key: &str) -> KeyChord {
         let ctrl_down = GetKeyState(VK_CONTROL.0 as i32) < 0;
         let alt_down = GetKeyState(VK_MENU.0 as i32) < 0;
         let rmenu_down = GetKeyState(VK_RMENU.0 as i32) < 0;
-        // On European keyboards (e.g., German QWERTZ), AltGr synthesizes LCtrl+RAlt.
         let is_altgr = ctrl_down && rmenu_down;
         KeyChord {
             ctrl: ctrl_down && !is_altgr,
@@ -793,31 +1766,10 @@ fn with_modifiers(key: &str) -> KeyChord {
     }
 }
 
-fn open_file_dialog(owner: HWND) -> Option<PathBuf> {
-    unsafe {
-        let dialog: IFileOpenDialog =
-            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
-        let filter = [COMDLG_FILTERSPEC {
-            pszName: w!("Images"),
-            pszSpec: w!(
-                "*.jpg;*.jpeg;*.png;*.webp;*.jxl;*.gif;*.bmp;*.tif;*.tiff;*.ico;*.tga;*.qoi"
-            ),
-        }];
-        let _ = dialog.SetFileTypes(&filter);
-        let opts = dialog.GetOptions().ok()?;
-        let _ = dialog.SetOptions(opts | FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM);
-        dialog.Show(Some(owner)).ok()?;
-        let item = dialog.GetResult().ok()?;
-        let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
-        let s = pwstr.to_string().ok();
-        CoTaskMemFree(Some(pwstr.0 as *const _));
-        s.map(PathBuf::from)
-    }
-}
-
 pub fn format_titlebar(
     config: &AppConfig,
     path: Option<&Path>,
+    folder_pos: Option<(usize, usize)>,
     meta: Option<&ImageMeta>,
     transform: ViewTransform,
     zoom: f64,
@@ -828,7 +1780,7 @@ pub fn format_titlebar(
             TitlebarField::Filename => path
                 .and_then(|p| p.file_name())
                 .map(|n| n.to_string_lossy().into_owned()),
-            TitlebarField::Index => None, // Wired in Milestone 2 with folder index
+            TitlebarField::Index => folder_pos.map(|(i, n)| format!("{i}/{n} file(s)")),
             TitlebarField::Zoom => meta.map(|_| format!("{:.2}%", zoom * 100.0)),
             TitlebarField::Dimensions => meta.map(|m| {
                 let (w, h) = transform.effective_dimensions(m.natural_width, m.natural_height);

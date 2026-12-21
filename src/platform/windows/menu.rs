@@ -1,0 +1,330 @@
+use crate::core::config::{Action, AppConfig};
+use std::os::windows::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use windows::Win32::Foundation::{HANDLE, HWND};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER,
+};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+};
+use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+use windows::Win32::UI::Shell::{
+    FileOpenDialog, FileSaveDialog, IFileOpenDialog, IFileSaveDialog, FOS_FILEMUSTEXIST,
+    FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT, SIGDN_FILESYSPATH,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreatePopupMenu, DestroyMenu, SetForegroundWindow, TrackPopupMenuEx, MF_CHECKED,
+    MF_GRAYED, MF_SEPARATOR, MF_STRING, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN,
+};
+use windows::core::{w, PCWSTR};
+
+const CF_UNICODETEXT_ID: u32 = 13;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuCommand {
+    Action(Action),
+    ToggleToolbar,
+    CopyPath,
+    ExportConfig,
+    ImportConfig,
+}
+
+const ID_NEXT: usize = 1001;
+const ID_PREV: usize = 1002;
+const ID_FIT: usize = 1003;
+const ID_ZOOM_100: usize = 1004;
+const ID_ROT_CCW: usize = 1005;
+const ID_ROT_CW: usize = 1006;
+const ID_FLIP_H: usize = 1007;
+const ID_FLIP_V: usize = 1008;
+const ID_RAW_DEMOSAIC: usize = 1009;
+const ID_GALLERY: usize = 1010;
+const ID_TOOLBAR: usize = 1011;
+const ID_CHECKER: usize = 1012;
+const ID_REVEAL: usize = 1013;
+const ID_COPY_PATH: usize = 1014;
+const ID_OPEN: usize = 1015;
+const ID_SETTINGS: usize = 1016;
+const ID_EXPORT: usize = 1017;
+const ID_IMPORT: usize = 1018;
+const ID_CLOSE: usize = 1019;
+
+fn fmt_menu_label(config: &AppConfig, text: &str, action: Option<Action>) -> Vec<u16> {
+    let full = match action.and_then(|a| config.keybinds.get(&a)) {
+        Some(chord) => format!("{text}\t{}", chord.display()),
+        None => text.to_string(),
+    };
+    full.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+pub struct ContextMenuFlags {
+    pub has_image: bool,
+    pub is_raw: bool,
+    pub raw_demosaiced: bool,
+    pub fit_mode: bool,
+    pub gallery_visible: bool,
+    pub toolbar_visible: bool,
+    pub checkerboard: bool,
+}
+
+/// Displays the native Windows 11 RMB context menu at screen coordinates `(screen_x, screen_y)`.
+/// Must be invoked OUTSIDE any `RefCell<WindowState>` borrow.
+pub fn show_canvas_context_menu(
+    hwnd: HWND,
+    screen_x: i32,
+    screen_y: i32,
+    config: &AppConfig,
+    flags: &ContextMenuFlags,
+) -> Option<MenuCommand> {
+    unsafe {
+        let hmenu = CreatePopupMenu().ok()?;
+
+        let add = |id: usize, text: &str, action: Option<Action>, checked: bool, enabled: bool| {
+            let mut fl = MF_STRING;
+            if checked {
+                fl |= MF_CHECKED;
+            }
+            if !enabled {
+                fl |= MF_GRAYED;
+            }
+            let wide = fmt_menu_label(config, text, action);
+            let _ = AppendMenuW(hmenu, fl, id, PCWSTR(wide.as_ptr()));
+        };
+        let sep = || {
+            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+        };
+
+        add(ID_NEXT, "Next Image", Some(Action::NextImage), false, flags.has_image);
+        add(ID_PREV, "Previous Image", Some(Action::PrevImage), false, flags.has_image);
+        sep();
+        add(ID_FIT, "Fit to Window", Some(Action::ZoomFit), flags.fit_mode, flags.has_image);
+        add(ID_ZOOM_100, "Actual Size (100%)", Some(Action::Zoom100), false, flags.has_image);
+        sep();
+        add(ID_ROT_CCW, "Rotate Left 90°", Some(Action::RotateCcw), false, flags.has_image);
+        add(ID_ROT_CW, "Rotate Right 90°", Some(Action::RotateCw), false, flags.has_image);
+        add(ID_FLIP_H, "Flip Horizontal", Some(Action::FlipHorizontal), false, flags.has_image);
+        add(ID_FLIP_V, "Flip Vertical", Some(Action::FlipVertical), false, flags.has_image);
+        sep();
+        add(
+            ID_RAW_DEMOSAIC,
+            "Direct RAW Demosaic",
+            Some(Action::ToggleRawDemosaic),
+            flags.raw_demosaiced,
+            flags.is_raw,
+        );
+        add(ID_GALLERY, "Show Gallery Strip", Some(Action::ToggleGallery), flags.gallery_visible, true);
+        add(ID_TOOLBAR, "Show Top Toolbar", None, flags.toolbar_visible, true);
+        add(
+            ID_CHECKER,
+            "Transparency Checkerboard",
+            Some(Action::ToggleCheckerboard),
+            flags.checkerboard,
+            true,
+        );
+        sep();
+        add(ID_REVEAL, "Reveal in File Manager", Some(Action::RevealInExplorer), false, flags.has_image);
+        add(ID_COPY_PATH, "Copy File Path", None, false, flags.has_image);
+        sep();
+        add(ID_SETTINGS, "Settings…", Some(Action::OpenSettings), false, true);
+
+        let _ = SetForegroundWindow(hwnd);
+        let cmd = TrackPopupMenuEx(
+            hmenu,
+            (TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD).0,
+            screen_x,
+            screen_y,
+            hwnd,
+            None,
+        );
+        let _ = DestroyMenu(hmenu);
+        decode_menu_cmd(cmd.0 as usize)
+    }
+}
+
+/// Displays the Hamburger (`☰`) dropdown menu anchored below the top-right menu button.
+pub fn show_hamburger_menu(
+    hwnd: HWND,
+    screen_x: i32,
+    screen_y: i32,
+    config: &AppConfig,
+    gallery_visible: bool,
+    toolbar_visible: bool,
+) -> Option<MenuCommand> {
+    unsafe {
+        let hmenu = CreatePopupMenu().ok()?;
+        let add = |id: usize, text: &str, action: Option<Action>, checked: bool| {
+            let mut fl = MF_STRING;
+            if checked {
+                fl |= MF_CHECKED;
+            }
+            let wide = fmt_menu_label(config, text, action);
+            let _ = AppendMenuW(hmenu, fl, id, PCWSTR(wide.as_ptr()));
+        };
+        let sep = || {
+            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+        };
+
+        add(ID_OPEN, "Open File…", Some(Action::OpenFile), false);
+        sep();
+        add(ID_GALLERY, "Show Gallery Strip", Some(Action::ToggleGallery), gallery_visible);
+        add(ID_TOOLBAR, "Show Top Toolbar", None, toolbar_visible);
+        sep();
+        add(ID_SETTINGS, "Settings & Keybinds…", Some(Action::OpenSettings), false);
+        add(ID_EXPORT, "Export Settings…", None, false);
+        add(ID_IMPORT, "Import Settings…", None, false);
+        sep();
+        add(ID_CLOSE, "Close Window", Some(Action::CloseWindow), false);
+
+        let _ = SetForegroundWindow(hwnd);
+        let cmd = TrackPopupMenuEx(
+            hmenu,
+            (TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD).0,
+            screen_x,
+            screen_y,
+            hwnd,
+            None,
+        );
+        let _ = DestroyMenu(hmenu);
+        decode_menu_cmd(cmd.0 as usize)
+    }
+}
+
+fn decode_menu_cmd(id: usize) -> Option<MenuCommand> {
+    match id {
+        ID_NEXT => Some(MenuCommand::Action(Action::NextImage)),
+        ID_PREV => Some(MenuCommand::Action(Action::PrevImage)),
+        ID_FIT => Some(MenuCommand::Action(Action::ZoomFit)),
+        ID_ZOOM_100 => Some(MenuCommand::Action(Action::Zoom100)),
+        ID_ROT_CCW => Some(MenuCommand::Action(Action::RotateCcw)),
+        ID_ROT_CW => Some(MenuCommand::Action(Action::RotateCw)),
+        ID_FLIP_H => Some(MenuCommand::Action(Action::FlipHorizontal)),
+        ID_FLIP_V => Some(MenuCommand::Action(Action::FlipVertical)),
+        ID_RAW_DEMOSAIC => Some(MenuCommand::Action(Action::ToggleRawDemosaic)),
+        ID_GALLERY => Some(MenuCommand::Action(Action::ToggleGallery)),
+        ID_TOOLBAR => Some(MenuCommand::ToggleToolbar),
+        ID_CHECKER => Some(MenuCommand::Action(Action::ToggleCheckerboard)),
+        ID_REVEAL => Some(MenuCommand::Action(Action::RevealInExplorer)),
+        ID_COPY_PATH => Some(MenuCommand::CopyPath),
+        ID_OPEN => Some(MenuCommand::Action(Action::OpenFile)),
+        ID_SETTINGS => Some(MenuCommand::Action(Action::OpenSettings)),
+        ID_EXPORT => Some(MenuCommand::ExportConfig),
+        ID_IMPORT => Some(MenuCommand::ImportConfig),
+        ID_CLOSE => Some(MenuCommand::Action(Action::CloseWindow)),
+        _ => None,
+    }
+}
+
+pub fn copy_path_to_clipboard(hwnd: HWND, path: &Path) -> bool {
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let byte_len = wide.len() * std::mem::size_of::<u16>();
+    unsafe {
+        if OpenClipboard(Some(hwnd)).is_err() {
+            return false;
+        }
+        let _ = EmptyClipboard();
+        let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, byte_len) else {
+            let _ = CloseClipboard();
+            return false;
+        };
+        let ptr = GlobalLock(hmem) as *mut u16;
+        if !ptr.is_null() {
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+            let _ = GlobalUnlock(hmem);
+            let _ = SetClipboardData(CF_UNICODETEXT_ID, Some(HANDLE(hmem.0)));
+        }
+        let _ = CloseClipboard();
+    }
+    true
+}
+
+pub fn open_image_dialog(owner: HWND) -> Option<PathBuf> {
+    unsafe {
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let filter = [
+            COMDLG_FILTERSPEC {
+                pszName: w!("All Supported Images & RAW"),
+                pszSpec: w!(
+                    "*.jpg;*.jpeg;*.png;*.webp;*.jxl;*.gif;*.bmp;*.tif;*.tiff;*.ico;*.tga;*.qoi;*.cr2;*.cr3;*.nef;*.arw;*.dng;*.raf;*.orf;*.rw2;*.pef;*.srw"
+                ),
+            },
+            COMDLG_FILTERSPEC {
+                pszName: w!("Camera RAW Files"),
+                pszSpec: w!("*.cr2;*.cr3;*.nef;*.nrw;*.arw;*.dng;*.raf;*.orf;*.rw2;*.pef;*.srw"),
+            },
+        ];
+        let _ = dialog.SetFileTypes(&filter);
+        let opts = dialog.GetOptions().ok()?;
+        let _ = dialog.SetOptions(opts | FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM);
+        dialog.Show(Some(owner)).ok()?;
+        let item = dialog.GetResult().ok()?;
+        let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let s = pwstr.to_string().ok();
+        CoTaskMemFree(Some(pwstr.0 as *const _));
+        s.map(PathBuf::from)
+    }
+}
+
+pub fn pick_executable_dialog(owner: HWND) -> Option<PathBuf> {
+    unsafe {
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let filter = [COMDLG_FILTERSPEC {
+            pszName: w!("Executables (*.exe)"),
+            pszSpec: w!("*.exe"),
+        }];
+        let _ = dialog.SetFileTypes(&filter);
+        let opts = dialog.GetOptions().ok()?;
+        let _ = dialog.SetOptions(opts | FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM);
+        dialog.Show(Some(owner)).ok()?;
+        let item = dialog.GetResult().ok()?;
+        let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let s = pwstr.to_string().ok();
+        CoTaskMemFree(Some(pwstr.0 as *const _));
+        s.map(PathBuf::from)
+    }
+}
+
+pub fn export_config_dialog(owner: HWND) -> Option<PathBuf> {
+    unsafe {
+        let dialog: IFileSaveDialog =
+            CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let filter = [COMDLG_FILTERSPEC {
+            pszName: w!("imgview Settings (*.json)"),
+            pszSpec: w!("*.json"),
+        }];
+        let _ = dialog.SetFileTypes(&filter);
+        let _ = dialog.SetDefaultExtension(w!("json"));
+        let _ = dialog.SetFileName(w!("imgview-config.json"));
+        let opts = dialog.GetOptions().ok()?;
+        let _ = dialog.SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_OVERWRITEPROMPT);
+        dialog.Show(Some(owner)).ok()?;
+        let item = dialog.GetResult().ok()?;
+        let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let s = pwstr.to_string().ok();
+        CoTaskMemFree(Some(pwstr.0 as *const _));
+        s.map(PathBuf::from)
+    }
+}
+
+pub fn import_config_dialog(owner: HWND) -> Option<PathBuf> {
+    unsafe {
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let filter = [COMDLG_FILTERSPEC {
+            pszName: w!("imgview Settings (*.json)"),
+            pszSpec: w!("*.json"),
+        }];
+        let _ = dialog.SetFileTypes(&filter);
+        let opts = dialog.GetOptions().ok()?;
+        let _ = dialog.SetOptions(opts | FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM);
+        dialog.Show(Some(owner)).ok()?;
+        let item = dialog.GetResult().ok()?;
+        let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let s = pwstr.to_string().ok();
+        CoTaskMemFree(Some(pwstr.0 as *const _));
+        s.map(PathBuf::from)
+    }
+}

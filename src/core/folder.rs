@@ -1,0 +1,177 @@
+use std::path::{Path, PathBuf};
+
+/// Manages the naturally sorted image list for the currently active folder.
+#[derive(Debug, Clone, Default)]
+pub struct FolderIndex {
+    pub folder: Option<PathBuf>,
+    pub items: Vec<PathBuf>,
+    pub current_index: Option<usize>,
+}
+
+impl FolderIndex {
+    pub fn set_items(&mut self, folder: PathBuf, items: Vec<PathBuf>, active_path: Option<&Path>) {
+        self.folder = Some(folder);
+        self.items = items;
+        self.current_index = active_path.and_then(|p| self.find_index(p));
+    }
+
+    pub fn set_active_path(&mut self, path: &Path) {
+        self.current_index = self.find_index(path);
+    }
+
+    pub fn find_index(&self, path: &Path) -> Option<usize> {
+        // Case-insensitive filename match on Windows to handle Explorer/RustyFiles casing variations.
+        let target_name = path.file_name().map(|n| n.to_string_lossy().to_lowercase())?;
+        self.items.iter().position(|p| {
+            p == path
+                || p.file_name()
+                    .is_some_and(|n| n.to_string_lossy().to_lowercase() == target_name)
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    /// Returns `(1-based index, total)` for titlebar display (e.g., `2/8`).
+    pub fn display_position(&self) -> Option<(usize, usize)> {
+        let idx = self.current_index?;
+        if self.items.is_empty() {
+            return None;
+        }
+        Some((idx + 1, self.items.len()))
+    }
+
+    pub fn step(&mut self, delta: isize) -> Option<PathBuf> {
+        let len = self.items.len();
+        if len == 0 {
+            return None;
+        }
+        let cur = self.current_index.unwrap_or(0) as isize;
+        let next = (cur + delta).rem_euclid(len as isize) as usize;
+        self.current_index = Some(next);
+        self.items.get(next).cloned()
+    }
+
+    /// Returns neighbor paths ordered strictly by prefetch priority:
+    /// `[N+1, N-1, N+2, N-2, ...]` (deduplicated, excluding `N`).
+    pub fn prefetch_neighbors(&self, radius: usize) -> Vec<PathBuf> {
+        let len = self.items.len();
+        let Some(cur) = self.current_index else {
+            return Vec::new();
+        };
+        if len <= 1 || radius == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(radius * 2);
+        let mut seen = Vec::with_capacity(radius * 2 + 1);
+        seen.push(cur);
+
+        for offset in 1..=radius {
+            let fwd = (cur + offset) % len;
+            if !seen.contains(&fwd) {
+                seen.push(fwd);
+                out.push(self.items[fwd].clone());
+            }
+            let bwd = (cur + len - (offset % len)) % len;
+            if !seen.contains(&bwd) {
+                seen.push(bwd);
+                out.push(self.items[bwd].clone());
+            }
+        }
+        out
+    }
+}
+
+/// Pure-Rust fallback natural string comparator (used in portable unit tests;
+/// Windows runtime uses native `StrCmpLogicalW` for exact Explorer parity).
+#[allow(dead_code)]
+pub fn natural_cmp_fallback(a: &str, b: &str) -> std::cmp::Ordering {
+    let mut ai = a.chars().peekable();
+    let mut bi = b.chars().peekable();
+
+    loop {
+        match (ai.peek(), bi.peek()) {
+            (None, None) => return std::cmp::Ordering::Equal,
+            (None, Some(_)) => return std::cmp::Ordering::Less,
+            (Some(_), None) => return std::cmp::Ordering::Greater,
+            (Some(&ac), Some(&bc)) if ac.is_ascii_digit() && bc.is_ascii_digit() => {
+                let mut an = String::new();
+                while let Some(&c) = ai.peek() {
+                    if c.is_ascii_digit() {
+                        an.push(c);
+                        ai.next();
+                    } else {
+                        break;
+                    }
+                }
+                let mut bn = String::new();
+                while let Some(&c) = bi.peek() {
+                    if c.is_ascii_digit() {
+                        bn.push(c);
+                        bi.next();
+                    } else {
+                        break;
+                    }
+                }
+                let a_trim = an.trim_start_matches('0');
+                let b_trim = bn.trim_start_matches('0');
+                let ord = a_trim
+                    .len()
+                    .cmp(&b_trim.len())
+                    .then_with(|| a_trim.cmp(b_trim))
+                    .then_with(|| an.len().cmp(&bn.len()));
+                if ord != std::cmp::Ordering::Equal {
+                    return ord;
+                }
+            }
+            (Some(&ac), Some(&bc)) => {
+                let ord = ac.to_ascii_lowercase().cmp(&bc.to_ascii_lowercase());
+                if ord != std::cmp::Ordering::Equal {
+                    return ord;
+                }
+                ai.next();
+                bi.next();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn step_wraps_and_neighbors_prioritize_forward_then_backward() {
+        let mut idx = FolderIndex::default();
+        let items: Vec<PathBuf> = (1..=5).map(|i| PathBuf::from(format!("img{i}.jpg"))).collect();
+        idx.set_items(PathBuf::from("."), items, Some(Path::new("img1.jpg")));
+
+        assert_eq!(idx.display_position(), Some((1, 5)));
+        let neighbors = idx.prefetch_neighbors(2);
+        assert_eq!(
+            neighbors,
+            vec![
+                PathBuf::from("img2.jpg"),
+                PathBuf::from("img5.jpg"),
+                PathBuf::from("img3.jpg"),
+                PathBuf::from("img4.jpg"),
+            ]
+        );
+
+        assert_eq!(idx.step(-1), Some(PathBuf::from("img5.jpg")));
+        assert_eq!(idx.display_position(), Some((5, 5)));
+        assert_eq!(idx.step(1), Some(PathBuf::from("img1.jpg")));
+    }
+
+    #[test]
+    fn natural_sort_orders_numbers_logically() {
+        let mut names = vec!["img10.jpg", "img2.jpg", "img1.jpg", "IMG20.jpg"];
+        names.sort_by(|a, b| natural_cmp_fallback(a, b));
+        assert_eq!(names, vec!["img1.jpg", "img2.jpg", "img10.jpg", "IMG20.jpg"]);
+    }
+}

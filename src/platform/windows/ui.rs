@@ -1,0 +1,632 @@
+use crate::core::config::{Action, AppConfig, FileManagerPreference, TitlebarField};
+use std::time::{Duration, Instant};
+
+pub const TOOLBAR_HEIGHT_DIP: f32 = 40.0;
+pub const GALLERY_HEIGHT_DIP: f32 = 96.0;
+pub const GALLERY_ITEM_W_DIP: f32 = 76.0;
+pub const GALLERY_ITEM_H_DIP: f32 = 82.0;
+pub const GALLERY_GAP_DIP: f32 = 8.0;
+pub const GALLERY_PAD_X_DIP: f32 = 12.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DipRect {
+    pub left: f32,
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+}
+
+impl DipRect {
+    pub const fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
+        Self {
+            left: x,
+            top: y,
+            right: x + w,
+            bottom: y + h,
+        }
+    }
+
+    pub fn contains(self, x: f32, y: f32) -> bool {
+        x >= self.left && x <= self.right && y >= self.top && y <= self.bottom
+    }
+
+    pub fn width(self) -> f32 {
+        (self.right - self.left).max(0.0)
+    }
+
+    pub fn height(self) -> f32 {
+        (self.bottom - self.top).max(0.0)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolbarIcon {
+    Prev,
+    Next,
+    RotateCcw,
+    RotateCw,
+    FlipH,
+    FlipV,
+    Fit,
+    Zoom100,
+    Checkerboard,
+    RawDemosaic,
+    Gallery,
+    Reveal,
+    OpenFile,
+    Menu,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ToolbarButton {
+    pub icon: ToolbarIcon,
+    pub rect: DipRect,
+    pub active: bool,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ToolbarLayout {
+    pub buttons: Vec<ToolbarButton>,
+    pub separators_x: Vec<f32>,
+}
+
+/// Computes the centered Windows 11 Fluent toolbar layout (matching the ImageGlass inspiration).
+pub fn compute_toolbar_layout(
+    client_w_dip: f32,
+    fit_active: bool,
+    zoom_100_active: bool,
+    checker_active: bool,
+    is_raw: bool,
+    raw_demosaic_active: bool,
+    gallery_active: bool,
+) -> ToolbarLayout {
+    const BTN_W: f32 = 32.0;
+    const BTN_H: f32 = 28.0;
+    const GAP: f32 = 4.0;
+    const SEP_GAP: f32 = 12.0;
+    let y = (TOOLBAR_HEIGHT_DIP - BTN_H) * 0.5;
+
+    // Centered button groups:
+    // [Prev, Next] | [RotCCW, RotCW, FlipH, FlipV] | [Fit, 100%, Checker] | [RAW, Gallery, Reveal]
+    let groups: &[&[(ToolbarIcon, bool, bool)]] = &[
+        &[
+            (ToolbarIcon::Prev, false, true),
+            (ToolbarIcon::Next, false, true),
+        ],
+        &[
+            (ToolbarIcon::RotateCcw, false, true),
+            (ToolbarIcon::RotateCw, false, true),
+            (ToolbarIcon::FlipH, false, true),
+            (ToolbarIcon::FlipV, false, true),
+        ],
+        &[
+            (ToolbarIcon::Fit, fit_active, true),
+            (ToolbarIcon::Zoom100, zoom_100_active, true),
+            (ToolbarIcon::Checkerboard, checker_active, true),
+        ],
+        &[
+            (ToolbarIcon::RawDemosaic, raw_demosaic_active, is_raw),
+            (ToolbarIcon::Gallery, gallery_active, true),
+            (ToolbarIcon::Reveal, false, true),
+        ],
+    ];
+
+    let total_buttons: usize = groups.iter().map(|g| g.len()).sum();
+    let total_w = (total_buttons as f32) * BTN_W
+        + ((total_buttons.saturating_sub(groups.len())) as f32) * GAP
+        + ((groups.len().saturating_sub(1)) as f32) * SEP_GAP;
+
+    let right_reserved = BTN_W * 2.0 + GAP + 20.0;
+    let mut x = ((client_w_dip - total_w) * 0.5)
+        .min(client_w_dip - right_reserved - total_w)
+        .max(10.0);
+
+    let mut buttons = Vec::with_capacity(total_buttons + 2);
+    let mut separators_x = Vec::with_capacity(groups.len());
+
+    for (gi, group) in groups.iter().enumerate() {
+        if gi > 0 {
+            separators_x.push(x + SEP_GAP * 0.5);
+            x += SEP_GAP;
+        }
+        for (bi, &(icon, active, enabled)) in group.iter().enumerate() {
+            if bi > 0 {
+                x += GAP;
+            }
+            buttons.push(ToolbarButton {
+                icon,
+                rect: DipRect::new(x, y, BTN_W, BTN_H),
+                active,
+                enabled,
+            });
+            x += BTN_W;
+        }
+    }
+
+    // Right-aligned Open File + Hamburger Menu buttons
+    let menu_x = (client_w_dip - 10.0 - BTN_W).max(0.0);
+    let open_x = (menu_x - GAP - BTN_W).max(0.0);
+    buttons.push(ToolbarButton {
+        icon: ToolbarIcon::OpenFile,
+        rect: DipRect::new(open_x, y, BTN_W, BTN_H),
+        active: false,
+        enabled: true,
+    });
+    buttons.push(ToolbarButton {
+        icon: ToolbarIcon::Menu,
+        rect: DipRect::new(menu_x, y, BTN_W, BTN_H),
+        active: false,
+        enabled: true,
+    });
+
+    ToolbarLayout {
+        buttons,
+        separators_x,
+    }
+}
+
+/// Virtualized horizontal gallery strip state & hit-testing.
+#[derive(Debug, Clone, Default)]
+pub struct GalleryState {
+    pub scroll_x_dip: f32,
+    pub hovered_index: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct GalleryItemLayout {
+    pub index: usize,
+    pub card_rect: DipRect,
+    pub thumb_rect: DipRect,
+    pub label_rect: DipRect,
+}
+
+impl GalleryState {
+    pub fn stride() -> f32 {
+        GALLERY_ITEM_W_DIP + GALLERY_GAP_DIP
+    }
+
+    pub fn content_width(item_count: usize) -> f32 {
+        if item_count == 0 {
+            0.0
+        } else {
+            (item_count as f32) * GALLERY_ITEM_W_DIP
+                + ((item_count - 1) as f32) * GALLERY_GAP_DIP
+                + GALLERY_PAD_X_DIP * 2.0
+        }
+    }
+
+    pub fn max_scroll(item_count: usize, client_w_dip: f32) -> f32 {
+        (Self::content_width(item_count) - client_w_dip).max(0.0)
+    }
+
+    pub fn clamp_scroll(&mut self, item_count: usize, client_w_dip: f32) {
+        let max_s = Self::max_scroll(item_count, client_w_dip);
+        self.scroll_x_dip = self.scroll_x_dip.clamp(0.0, max_s);
+    }
+
+    pub fn scroll_by(&mut self, delta_dip: f32, item_count: usize, client_w_dip: f32) {
+        self.scroll_x_dip += delta_dip;
+        self.clamp_scroll(item_count, client_w_dip);
+    }
+
+    /// Ensures the active folder item is smoothly kept inside the visible gallery strip.
+    pub fn ensure_visible(&mut self, active_idx: usize, item_count: usize, client_w_dip: f32) {
+        let max_s = Self::max_scroll(item_count, client_w_dip);
+        if max_s <= 0.0 {
+            self.scroll_x_dip = 0.0;
+            return;
+        }
+        let item_left = GALLERY_PAD_X_DIP + (active_idx as f32) * Self::stride();
+        let item_right = item_left + GALLERY_ITEM_W_DIP;
+        let pad = 24.0;
+        if item_left - pad < self.scroll_x_dip {
+            self.scroll_x_dip = (item_left - pad).max(0.0);
+        } else if item_right + pad > self.scroll_x_dip + client_w_dip {
+            self.scroll_x_dip = (item_right + pad - client_w_dip).min(max_s);
+        }
+    }
+
+    /// Computes ONLY the currently visible gallery cards (virtualized for 10,000+ file folders!).
+    pub fn visible_items(
+        &self,
+        item_count: usize,
+        client_w_dip: f32,
+        client_h_dip: f32,
+    ) -> Vec<GalleryItemLayout> {
+        if item_count == 0 {
+            return Vec::new();
+        }
+        let strip_top = (client_h_dip - GALLERY_HEIGHT_DIP).max(0.0);
+        let card_top = strip_top + (GALLERY_HEIGHT_DIP - GALLERY_ITEM_H_DIP) * 0.5;
+        let content_w = Self::content_width(item_count);
+        // Center items horizontally when they all fit (matching your ImageGlass screenshot!).
+        let start_x = if content_w < client_w_dip {
+            (client_w_dip - content_w) * 0.5 + GALLERY_PAD_X_DIP
+        } else {
+            GALLERY_PAD_X_DIP - self.scroll_x_dip
+        };
+
+        let stride = Self::stride();
+        let first_visible = if start_x < 0.0 {
+            ((-start_x) / stride).floor().max(0.0) as usize
+        } else {
+            0
+        };
+        let last_visible = (((client_w_dip - start_x) / stride).ceil().max(0.0) as usize + 1)
+            .min(item_count);
+
+        let mut out = Vec::with_capacity(last_visible.saturating_sub(first_visible));
+        for i in first_visible..last_visible {
+            let x = start_x + (i as f32) * stride;
+            let card = DipRect::new(x, card_top, GALLERY_ITEM_W_DIP, GALLERY_ITEM_H_DIP);
+            let thumb = DipRect::new(x + 6.0, card_top + 5.0, GALLERY_ITEM_W_DIP - 12.0, 56.0);
+            let label = DipRect::new(x + 4.0, card_top + 63.0, GALLERY_ITEM_W_DIP - 8.0, 16.0);
+            out.push(GalleryItemLayout {
+                index: i,
+                card_rect: card,
+                thumb_rect: thumb,
+                label_rect: label,
+            });
+        }
+        out
+    }
+
+    pub fn hit_test(
+        &self,
+        x_dip: f32,
+        y_dip: f32,
+        item_count: usize,
+        client_w_dip: f32,
+        client_h_dip: f32,
+    ) -> Option<usize> {
+        let strip_top = (client_h_dip - GALLERY_HEIGHT_DIP).max(0.0);
+        if y_dip < strip_top {
+            return None;
+        }
+        self.visible_items(item_count, client_w_dip, client_h_dip)
+            .into_iter()
+            .find(|it| it.card_rect.contains(x_dip, y_dip))
+            .map(|it| it.index)
+    }
+}
+
+/// Non-blocking subtle bottom toast message.
+#[derive(Debug, Clone)]
+pub struct ToastState {
+    pub message: String,
+    pub expires_at: Instant,
+}
+
+impl ToastState {
+    pub fn show(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            expires_at: Instant::now() + Duration::from_millis(2400),
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        Instant::now() < self.expires_at
+    }
+}
+
+/// Minimal structured Windows 11 Fluent Settings overlay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsTab {
+    General,
+    Titlebar,
+    Keybinds,
+    Backup,
+}
+
+impl SettingsTab {
+    pub const ALL: [SettingsTab; 4] = [
+        SettingsTab::General,
+        SettingsTab::Titlebar,
+        SettingsTab::Keybinds,
+        SettingsTab::Backup,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::General => "General",
+            Self::Titlebar => "Titlebar",
+            Self::Keybinds => "Keybinds",
+            Self::Backup => "Backup",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SettingsState {
+    pub open: bool,
+    pub tab: SettingsTab,
+    pub scroll_y_dip: f32,
+    pub capturing_action: Option<Action>,
+}
+
+impl Default for SettingsState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            tab: SettingsTab::General,
+            scroll_y_dip: 0.0,
+            capturing_action: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SettingsHit {
+    BackdropClose,
+    CloseButton,
+    Tab(SettingsTab),
+    ToggleSingleInstance,
+    ToggleGallery,
+    ToggleToolbar,
+    ToggleCheckerboard,
+    ToggleSidecars,
+    TogglePreserveMtime,
+    SetFileManager(FileManagerPreference),
+    PickRustyFilesPath,
+    ToggleTitlebarField(TitlebarField),
+    MoveTitlebarFieldUp(TitlebarField),
+    MoveTitlebarFieldDown(TitlebarField),
+    SetSeparator(&'static str),
+    CaptureKeybind(Action),
+    ResetKeybinds,
+    ExportConfig,
+    ImportConfig,
+    ResetAllSettings,
+}
+
+#[derive(Debug, Clone)]
+pub struct SettingsHitBox {
+    pub rect: DipRect,
+    pub hit: SettingsHit,
+}
+
+pub const SEPARATORS: &[(&str, &str)] = &[
+    ("  |  ", "Pipe ( | )"),
+    ("  •  ", "Dot ( • )"),
+    ("  -  ", "Dash ( - )"),
+    ("  /  ", "Slash ( / )"),
+];
+
+pub struct SettingsLayout {
+    pub card: DipRect,
+    pub close_rect: DipRect,
+    pub tab_rects: [(SettingsTab, DipRect); 4],
+    pub content_clip: DipRect,
+    pub hits: Vec<SettingsHitBox>,
+    pub max_scroll: f32,
+}
+
+/// Computes the exact Fluent Settings modal layout & hitboxes in DIPs (shared between renderer & mouse click).
+pub fn compute_settings_layout(
+    client_w_dip: f32,
+    client_h_dip: f32,
+    settings: &SettingsState,
+    config: &AppConfig,
+) -> SettingsLayout {
+    let card_w = 640.0_f32.min((client_w_dip - 40.0).max(360.0));
+    let card_h = 510.0_f32.min((client_h_dip - 40.0).max(320.0));
+    let card_x = (client_w_dip - card_w) * 0.5;
+    let card_y = (client_h_dip - card_h) * 0.5;
+    let card = DipRect::new(card_x, card_y, card_w, card_h);
+
+    let close_rect = DipRect::new(card.right - 38.0, card.top + 10.0, 28.0, 28.0);
+    let mut tab_rects = [(SettingsTab::General, DipRect::new(0.0, 0.0, 0.0, 0.0)); 4];
+    let mut tx = card.left + 20.0;
+    for (idx, tab) in SettingsTab::ALL.into_iter().enumerate() {
+        let r = DipRect::new(tx, card.top + 48.0, 92.0, 28.0);
+        tab_rects[idx] = (tab, r);
+        tx += 98.0;
+    }
+
+    let content_clip = DipRect::new(card.left + 16.0, card.top + 88.0, card_w - 32.0, card_h - 104.0);
+    let mut hits = Vec::new();
+    hits.push(SettingsHitBox {
+        rect: close_rect,
+        hit: SettingsHit::CloseButton,
+    });
+    for (tab, rect) in tab_rects {
+        hits.push(SettingsHitBox {
+            rect,
+            hit: SettingsHit::Tab(tab),
+        });
+    }
+
+    let inner_x = content_clip.left + 6.0;
+    let inner_w = content_clip.width() - 12.0;
+    let mut y = content_clip.top + 6.0 - settings.scroll_y_dip;
+    let content_start_y = y;
+
+    match settings.tab {
+        SettingsTab::General => {
+            let toggles = [
+                SettingsHit::ToggleSingleInstance,
+                SettingsHit::ToggleGallery,
+                SettingsHit::ToggleToolbar,
+                SettingsHit::ToggleCheckerboard,
+                SettingsHit::ToggleSidecars,
+                SettingsHit::TogglePreserveMtime,
+            ];
+            for hit in toggles {
+                let row = DipRect::new(inner_x, y, inner_w, 34.0);
+                hits.push(SettingsHitBox { rect: row, hit });
+                y += 40.0;
+            }
+            y += 10.0;
+            // File manager preference selector pills
+            let pill_w = 128.0;
+            let prefs = [
+                FileManagerPreference::Auto,
+                FileManagerPreference::RustyFiles,
+                FileManagerPreference::WindowsExplorer,
+            ];
+            for (i, pref) in prefs.into_iter().enumerate() {
+                let r = DipRect::new(inner_x + (i as f32) * (pill_w + 8.0), y + 22.0, pill_w, 28.0);
+                hits.push(SettingsHitBox {
+                    rect: r,
+                    hit: SettingsHit::SetFileManager(pref),
+                });
+            }
+            y += 62.0;
+            // Choose RustyFiles .exe button
+            hits.push(SettingsHitBox {
+                rect: DipRect::new(inner_x, y + 22.0, 210.0, 30.0),
+                hit: SettingsHit::PickRustyFilesPath,
+            });
+            y += 62.0;
+        }
+        SettingsTab::Titlebar => {
+            // Separator presets
+            let sep_w = 104.0;
+            for (i, &(sep, _)) in SEPARATORS.iter().enumerate() {
+                hits.push(SettingsHitBox {
+                    rect: DipRect::new(inner_x + (i as f32) * (sep_w + 8.0), y + 22.0, sep_w, 26.0),
+                    hit: SettingsHit::SetSeparator(sep),
+                });
+            }
+            y += 62.0;
+
+            // Ordered active fields first, followed by disabled fields
+            let ordered = ordered_titlebar_fields(config);
+            for field in ordered {
+                let toggle_r = DipRect::new(inner_x, y, inner_w - 76.0, 30.0);
+                let up_r = DipRect::new(inner_x + inner_w - 68.0, y, 30.0, 30.0);
+                let down_r = DipRect::new(inner_x + inner_w - 32.0, y, 30.0, 30.0);
+                hits.push(SettingsHitBox {
+                    rect: toggle_r,
+                    hit: SettingsHit::ToggleTitlebarField(field),
+                });
+                hits.push(SettingsHitBox {
+                    rect: up_r,
+                    hit: SettingsHit::MoveTitlebarFieldUp(field),
+                });
+                hits.push(SettingsHitBox {
+                    rect: down_r,
+                    hit: SettingsHit::MoveTitlebarFieldDown(field),
+                });
+                y += 35.0;
+            }
+        }
+        SettingsTab::Keybinds => {
+            hits.push(SettingsHitBox {
+                rect: DipRect::new(inner_x + inner_w - 170.0, y, 170.0, 28.0),
+                hit: SettingsHit::ResetKeybinds,
+            });
+            y += 38.0;
+
+            for &action in config.keybinds.keys() {
+                let badge = DipRect::new(inner_x + inner_w - 150.0, y + 2.0, 150.0, 26.0);
+                hits.push(SettingsHitBox {
+                    rect: badge,
+                    hit: SettingsHit::CaptureKeybind(action),
+                });
+                y += 33.0;
+            }
+        }
+        SettingsTab::Backup => {
+            hits.push(SettingsHitBox {
+                rect: DipRect::new(inner_x, y + 26.0, 180.0, 32.0),
+                hit: SettingsHit::ExportConfig,
+            });
+            hits.push(SettingsHitBox {
+                rect: DipRect::new(inner_x + 192.0, y + 26.0, 180.0, 32.0),
+                hit: SettingsHit::ImportConfig,
+            });
+            y += 84.0;
+            hits.push(SettingsHitBox {
+                rect: DipRect::new(inner_x, y + 26.0, 180.0, 32.0),
+                hit: SettingsHit::ResetAllSettings,
+            });
+            y += 70.0;
+        }
+    }
+
+    let total_content_h = (y - content_start_y) + 12.0;
+    let max_scroll = (total_content_h - content_clip.height()).max(0.0);
+
+    SettingsLayout {
+        card,
+        close_rect,
+        tab_rects,
+        content_clip,
+        hits,
+        max_scroll,
+    }
+}
+
+pub fn ordered_titlebar_fields(config: &AppConfig) -> Vec<TitlebarField> {
+    let mut out = config.titlebar_fields.clone();
+    for &f in TitlebarField::all() {
+        if !out.contains(&f) {
+            out.push(f);
+        }
+    }
+    out
+}
+
+pub fn hit_test_settings(layout: &SettingsLayout, x_dip: f32, y_dip: f32) -> Option<SettingsHit> {
+    if !layout.card.contains(x_dip, y_dip) {
+        return Some(SettingsHit::BackdropClose);
+    }
+    for hb in &layout.hits {
+        let is_header = matches!(hb.hit, SettingsHit::CloseButton | SettingsHit::Tab(_));
+        if !is_header && !layout.content_clip.contains(x_dip, y_dip) {
+            continue;
+        }
+        if hb.rect.contains(x_dip, y_dip) {
+            return Some(hb.hit.clone());
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toolbar_layout_keeps_buttons_in_bounds_and_non_overlapping() {
+        let layout = compute_toolbar_layout(1280.0, true, false, true, true, false, true);
+        assert_eq!(layout.buttons.len(), 14);
+        for pair in layout.buttons.windows(2) {
+            assert!(
+                pair[0].rect.right <= pair[1].rect.left + 0.01,
+                "toolbar buttons overlapped: {:?} vs {:?}",
+                pair[0].icon,
+                pair[1].icon
+            );
+        }
+        assert!(layout.buttons.last().unwrap().rect.right <= 1280.0);
+    }
+
+    #[test]
+    fn gallery_virtualization_only_emits_visible_slice_on_large_folder() {
+        let mut g = GalleryState::default();
+        g.ensure_visible(5000, 10_000, 1280.0);
+        let visible = g.visible_items(10_000, 1280.0, 800.0);
+        assert!(visible.len() <= 20, "expected virtualized slice, got {}", visible.len());
+        assert!(visible.iter().any(|v| v.index == 5000));
+    }
+
+    #[test]
+    fn settings_hit_test_detects_tabs_and_backdrop_close() {
+        let cfg = AppConfig::default();
+        let st = SettingsState {
+            open: true,
+            ..Default::default()
+        };
+        let layout = compute_settings_layout(1280.0, 800.0, &st, &cfg);
+        assert_eq!(hit_test_settings(&layout, 5.0, 5.0), Some(SettingsHit::BackdropClose));
+        let kb_tab = layout.tab_rects[2].1;
+        assert_eq!(
+            hit_test_settings(&layout, kb_tab.left + 10.0, kb_tab.top + 10.0),
+            Some(SettingsHit::Tab(SettingsTab::Keybinds))
+        );
+    }
+}

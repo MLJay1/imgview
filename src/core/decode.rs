@@ -2,14 +2,29 @@ use crate::core::canvas::ViewTransform;
 use image::ImageDecoder;
 use jxl_oxide::{AuxBoxData, EnumColourEncoding, JxlImage, RenderingIntent};
 use qcms::{DataType, Intent, Profile, Transform};
+use rawler::decoders::RawDecodeParams;
+use rawler::imgop::develop::{Intermediate, RawDevelop};
+use rawler::rawsource::RawSource;
 use std::fs;
 use std::io::Cursor;
 use std::path::Path;
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
+use zune_core::bytestream::ZCursor;
+use zune_core::colorspace::ColorSpace as ZuneColorSpace;
+use zune_core::options::DecoderOptions as ZuneOptions;
+use zune_jpeg::JpegDecoder;
 
 /// D3D11 Feature Level 11.0+ maximum 2D texture dimension.
 pub const MAX_GPU_TEXTURE_DIM: u32 = 16_384;
+
+/// Controls whether camera RAW files decode their fast embedded JPEG preview or run full demosaicing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum DecodeMode {
+    #[default]
+    FastPreview,
+    RawDemosaic,
+}
 
 /// Lightweight metadata kept in window state after GPU texture upload (pixels can be freed!).
 #[derive(Debug, Clone)]
@@ -24,6 +39,8 @@ pub struct ImageMeta {
     pub base_orientation: ViewTransform,
     /// True if any pixel has alpha < 255 (controls checkerboard & D2D alpha mode).
     pub has_alpha: bool,
+    pub is_raw: bool,
+    pub is_raw_demosaiced: bool,
     pub file_size_bytes: u64,
     pub format_name: &'static str,
     pub color_space: String,
@@ -38,17 +55,30 @@ pub struct DecodedImage {
     pub bgra: Vec<u8>,
 }
 
-pub const SUPPORTED_EXTENSIONS: &[&str] = &[
+pub const STANDARD_EXTENSIONS: &[&str] = &[
     "jpg", "jpeg", "jpe", "jfif", "png", "webp", "gif", "bmp", "tif", "tiff", "ico", "tga", "qoi",
     "jxl",
 ];
+
+pub const RAW_EXTENSIONS: &[&str] = &[
+    "cr2", "cr3", "crw", "nef", "nrw", "arw", "srf", "sr2", "dng", "raf", "orf", "rw2", "pef",
+    "srw", "3fr", "erf", "kdc", "dcr", "mrw", "iiq",
+];
+
+pub fn is_raw_extension(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    let lower = ext.to_ascii_lowercase();
+    RAW_EXTENSIONS.contains(&lower.as_str())
+}
 
 pub fn is_supported_extension(path: &Path) -> bool {
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
         return false;
     };
     let lower = ext.to_ascii_lowercase();
-    SUPPORTED_EXTENSIONS.contains(&lower.as_str())
+    STANDARD_EXTENSIONS.contains(&lower.as_str()) || RAW_EXTENSIONS.contains(&lower.as_str())
 }
 
 fn is_jxl_magic(bytes: &[u8]) -> bool {
@@ -136,7 +166,7 @@ fn normalize_exif_date(raw: &str) -> String {
     }
 }
 
-/// Properly parses the ICC `desc` tag (`desc` v2 ASCII or `mluc` v4 UTF-16BE) from the ICC header tag table.
+/// Properly parses the ICC `desc` tag (`desc` v2 ASCII or `mluc` v4 UTF-16BE) from the ICC tag table.
 pub fn parse_icc_description(icc: &[u8]) -> Option<String> {
     if icc.len() < 132 {
         return None;
@@ -160,7 +190,6 @@ pub fn parse_icc_description(icc: &[u8]) -> Option<String> {
         }
         let tag = &icc[offset..end];
         match &tag[0..4] {
-            // ICC v2 'desc'
             b"desc" => {
                 let ascii_len = u32::from_be_bytes(tag[8..12].try_into().ok()?) as usize;
                 let str_end = 12usize.checked_add(ascii_len)?.min(tag.len());
@@ -171,7 +200,6 @@ pub fn parse_icc_description(icc: &[u8]) -> Option<String> {
                     .to_string();
                 return (!s.is_empty()).then_some(s);
             }
-            // ICC v4 'mluc' (multiLocalizedUnicodeType)
             b"mluc" if tag.len() >= 28 => {
                 let rec_count = u32::from_be_bytes(tag[8..12].try_into().ok()?) as usize;
                 if rec_count == 0 {
@@ -221,7 +249,6 @@ fn friendly_icc_label(icc: &[u8]) -> String {
     }
 }
 
-/// Cached output sRGB profile (pre-cached once per process instead of per image!).
 fn cached_output_profile() -> &'static Profile {
     static OUTPUT_PROFILE: OnceLock<Box<Profile>> = OnceLock::new();
     OUTPUT_PROFILE
@@ -233,7 +260,6 @@ fn cached_output_profile() -> &'static Profile {
         .as_ref()
 }
 
-/// Returns true only for known standard gamma-encoded sRGB profiles where transform is a no-op.
 fn is_standard_srgb_icc(icc: &[u8]) -> bool {
     let Some(desc) = parse_icc_description(icc) else {
         return false;
@@ -248,7 +274,6 @@ fn is_standard_srgb_icc(icc: &[u8]) -> bool {
             || lower.contains("srgb color space profile"))
 }
 
-/// Applies ICC -> sRGB color transform directly in-place on straight (un-premultiplied) BGRA8.
 fn apply_icc_to_bgra8_in_place(bgra: &mut [u8], icc_bytes: &[u8]) {
     if is_standard_srgb_icc(icc_bytes) {
         return;
@@ -330,7 +355,6 @@ fn lumaa8_to_bgra8(gray_a: &[u8]) -> (Vec<u8>, bool) {
     (bgra, has_alpha)
 }
 
-/// Swizzles RGBA8 -> straight BGRA8 **in-place** (zero extra allocation!), returning `has_alpha`.
 fn rgba8_to_bgra8_in_place(buf: &mut [u8]) -> bool {
     let mut has_alpha = false;
     for px in buf.chunks_exact_mut(4) {
@@ -342,7 +366,6 @@ fn rgba8_to_bgra8_in_place(buf: &mut [u8]) -> bool {
     has_alpha
 }
 
-/// Premultiplies straight BGRA8 **in-place** (only called when `has_alpha == true`).
 fn premultiply_bgra8_in_place(bgra: &mut [u8]) {
     for px in bgra.chunks_exact_mut(4) {
         let a = px[3] as u32;
@@ -361,7 +384,26 @@ fn premultiply_bgra8_in_place(bgra: &mut [u8]) {
     }
 }
 
-/// Fast 2x/N-box downscale for ultra-large images exceeding D3D11's 16,384 px hardware limit.
+fn dyn_image_to_bgra(dyn_img: image::DynamicImage) -> (u32, u32, Vec<u8>, bool) {
+    let (w, h) = (dyn_img.width(), dyn_img.height());
+    let (bgra, has_alpha) = match dyn_img {
+        image::DynamicImage::ImageRgb8(rgb) => (rgb8_to_bgrx8(rgb.as_raw()), false),
+        image::DynamicImage::ImageLuma8(gray) => (luma8_to_bgrx8(gray.as_raw()), false),
+        image::DynamicImage::ImageLumaA8(gray_a) => lumaa8_to_bgra8(gray_a.as_raw()),
+        image::DynamicImage::ImageRgba8(rgba) => {
+            let mut raw = rgba.into_raw();
+            let has_alpha = rgba8_to_bgra8_in_place(&mut raw);
+            (raw, has_alpha)
+        }
+        other => {
+            let mut raw = other.into_rgba8().into_raw();
+            let has_alpha = rgba8_to_bgra8_in_place(&mut raw);
+            (raw, has_alpha)
+        }
+    };
+    (w, h, bgra, has_alpha)
+}
+
 fn downscale_bgra_if_oversized(width: u32, height: u32, bgra: Vec<u8>) -> (u32, u32, Vec<u8>) {
     if width <= MAX_GPU_TEXTURE_DIM && height <= MAX_GPU_TEXTURE_DIM {
         return (width, height, bgra);
@@ -386,6 +428,158 @@ fn downscale_bgra_if_oversized(width: u32, height: u32, bgra: Vec<u8>) -> (u32, 
     (new_w, new_h, out)
 }
 
+/// Fast single-pass f32 -> opaque BGRX8 for developed RAW images (no intermediate u16 DynamicImage!).
+fn intermediate_to_bgrx8(inter: Intermediate) -> (u32, u32, Vec<u8>) {
+    match inter {
+        Intermediate::Monochrome(pix) => {
+            let dim = pix.dim();
+            let byte_len = dim.w * dim.h * 4;
+            let mut bgra: Vec<u8> = Vec::with_capacity(byte_len);
+            let out = bgra.spare_capacity_mut();
+            for (&l, dst) in pix.data.iter().zip(out.chunks_exact_mut(4)) {
+                let v = (l.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                dst[0].write(v);
+                dst[1].write(v);
+                dst[2].write(v);
+                dst[3].write(255);
+            }
+            unsafe {
+                bgra.set_len(byte_len);
+            }
+            (dim.w as u32, dim.h as u32, bgra)
+        }
+        Intermediate::ThreeColor(pix) => {
+            let dim = pix.dim();
+            let byte_len = dim.w * dim.h * 4;
+            let mut bgra: Vec<u8> = Vec::with_capacity(byte_len);
+            let out = bgra.spare_capacity_mut();
+            for (rgb, dst) in pix.data.iter().zip(out.chunks_exact_mut(4)) {
+                dst[0].write((rgb[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
+                dst[1].write((rgb[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
+                dst[2].write((rgb[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
+                dst[3].write(255);
+            }
+            unsafe {
+                bgra.set_len(byte_len);
+            }
+            (dim.w as u32, dim.h as u32, bgra)
+        }
+        Intermediate::FourColor(pix) => {
+            let dim = pix.dim();
+            let byte_len = dim.w * dim.h * 4;
+            let mut bgra: Vec<u8> = Vec::with_capacity(byte_len);
+            let out = bgra.spare_capacity_mut();
+            for (rgba, dst) in pix.data.iter().zip(out.chunks_exact_mut(4)) {
+                dst[0].write((rgba[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
+                dst[1].write((rgba[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
+                dst[2].write((rgba[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
+                dst[3].write(255);
+            }
+            unsafe {
+                bgra.set_len(byte_len);
+            }
+            (dim.w as u32, dim.h as u32, bgra)
+        }
+    }
+}
+
+fn decode_raw_file(path: &Path, mode: DecodeMode) -> Result<DecodedImage, String> {
+    let file_size_bytes = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let rawfile = RawSource::new(path)
+        .map_err(|e| format!("Failed to open RAW {}: {e}", path.display()))?;
+    let decoder = rawler::get_decoder(&rawfile)
+        .map_err(|e| format!("Unsupported RAW {}: {e}", path.display()))?;
+    let params = RawDecodeParams::default();
+
+    let md = decoder.raw_metadata(&rawfile, &params).ok();
+    let md_orientation = md
+        .as_ref()
+        .and_then(|m| m.exif.orientation)
+        .unwrap_or(1);
+    let date_label = md
+        .as_ref()
+        .and_then(|m| {
+            m.exif
+                .create_date
+                .as_deref()
+                .or(m.exif.date_time_original.as_deref())
+                .or(m.exif.modify_date.as_deref())
+                .map(normalize_exif_date)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| format_file_mtime(path));
+
+    if mode == DecodeMode::FastPreview {
+        let preview_opt = decoder
+            .full_image(&rawfile, &params)
+            .ok()
+            .flatten()
+            .or_else(|| decoder.preview_image(&rawfile, &params).ok().flatten())
+            .or_else(|| decoder.thumbnail_image(&rawfile, &params).ok().flatten());
+
+        if let Some(dyn_img) = preview_opt {
+            let (w, h, mut bgra, has_alpha) = dyn_image_to_bgra(dyn_img);
+            if has_alpha {
+                premultiply_bgra8_in_place(&mut bgra);
+            }
+            let (tw, th, bgra) = downscale_bgra_if_oversized(w, h, bgra);
+            return Ok(DecodedImage {
+                meta: ImageMeta {
+                    texture_width: tw,
+                    texture_height: th,
+                    natural_width: w,
+                    natural_height: h,
+                    base_orientation: ViewTransform::from_exif(md_orientation),
+                    has_alpha,
+                    is_raw: true,
+                    is_raw_demosaiced: false,
+                    file_size_bytes,
+                    format_name: "RAW Preview",
+                    color_space: "sRGB (RAW Preview)".to_string(),
+                    date_label,
+                },
+                bgra,
+            });
+        }
+    }
+
+    // Full RAW sensor decode & sRGB development (either explicitly requested via `D` or fallback).
+    let raw_image = decoder
+        .raw_image(&rawfile, &params, false)
+        .map_err(|e| format!("RAW sensor decode failed: {e}"))?;
+    let orientation_u16 = {
+        let raw_o = raw_image.orientation.to_u16();
+        if raw_o > 1 && raw_o <= 8 {
+            raw_o
+        } else {
+            md_orientation
+        }
+    };
+    let developed = RawDevelop::default()
+        .develop_intermediate(&raw_image)
+        .map_err(|e| format!("RAW demosaic failed: {e}"))?;
+    let (w, h, bgra) = intermediate_to_bgrx8(developed);
+    let (tw, th, bgra) = downscale_bgra_if_oversized(w, h, bgra);
+
+    Ok(DecodedImage {
+        meta: ImageMeta {
+            texture_width: tw,
+            texture_height: th,
+            natural_width: w,
+            natural_height: h,
+            base_orientation: ViewTransform::from_exif(orientation_u16),
+            has_alpha: false,
+            is_raw: true,
+            is_raw_demosaiced: true,
+            file_size_bytes,
+            format_name: "RAW",
+            color_space: "sRGB (RAW)".to_string(),
+            date_label,
+        },
+        bgra,
+    })
+}
+
 struct JxlDecoded {
     width: u32,
     height: u32,
@@ -401,7 +595,6 @@ fn decode_jxl_bytes(bytes: &[u8]) -> Result<JxlDecoded, String> {
         .read(Cursor::new(bytes))
         .map_err(|e| format!("JXL open failed: {e}"))?;
 
-    // Extract EXIF from JXL container (handles Brotli-compressed `brob` EXIF boxes automatically!).
     let exif = match image.aux_boxes().first_exif() {
         Ok(AuxBoxData::Data(raw_exif)) => {
             let off = raw_exif.tiff_header_offset() as usize;
@@ -413,7 +606,6 @@ fn decode_jxl_bytes(bytes: &[u8]) -> Result<JxlDecoded, String> {
         },
     };
 
-    // Remember original color space label before requesting sRGB rendering.
     let original_icc = image.rendered_icc();
     let original_label = if !original_icc.is_empty() {
         friendly_icc_label(&original_icc)
@@ -421,16 +613,12 @@ fn decode_jxl_bytes(bytes: &[u8]) -> Result<JxlDecoded, String> {
         "sRGB".to_string()
     };
 
-    // Ask jxl-oxide to render directly to perceptual sRGB in float space (handles linear, XYB,
-    // Display P3, grayscale, etc. cleanly without 8-bit banding or linear-darkness bugs).
     image.request_color_encoding(EnumColourEncoding::srgb(RenderingIntent::Perceptual));
 
     let render = image
         .render_frame(0)
         .map_err(|e| format!("JXL render failed: {e}"))?;
 
-    // Use `stream()` so jxl-oxide writes ONLY color + alpha channels directly to u8
-    // (avoiding a giant intermediate f32 FrameBuffer and ignoring depth/spot extra channels!).
     let mut stream = render.stream();
     let width = stream.width();
     let height = stream.height();
@@ -448,7 +636,6 @@ fn decode_jxl_bytes(bytes: &[u8]) -> Result<JxlDecoded, String> {
             (raw, has_alpha)
         }
         _ => {
-            // CMYK / CMYKA (rare): simple CMYK -> BGRA conversion
             let mut out = vec![255u8; pixel_count * 4];
             let mut has_alpha = false;
             for (src, dst) in raw.chunks_exact(channels).zip(out.chunks_exact_mut(4)) {
@@ -471,8 +658,6 @@ fn decode_jxl_bytes(bytes: &[u8]) -> Result<JxlDecoded, String> {
         }
     };
 
-    // If jxl-oxide couldn't internally convert a custom embedded ICC profile to sRGB,
-    // `rendered_icc()` will still contain that non-sRGB ICC so qcms can apply it.
     let rendered_icc = image.rendered_icc();
     let icc_to_apply = (!rendered_icc.is_empty() && !is_standard_srgb_icc(&rendered_icc))
         .then_some(rendered_icc);
@@ -510,7 +695,6 @@ fn format_file_mtime(path: &Path) -> Option<String> {
 
 fn format_system_time_utc_approx(t: SystemTime) -> Option<String> {
     let secs = t.duration_since(UNIX_EPOCH).ok()?.as_secs();
-    // Howard Hinnant's civil_from_days algorithm (zero external crate overhead).
     let days = (secs / 86_400) as i64;
     let rem = secs % 86_400;
     let hour = rem / 3_600;
@@ -532,8 +716,11 @@ fn format_system_time_utc_approx(t: SystemTime) -> Option<String> {
     ))
 }
 
-/// Decodes an image file into BGRA8 + metadata with minimal memory copies.
-pub fn decode_file(path: &Path) -> Result<DecodedImage, String> {
+/// Decodes an image file with the requested mode (`FastPreview` or `RawDemosaic`).
+pub fn decode_file_with_mode(path: &Path, mode: DecodeMode) -> Result<DecodedImage, String> {
+    if is_raw_extension(path) {
+        return decode_raw_file(path, mode);
+    }
     let bytes = fs::read(path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
     let file_size_bytes = bytes.len() as u64;
     let mut decoded = decode_bytes(&bytes, file_size_bytes, path)?;
@@ -541,6 +728,32 @@ pub fn decode_file(path: &Path) -> Result<DecodedImage, String> {
         decoded.meta.date_label = format_file_mtime(path);
     }
     Ok(decoded)
+}
+
+pub fn decode_file(path: &Path) -> Result<DecodedImage, String> {
+    decode_file_with_mode(path, DecodeMode::FastPreview)
+}
+
+fn is_jpeg_magic(bytes: &[u8]) -> bool {
+    bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF
+}
+
+/// Direct SIMD `zune-jpeg` -> BGRA8 fast path: decodes YCbCr straight into BGRA8
+/// with zero intermediate RGB8 buffer and zero R<->B swizzle pass!
+fn decode_jpeg_direct_bgra(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>, Option<Vec<u8>>), String> {
+    let opts = ZuneOptions::default().jpeg_set_out_colorspace(ZuneColorSpace::BGRA);
+    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(bytes), opts);
+    decoder
+        .decode_headers()
+        .map_err(|e| format!("JPEG header decode failed: {e:?}"))?;
+    let icc = decoder.icc_profile();
+    let info = decoder
+        .info()
+        .ok_or_else(|| "JPEG missing header info".to_string())?;
+    let bgra = decoder
+        .decode()
+        .map_err(|e| format!("JPEG decode failed: {e:?}"))?;
+    Ok((u32::from(info.width), u32::from(info.height), bgra, icc))
 }
 
 pub fn decode_bytes(
@@ -564,7 +777,6 @@ pub fn decode_bytes(
         base_orientation,
         date_label,
     ) = if ext_is_jxl || is_jxl_magic(bytes) {
-        // jxl-oxide `stream()` already applies JXL orientation, so GPU base_orientation is IDENTITY.
         let jxl = decode_jxl_bytes(bytes)?;
         (
             jxl.width,
@@ -576,6 +788,27 @@ pub fn decode_bytes(
             "JPEG XL",
             ViewTransform::IDENTITY,
             jxl.exif.date_taken,
+        )
+    } else if is_jpeg_magic(bytes) {
+        let exif_summary = parse_exif_from_container(bytes);
+        let (w, h, bgra_straight, icc) = decode_jpeg_direct_bgra(bytes)?;
+        let color_space = if let Some(ref icc_bytes) = icc {
+            friendly_icc_label(icc_bytes)
+        } else {
+            exif_summary
+                .exif_color_space
+                .unwrap_or_else(|| "sRGB".to_string())
+        };
+        (
+            w,
+            h,
+            bgra_straight,
+            false,
+            icc,
+            color_space,
+            "JPEG",
+            ViewTransform::from_exif(exif_summary.orientation),
+            exif_summary.date_taken,
         )
     } else {
         let exif_summary = parse_exif_from_container(bytes);
@@ -592,24 +825,7 @@ pub fn decode_bytes(
         let dyn_img = image::DynamicImage::from_decoder(decoder)
             .map_err(|e| format!("Image decode failed: {e}"))?;
 
-        let (w, h) = (dyn_img.width(), dyn_img.height());
-        // Zero-extra-copy fast paths by native decoded pixel layout!
-        let (bgra_straight, has_alpha) = match dyn_img {
-            image::DynamicImage::ImageRgb8(rgb) => (rgb8_to_bgrx8(rgb.as_raw()), false),
-            image::DynamicImage::ImageLuma8(gray) => (luma8_to_bgrx8(gray.as_raw()), false),
-            image::DynamicImage::ImageLumaA8(gray_a) => lumaa8_to_bgra8(gray_a.as_raw()),
-            image::DynamicImage::ImageRgba8(rgba) => {
-                let mut raw = rgba.into_raw();
-                let has_alpha = rgba8_to_bgra8_in_place(&mut raw);
-                (raw, has_alpha)
-            }
-            other => {
-                let mut raw = other.into_rgba8().into_raw();
-                let has_alpha = rgba8_to_bgra8_in_place(&mut raw);
-                (raw, has_alpha)
-            }
-        };
-
+        let (w, h, bgra_straight, has_alpha) = dyn_image_to_bgra(dyn_img);
         let color_space = if let Some(ref icc_bytes) = icc {
             friendly_icc_label(icc_bytes)
         } else {
@@ -631,7 +847,6 @@ pub fn decode_bytes(
         )
     };
 
-    // Apply ICC transform on straight BGRA8 before premultiplication.
     if let Some(ref icc_bytes) = icc_to_apply {
         apply_icc_to_bgra8_in_place(&mut bgra, icc_bytes);
     }
@@ -651,6 +866,8 @@ pub fn decode_bytes(
             natural_height,
             base_orientation,
             has_alpha,
+            is_raw: false,
+            is_raw_demosaiced: false,
             file_size_bytes,
             format_name,
             color_space,
@@ -663,6 +880,7 @@ pub fn decode_bytes(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     #[test]
     fn decodes_synthetic_transparent_png_and_premultiplies_alpha() {
@@ -706,7 +924,6 @@ mod tests {
 
     #[test]
     fn icc_desc_parser_reads_v2_description_tag_only() {
-        // Minimal synthetic ICC v2 header + 1 'desc' tag = "Display P3"
         let mut icc = vec![0u8; 200];
         icc[128..132].copy_from_slice(&1u32.to_be_bytes());
         icc[132..136].copy_from_slice(b"desc");
@@ -729,5 +946,70 @@ mod tests {
             0x00, 0x00, 0x00, 0x0C, 0x4A, 0x58, 0x4C, 0x20, 0x0D, 0x0A, 0x87, 0x0A
         ]));
         assert!(!is_jxl_magic(&[0x89, 0x50, 0x4E, 0x47]));
+    }
+
+    #[test]
+    fn decodes_real_test_assets_if_present() {
+        let dir = Path::new("test_assets");
+        if !dir.exists() {
+            return;
+        }
+        let mut entries: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| is_supported_extension(p))
+            .collect();
+        entries.sort();
+        assert!(!entries.is_empty());
+
+        for path in &entries {
+            let t0 = Instant::now();
+            let decoded = decode_file_with_mode(path, DecodeMode::FastPreview)
+                .unwrap_or_else(|e| panic!("FastPreview failed on {}: {e}", path.display()));
+            let dt = t0.elapsed();
+            println!(
+                "[FastPreview] {:32} {}x{} fmt={:11} orient={:?} cs={:18} date={:?} in {:?}",
+                path.file_name().unwrap().to_string_lossy(),
+                decoded.meta.natural_width,
+                decoded.meta.natural_height,
+                decoded.meta.format_name,
+                decoded.meta.base_orientation,
+                decoded.meta.color_space,
+                decoded.meta.date_label,
+                dt
+            );
+            assert!(decoded.meta.natural_width > 0 && decoded.meta.natural_height > 0);
+        }
+
+        // Also test full RAW demosaicing on the first CR3 and first ARW and verify orientation parity!
+        for ext in ["cr3", "arw"] {
+            if let Some(raw_path) = entries.iter().find(|p| {
+                p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case(ext))
+            }) {
+                let preview = decode_file_with_mode(raw_path, DecodeMode::FastPreview).unwrap();
+                let t0 = Instant::now();
+                let demosaiced = decode_file_with_mode(raw_path, DecodeMode::RawDemosaic)
+                    .unwrap_or_else(|e| panic!("RawDemosaic failed on {}: {e}", raw_path.display()));
+                let dt = t0.elapsed();
+                println!(
+                    "[RawDemosaic] {:32} {}x{} orient={:?} in {:?}",
+                    raw_path.file_name().unwrap().to_string_lossy(),
+                    demosaiced.meta.natural_width,
+                    demosaiced.meta.natural_height,
+                    demosaiced.meta.base_orientation,
+                    dt
+                );
+                assert!(demosaiced.meta.is_raw && demosaiced.meta.is_raw_demosaiced);
+                assert_eq!(
+                    preview.meta.base_orientation,
+                    demosaiced.meta.base_orientation,
+                    "Preview and demosaiced RAW must agree on orientation for {}",
+                    raw_path.display()
+                );
+                assert!(demosaiced.meta.natural_width > 1000 && demosaiced.meta.natural_height > 1000);
+            }
+        }
     }
 }
