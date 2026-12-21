@@ -7,7 +7,21 @@ use crate::core::config::AppConfig;
 use std::path::PathBuf;
 
 fn main() {
-    let initial_path = std::env::args_os().nth(1).map(PathBuf::from);
+    let first_arg = std::env::args_os().nth(1);
+    if let Some(ref arg) = first_arg {
+        if arg == "--register" {
+            if platform::windows::register::register_default_app().is_ok() {
+                platform::windows::register::open_windows_default_apps_settings();
+            }
+            return;
+        }
+        if arg == "--unregister" {
+            let _ = platform::windows::register::unregister_default_app();
+            return;
+        }
+    }
+
+    let initial_path = first_arg.map(PathBuf::from);
     let config = AppConfig::default_config_path()
         .map(|p| AppConfig::load_or_default(&p))
         .unwrap_or_default();

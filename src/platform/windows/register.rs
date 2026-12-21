@@ -1,0 +1,231 @@
+use std::path::Path;
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
+};
+use windows::Win32::UI::Shell::{SHChangeNotify, ShellExecuteW, SHCNE_ASSOCCHANGED, SHCNF_IDLIST};
+use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows::core::{w, PCWSTR};
+
+pub const REGISTERED_EXTENSIONS: &[&str] = &[
+    ".jpg", ".jpeg", ".png", ".webp", ".jxl", ".gif", ".bmp", ".tif", ".tiff", ".ico", ".tga",
+    ".qoi", ".cr2", ".cr3", ".nef", ".nrw", ".arw", ".dng", ".raf", ".orf", ".rw2", ".pef", ".srw",
+];
+
+fn to_wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn set_hkcu_sz(subkey: &str, value_name: Option<&str>, data: &str) -> Result<(), String> {
+    let subkey_w = to_wide_null(subkey);
+    let val_w = value_name.map(to_wide_null);
+    let data_w = to_wide_null(data);
+    let data_bytes: &[u8] = unsafe {
+        std::slice::from_raw_parts(
+            data_w.as_ptr() as *const u8,
+            data_w.len() * std::mem::size_of::<u16>(),
+        )
+    };
+
+    unsafe {
+        let mut hkey = HKEY::default();
+        let status = RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey_w.as_ptr()),
+            Some(0),
+            PCWSTR::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_WRITE,
+            None,
+            &mut hkey,
+            None,
+        );
+        if status.is_err() {
+            return Err(format!("Failed to open registry key HKCU\\{subkey}: {status:?}"));
+        }
+        let name_ptr = val_w
+            .as_ref()
+            .map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr()));
+        let set_status = RegSetValueExW(hkey, name_ptr, Some(0), REG_SZ, Some(data_bytes));
+        let _ = RegCloseKey(hkey);
+        if set_status.is_err() {
+            return Err(format!("Failed to set registry value in HKCU\\{subkey}: {set_status:?}"));
+        }
+    }
+    Ok(())
+}
+
+fn clean_exe_path(exe: &Path) -> String {
+    let s = exe.to_string_lossy();
+    if let Some(stripped) = s.strip_prefix(r"\\?\") {
+        stripped.to_string()
+    } else {
+        s.into_owned()
+    }
+}
+
+/// Registers the currently running `imgview.exe` in per-user `HKCU` (`RegisteredApplications`,
+/// `Capabilities\FileAssociations`, `ProgID`, and `Open With` `Applications\imgview.exe`).
+/// Requires zero administrator privileges and makes `imgview` appear cleanly in Windows 11
+/// **Settings -> Apps -> Default apps** and **Open With**.
+pub fn register_default_app() -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| format!("Failed to locate imgview.exe: {e}"))?;
+    let exe_str = clean_exe_path(&exe);
+    let open_cmd = format!("\"{exe_str}\" \"%1\"");
+    let icon_val = format!("\"{exe_str}\",0");
+
+    // 1. Open With registration (`Applications\imgview.exe`)
+    set_hkcu_sz(
+        r"Software\Classes\Applications\imgview.exe",
+        Some("FriendlyAppName"),
+        "imgview",
+    )?;
+    set_hkcu_sz(
+        r"Software\Classes\Applications\imgview.exe\DefaultIcon",
+        None,
+        &icon_val,
+    )?;
+    set_hkcu_sz(
+        r"Software\Classes\Applications\imgview.exe\shell\open\command",
+        None,
+        &open_cmd,
+    )?;
+    for ext in REGISTERED_EXTENSIONS {
+        set_hkcu_sz(
+            r"Software\Classes\Applications\imgview.exe\SupportedTypes",
+            Some(ext),
+            "",
+        )?;
+    }
+
+    // 2. ProgID (`ImgView.Image`)
+    set_hkcu_sz(r"Software\Classes\ImgView.Image", None, "imgview Image")?;
+    set_hkcu_sz(r"Software\Classes\ImgView.Image\DefaultIcon", None, &icon_val)?;
+    set_hkcu_sz(
+        r"Software\Classes\ImgView.Image\shell\open\command",
+        None,
+        &open_cmd,
+    )?;
+
+    // 3. Windows 11 Default Apps Capabilities + RegisteredApplications
+    set_hkcu_sz(
+        r"Software\imgview\Capabilities",
+        Some("ApplicationName"),
+        "imgview",
+    )?;
+    set_hkcu_sz(
+        r"Software\imgview\Capabilities",
+        Some("ApplicationDescription"),
+        "Ultra-fast, lightweight Windows 11 image viewer with JPEG XL and RAW support",
+    )?;
+    set_hkcu_sz(
+        r"Software\imgview\Capabilities",
+        Some("ApplicationIcon"),
+        &icon_val,
+    )?;
+    for ext in REGISTERED_EXTENSIONS {
+        set_hkcu_sz(
+            r"Software\imgview\Capabilities\FileAssociations",
+            Some(ext),
+            "ImgView.Image",
+        )?;
+        // Also advertise ProgID under each extension's OpenWithProgids
+        set_hkcu_sz(
+            &format!(r"Software\Classes\{ext}\OpenWithProgids"),
+            Some("ImgView.Image"),
+            "",
+        )?;
+    }
+    set_hkcu_sz(
+        r"Software\RegisteredApplications",
+        Some("imgview"),
+        r"Software\imgview\Capabilities",
+    )?;
+
+    unsafe {
+        SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
+    }
+    Ok(())
+}
+
+/// Removes all per-user `imgview` file-association registration entries from `HKCU`.
+pub fn unregister_default_app() -> Result<(), String> {
+    unsafe {
+        for key in [
+            r"Software\imgview",
+            r"Software\Classes\ImgView.Image",
+            r"Software\Classes\Applications\imgview.exe",
+        ] {
+            let w = to_wide_null(key);
+            let _ = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(w.as_ptr()));
+        }
+
+        let reg_apps = to_wide_null(r"Software\RegisteredApplications");
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(reg_apps.as_ptr()),
+            Some(0),
+            KEY_SET_VALUE,
+            &mut hkey,
+        )
+        .is_ok()
+        {
+            let _ = RegDeleteValueW(hkey, w!("imgview"));
+            let _ = RegCloseKey(hkey);
+        }
+
+        for ext in REGISTERED_EXTENSIONS {
+            let sub = to_wide_null(&format!(r"Software\Classes\{ext}\OpenWithProgids"));
+            let mut ehkey = HKEY::default();
+            if RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(sub.as_ptr()),
+                Some(0),
+                KEY_SET_VALUE,
+                &mut ehkey,
+            )
+            .is_ok()
+            {
+                let _ = RegDeleteValueW(ehkey, w!("ImgView.Image"));
+                let _ = RegCloseKey(ehkey);
+            }
+        }
+
+        SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
+    }
+    Ok(())
+}
+
+/// Opens Windows 11 **Settings -> Apps -> Default apps** directly to the `imgview` entry.
+pub fn open_windows_default_apps_settings() {
+    unsafe {
+        let uri = w!("ms-settings:defaultapps?registeredAppUser=imgview");
+        let res = ShellExecuteW(None, w!("open"), uri, PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+        if (res.0 as isize) <= 32 {
+            let _ = ShellExecuteW(
+                None,
+                w!("open"),
+                w!("ms-settings:defaultapps"),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registered_extensions_include_common_jxl_and_raw() {
+        assert!(REGISTERED_EXTENSIONS.contains(&".jpg"));
+        assert!(REGISTERED_EXTENSIONS.contains(&".png"));
+        assert!(REGISTERED_EXTENSIONS.contains(&".webp"));
+        assert!(REGISTERED_EXTENSIONS.contains(&".jxl"));
+        assert!(REGISTERED_EXTENSIONS.contains(&".cr3"));
+        assert!(REGISTERED_EXTENSIONS.contains(&".arw"));
+    }
+}

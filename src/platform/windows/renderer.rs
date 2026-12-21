@@ -1285,6 +1285,27 @@ impl D2DRenderer {
                         "Choose rustyfiles.exe…",
                         false,
                     );
+                    y += 66.0;
+                    draw_text(
+                        ctx,
+                        "Windows 11 Default Image Viewer",
+                        &tr.ui_left,
+                        DipRect::new(inner_x, y, inner_w, 20.0),
+                        &self.dev.text_muted_brush,
+                        true,
+                    );
+                    self.draw_pill_button(
+                        tr,
+                        DipRect::new(inner_x, y + 22.0, 224.0, 30.0),
+                        "Register & Open Default Apps",
+                        true,
+                    );
+                    self.draw_pill_button(
+                        tr,
+                        DipRect::new(inner_x + 234.0, y + 22.0, 120.0, 30.0),
+                        "Unregister",
+                        false,
+                    );
                 }
                 SettingsTab::Titlebar => {
                     draw_text(

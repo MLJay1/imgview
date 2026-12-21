@@ -17,6 +17,9 @@ use crate::platform::windows::menu::{
     MenuCommand,
 };
 use crate::platform::windows::pipe::SingleInstanceServer;
+use crate::platform::windows::register::{
+    open_windows_default_apps_settings, register_default_app, unregister_default_app,
+};
 use crate::platform::windows::renderer::{D2DRenderer, RenderFrameParams, RenderOutcome};
 use crate::platform::windows::reveal::reveal_in_file_manager;
 use crate::platform::windows::ui::{
@@ -46,7 +49,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, GetWindowLongPtrW,
-    IsIconic, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW,
+    IsIconic, KillTimer, LoadCursorW, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW,
     SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
     TranslateMessage, CW_USEDEFAULT, GWLP_USERDATA, IDC_ARROW, MSG, SWP_NOACTIVATE, SWP_NOZORDER,
     SW_RESTORE, SW_SHOW, WM_APP, WM_CAPTURECHANGED, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES,
@@ -910,6 +913,23 @@ impl WindowState {
                 DeferredOp::None
             }
             SettingsHit::PickRustyFilesPath => DeferredOp::PickRustyFiles,
+            SettingsHit::RegisterDefaultApp => {
+                match register_default_app() {
+                    Ok(()) => {
+                        open_windows_default_apps_settings();
+                        self.show_toast("Registered imgview — opening Windows Default Apps");
+                    }
+                    Err(e) => self.show_toast(e),
+                }
+                DeferredOp::None
+            }
+            SettingsHit::UnregisterDefaultApp => {
+                match unregister_default_app() {
+                    Ok(()) => self.show_toast("Removed imgview file-association registration"),
+                    Err(e) => self.show_toast(e),
+                }
+                DeferredOp::None
+            }
             SettingsHit::ToggleTitlebarField(field) => {
                 if let Some(pos) = self.config.titlebar_fields.iter().position(|f| *f == field) {
                     self.config.titlebar_fields.remove(pos);
@@ -1158,9 +1178,11 @@ pub fn run(config: AppConfig, early_decode: Option<EarlyDecodeHandle>) -> window
     unsafe {
         let instance = GetModuleHandleW(None)?;
         let class_name = w!("ImgViewMainWindow");
+        let app_icon = LoadIconW(Some(instance.into()), PCWSTR(1 as *const u16)).unwrap_or_default();
         let wnd_class = WNDCLASSW {
             lpfnWndProc: Some(wnd_proc),
             hInstance: instance.into(),
+            hIcon: app_icon,
             hCursor: LoadCursorW(None, IDC_ARROW)?,
             lpszClassName: class_name,
             ..Default::default()

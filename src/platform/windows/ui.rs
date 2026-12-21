@@ -346,6 +346,8 @@ pub fn settings_tooltip(hit: &SettingsHit) -> Option<&'static str> {
         SettingsHit::SetFileManager(FileManagerPreference::RustyFiles) => Some("Always reveal files in RustyFiles"),
         SettingsHit::SetFileManager(FileManagerPreference::WindowsExplorer) => Some("Always reveal files in Windows Explorer"),
         SettingsHit::PickRustyFilesPath => Some("Browse for rustyfiles.exe"),
+        SettingsHit::RegisterDefaultApp => Some("Register imgview in Windows 11 Default Apps & Open With"),
+        SettingsHit::UnregisterDefaultApp => Some("Remove imgview file-association registration"),
         SettingsHit::MoveTitlebarFieldUp(_) => Some("Move column left"),
         SettingsHit::MoveTitlebarFieldDown(_) => Some("Move column right"),
         SettingsHit::CaptureKeybind(_) => Some("Click, then press a key combo (Esc cancels)"),
@@ -436,6 +438,8 @@ pub enum SettingsHit {
     TogglePreserveMtime,
     SetFileManager(FileManagerPreference),
     PickRustyFilesPath,
+    RegisterDefaultApp,
+    UnregisterDefaultApp,
     ToggleTitlebarField(TitlebarField),
     MoveTitlebarFieldUp(TitlebarField),
     MoveTitlebarFieldDown(TitlebarField),
@@ -545,7 +549,17 @@ pub fn compute_settings_layout(
                 rect: DipRect::new(inner_x, y + 22.0, 210.0, 30.0),
                 hit: SettingsHit::PickRustyFilesPath,
             });
-            y += 62.0;
+            y += 66.0;
+            // Windows 11 Default Apps Registration buttons
+            hits.push(SettingsHitBox {
+                rect: DipRect::new(inner_x, y + 22.0, 224.0, 30.0),
+                hit: SettingsHit::RegisterDefaultApp,
+            });
+            hits.push(SettingsHitBox {
+                rect: DipRect::new(inner_x + 234.0, y + 22.0, 120.0, 30.0),
+                hit: SettingsHit::UnregisterDefaultApp,
+            });
+            y += 64.0;
         }
         SettingsTab::Titlebar => {
             // Separator presets
