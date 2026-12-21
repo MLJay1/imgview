@@ -1,10 +1,11 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::Instant;
 use windows::Win32::Foundation::{CloseHandle, FILETIME, INVALID_HANDLE_VALUE};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, GetFileTime, MoveFileExW, ReplaceFileW, SetFileTime, FILE_ATTRIBUTE_NORMAL,
@@ -1111,18 +1112,248 @@ fn write_jxl_metadata(bytes: &[u8], kind: ContainerKind, meta: ImageRatingMeta) 
 // Public Read / Crash-Safe Atomic Write API
 // ============================================================================
 
+/// Fast header-only / chunk-seeking container metadata reader so rating lookups across
+/// 300+ files never load 15–50 MB of compressed image pixels into RAM.
+fn read_exact_opt<R: Read>(r: &mut R, buf: &mut [u8]) -> bool {
+    r.read_exact(buf).is_ok()
+}
+
+fn read_jpeg_exif_xmp_stream<R: Read + Seek>(r: &mut R) -> (Option<Vec<u8>>, Option<String>) {
+    let mut exif = None;
+    let mut xmp = None;
+    if r.seek(SeekFrom::Start(2)).is_err() {
+        return (None, None);
+    }
+    let mut byte = [0u8; 1];
+    let mut len_buf = [0u8; 2];
+    loop {
+        if !read_exact_opt(r, &mut byte) || byte[0] != 0xFF {
+            break;
+        }
+        while byte[0] == 0xFF {
+            if !read_exact_opt(r, &mut byte) {
+                return (exif, xmp);
+            }
+        }
+        let marker = byte[0];
+        if marker == 0xDA || marker == 0xD9 {
+            break;
+        }
+        if (0xD0..=0xD8).contains(&marker) || marker == 0x01 {
+            continue;
+        }
+        if !read_exact_opt(r, &mut len_buf) {
+            break;
+        }
+        let seg_len = u16::from_be_bytes(len_buf) as usize;
+        if seg_len < 2 {
+            break;
+        }
+        let payload_len = seg_len - 2;
+        if marker == 0xE1 && (exif.is_none() || xmp.is_none()) {
+            let mut payload = vec![0u8; payload_len];
+            if !read_exact_opt(r, &mut payload) {
+                break;
+            }
+            if exif.is_none() && payload.starts_with(JPEG_EXIF_PREFIX) {
+                exif = Some(payload[JPEG_EXIF_PREFIX.len()..].to_vec());
+            } else if xmp.is_none()
+                && payload.starts_with(JPEG_XMP_PREFIX)
+                && let Ok(s) = std::str::from_utf8(&payload[JPEG_XMP_PREFIX.len()..])
+            {
+                xmp = Some(s.to_string());
+            }
+            if exif.is_some() && xmp.is_some() {
+                break;
+            }
+        } else if r.seek(SeekFrom::Current(payload_len as i64)).is_err() {
+            break;
+        }
+    }
+    (exif, xmp)
+}
+
+fn read_png_exif_xmp_stream<R: Read + Seek>(r: &mut R) -> (Option<Vec<u8>>, Option<String>) {
+    let mut exif = None;
+    let mut xmp = None;
+    if r.seek(SeekFrom::Start(8)).is_err() {
+        return (None, None);
+    }
+    let mut hdr = [0u8; 8];
+    while read_exact_opt(r, &mut hdr) {
+        let len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as u64;
+        let ctype = &hdr[4..8];
+        if ctype == b"IEND" {
+            break;
+        }
+        if ctype == b"eXIf" && exif.is_none() && len <= 4 * 1024 * 1024 {
+            let mut data = vec![0u8; len as usize];
+            if !read_exact_opt(r, &mut data) {
+                break;
+            }
+            exif = Some(data);
+            if r.seek(SeekFrom::Current(4)).is_err() {
+                break;
+            }
+        } else if ctype == b"iTXt" && xmp.is_none() && len <= 4 * 1024 * 1024 {
+            let mut data = vec![0u8; len as usize];
+            if !read_exact_opt(r, &mut data) {
+                break;
+            }
+            if let Some(s) = png_is_xmp_itxt(&data) {
+                xmp = Some(s);
+            }
+            if r.seek(SeekFrom::Current(4)).is_err() {
+                break;
+            }
+        } else if r.seek(SeekFrom::Current(len as i64 + 4)).is_err() {
+            break;
+        }
+        if exif.is_some() && xmp.is_some() {
+            break;
+        }
+    }
+    (exif, xmp)
+}
+
+fn read_webp_exif_xmp_stream<R: Read + Seek>(r: &mut R) -> (Option<Vec<u8>>, Option<String>) {
+    let mut exif = None;
+    let mut xmp = None;
+    if r.seek(SeekFrom::Start(12)).is_err() {
+        return (None, None);
+    }
+    let mut hdr = [0u8; 8];
+    while read_exact_opt(r, &mut hdr) {
+        let fourcc = &hdr[0..4];
+        let len = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as u64;
+        let pad = len & 1;
+        if fourcc == b"EXIF" && exif.is_none() && len <= 4 * 1024 * 1024 {
+            let mut data = vec![0u8; len as usize];
+            if !read_exact_opt(r, &mut data) {
+                break;
+            }
+            let tiff = data.strip_prefix(JPEG_EXIF_PREFIX).unwrap_or(&data);
+            exif = Some(tiff.to_vec());
+            if pad > 0 && r.seek(SeekFrom::Current(1)).is_err() {
+                break;
+            }
+        } else if fourcc == b"XMP " && xmp.is_none() && len <= 4 * 1024 * 1024 {
+            let mut data = vec![0u8; len as usize];
+            if !read_exact_opt(r, &mut data) {
+                break;
+            }
+            if let Ok(s) = std::str::from_utf8(&data) {
+                xmp = Some(s.to_string());
+            }
+            if pad > 0 && r.seek(SeekFrom::Current(1)).is_err() {
+                break;
+            }
+        } else if r.seek(SeekFrom::Current((len + pad) as i64)).is_err() {
+            break;
+        }
+        if exif.is_some() && xmp.is_some() {
+            break;
+        }
+    }
+    (exif, xmp)
+}
+
+fn read_jxl_exif_xmp_stream<R: Read + Seek>(r: &mut R) -> (Option<Vec<u8>>, Option<String>) {
+    let mut exif = None;
+    let mut xmp = None;
+    let Ok(file_len) = r.seek(SeekFrom::End(0)) else {
+        return (None, None);
+    };
+    if r.seek(SeekFrom::Start(0)).is_err() {
+        return (None, None);
+    }
+    let mut pos = 0u64;
+    let mut hdr = [0u8; 8];
+    while pos + 8 <= file_len {
+        if !read_exact_opt(r, &mut hdr) {
+            break;
+        }
+        let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as u64;
+        let box_type = &hdr[4..8];
+        let (header_len, total_len) = if size32 == 1 {
+            let mut ext = [0u8; 8];
+            if !read_exact_opt(r, &mut ext) {
+                break;
+            }
+            let size64 = u64::from_be_bytes(ext);
+            if size64 < 16 {
+                break;
+            }
+            (16u64, size64)
+        } else if size32 == 0 {
+            (8u64, file_len - pos)
+        } else {
+            if size32 < 8 {
+                break;
+            }
+            (8u64, size32)
+        };
+        let payload_len = total_len - header_len;
+        let next_pos = match pos.checked_add(total_len) {
+            Some(v) if v <= file_len => v,
+            _ => break,
+        };
+        let want_box = (box_type == b"Exif" && exif.is_none())
+            || (box_type == b"xml " && xmp.is_none())
+            || (box_type == b"brob" && (exif.is_none() || xmp.is_none()));
+        if want_box && payload_len <= 4 * 1024 * 1024 {
+            let mut payload = vec![0u8; payload_len as usize];
+            if !read_exact_opt(r, &mut payload) {
+                break;
+            }
+            if box_type == b"Exif" && exif.is_none() {
+                exif = extract_jxl_exif_from_payload(&payload);
+            } else if box_type == b"xml "
+                && xmp.is_none()
+                && let Ok(s) = std::str::from_utf8(&payload)
+            {
+                xmp = Some(s.to_string());
+            } else if box_type == b"brob" && payload.len() > 4 {
+                let real_type = &payload[0..4];
+                if real_type == b"Exif"
+                    && exif.is_none()
+                    && let Some(raw) = decompress_brotli(&payload[4..])
+                {
+                    exif = extract_jxl_exif_from_payload(&raw);
+                } else if real_type == b"xml "
+                    && xmp.is_none()
+                    && let Some(raw) = decompress_brotli(&payload[4..])
+                    && let Ok(s) = std::str::from_utf8(&raw)
+                {
+                    xmp = Some(s.to_string());
+                }
+            }
+        } else if r.seek(SeekFrom::Start(next_pos)).is_err() {
+            break;
+        }
+        pos = next_pos;
+        if exif.is_some() && xmp.is_some() {
+            break;
+        }
+    }
+    (exif, xmp)
+}
+
 /// Reads existing star rating (`0–5`) and digiKam PickLabel (`0/1/3`) from embedded metadata
 /// (with `.xmp` sidecar fallback if one already exists alongside RAW/bare-JXL files).
+/// Uses header-only / chunk-seeking I/O so multi-megabyte pixel payloads are never read.
 pub fn read_image_metadata(path: &Path) -> ImageRatingMeta {
-    // Prefer sidecar if present on RAW / non-embedded formats; for embedded formats read container first.
+    // Prefer embedded metadata for supported containers via streaming header reads.
     if supports_embedded_metadata(path)
-        && let Ok(bytes) = fs::read(path)
+        && let Ok(mut file) = fs::File::open(path)
     {
-        let (exif, xmp) = match detect_container(&bytes) {
-            ContainerKind::Jpeg => read_jpeg_exif_xmp(&bytes),
-            ContainerKind::Png => read_png_exif_xmp(&bytes),
-            ContainerKind::Webp => read_webp_exif_xmp(&bytes),
-            ContainerKind::JxlContainer => read_jxl_exif_xmp(&bytes),
+        let mut magic = [0u8; 12];
+        let n = file.read(&mut magic).unwrap_or(0);
+        let (exif, xmp) = match detect_container(&magic[..n]) {
+            ContainerKind::Jpeg => read_jpeg_exif_xmp_stream(&mut file),
+            ContainerKind::Png => read_png_exif_xmp_stream(&mut file),
+            ContainerKind::Webp => read_webp_exif_xmp_stream(&mut file),
+            ContainerKind::JxlContainer => read_jxl_exif_xmp_stream(&mut file),
             _ => (None, None),
         };
         let mut meta = xmp
@@ -1378,8 +1609,13 @@ struct WorkerInner {
     write_order: VecDeque<PathBuf>,
     write_jobs: HashMap<PathBuf, WriteJob>,
     read_queue: VecDeque<PathBuf>,
+    queued_reads: HashSet<PathBuf>,
     shutdown: bool,
 }
+
+/// Shared marker updated whenever `imgview` atomically writes metadata to an image file,
+/// allowing `FolderWatcher` to ignore self-triggered `ReplaceFileW` directory notifications.
+pub type RecentSelfWrite = Arc<Mutex<Option<(String, Instant)>>>;
 
 /// Dedicated serial background metadata worker:
 /// - Coalesces rapid writes to the same file so UI never blocks and writes never race
@@ -1399,6 +1635,7 @@ impl MetadataWorker {
                 write_order: VecDeque::new(),
                 write_jobs: HashMap::new(),
                 read_queue: VecDeque::new(),
+                queued_reads: HashSet::new(),
                 shutdown: false,
             }),
             Condvar::new(),
@@ -1426,6 +1663,7 @@ impl MetadataWorker {
                                 break None;
                             }
                             if let Some(path) = guard.read_queue.pop_front() {
+                                guard.queued_reads.remove(&path);
                                 break Some(Task::Read(path));
                             }
                             guard = cv.wait(guard).unwrap();
@@ -1456,15 +1694,44 @@ impl MetadataWorker {
         Self { inner, join }
     }
 
+    /// Queues a high-priority read (active image) at the front of the read queue.
     pub fn request_read(&self, path: PathBuf) {
         let (lock, cv) = &*self.inner;
         let mut guard = lock.lock().unwrap();
-        // Keep only the latest read request(s) bounded cleanly
-        if guard.read_queue.len() >= 8 {
-            guard.read_queue.pop_front();
+        if guard.queued_reads.contains(&path) {
+            guard.read_queue.retain(|p| p != &path);
+        } else {
+            guard.queued_reads.insert(path.clone());
         }
-        guard.read_queue.push_back(path);
+        guard.read_queue.push_front(path);
+        while guard.read_queue.len() > 512 {
+            if let Some(dropped) = guard.read_queue.pop_back() {
+                guard.queued_reads.remove(&dropped);
+            }
+        }
         cv.notify_one();
+    }
+
+    /// Queues background reads for visible gallery cards or filter scans (deduplicated, bounded).
+    pub fn request_read_batch(&self, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        let (lock, cv) = &*self.inner;
+        let mut guard = lock.lock().unwrap();
+        let mut added = false;
+        for p in paths {
+            if guard.read_queue.len() >= 512 {
+                break;
+            }
+            if guard.queued_reads.insert(p.clone()) {
+                guard.read_queue.push_back(p);
+                added = true;
+            }
+        }
+        if added {
+            cv.notify_one();
+        }
     }
 
     pub fn enqueue_write(

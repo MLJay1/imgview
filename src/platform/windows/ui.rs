@@ -1,4 +1,6 @@
-use crate::core::config::{Action, AppConfig, FileManagerPreference, TitlebarField};
+use crate::core::config::{
+    Action, AppConfig, DoubleClickAction, FileManagerPreference, TitlebarField, WheelBehavior,
+};
 use std::time::{Duration, Instant};
 
 pub const TOOLBAR_HEIGHT_DIP: f32 = 40.0;
@@ -173,6 +175,8 @@ pub fn compute_toolbar_layout(
 pub struct GalleryState {
     pub scroll_x_dip: f32,
     pub hovered_index: Option<usize>,
+    pub scrollbar_hovered: bool,
+    pub scrollbar_dragging: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -212,7 +216,19 @@ impl GalleryState {
         self.clamp_scroll(item_count, client_w_dip);
     }
 
-    /// Ensures the active folder item is smoothly kept inside the visible gallery strip.
+    /// Centers the active folder item horizontally in the gallery strip (used on open/jump).
+    pub fn center_on(&mut self, active_idx: usize, item_count: usize, client_w_dip: f32) {
+        let max_s = Self::max_scroll(item_count, client_w_dip);
+        if max_s <= 0.0 {
+            self.scroll_x_dip = 0.0;
+            return;
+        }
+        let item_center =
+            GALLERY_PAD_X_DIP + (active_idx as f32) * Self::stride() + GALLERY_ITEM_W_DIP * 0.5;
+        self.scroll_x_dip = (item_center - client_w_dip * 0.5).clamp(0.0, max_s);
+    }
+
+    /// Ensures the active folder item is smoothly kept inside the visible gallery strip with lookahead.
     pub fn ensure_visible(&mut self, active_idx: usize, item_count: usize, client_w_dip: f32) {
         let max_s = Self::max_scroll(item_count, client_w_dip);
         if max_s <= 0.0 {
@@ -221,7 +237,7 @@ impl GalleryState {
         }
         let item_left = GALLERY_PAD_X_DIP + (active_idx as f32) * Self::stride();
         let item_right = item_left + GALLERY_ITEM_W_DIP;
-        let pad = 24.0;
+        let pad = (Self::stride() * 2.2).min(client_w_dip * 0.3);
         if item_left - pad < self.scroll_x_dip {
             self.scroll_x_dip = (item_left - pad).max(0.0);
         } else if item_right + pad > self.scroll_x_dip + client_w_dip {
@@ -291,6 +307,104 @@ impl GalleryState {
             .find(|it| it.card_rect.contains(x_dip, y_dip))
             .map(|it| it.index)
     }
+
+    /// Computes `(track_rect, thumb_rect)` for the gallery scrollbar when content overflows.
+    pub fn scrollbar_rects(
+        &self,
+        item_count: usize,
+        client_w_dip: f32,
+        client_h_dip: f32,
+    ) -> Option<(DipRect, DipRect)> {
+        let content_w = Self::content_width(item_count);
+        let max_s = (content_w - client_w_dip).max(0.0);
+        if max_s <= 0.5 || client_w_dip <= 40.0 {
+            return None;
+        }
+        let pad_x = 12.0;
+        let track_w = (client_w_dip - pad_x * 2.0).max(20.0);
+        let track_h = 4.5;
+        let track_y = (client_h_dip - 6.5).max(0.0);
+        let track = DipRect::new(pad_x, track_y, track_w, track_h);
+
+        let ratio = (client_w_dip / content_w).clamp(0.0, 1.0);
+        let thumb_w = (track_w * ratio).clamp(36.0, track_w);
+        let usable = (track_w - thumb_w).max(0.0);
+        let frac = (self.scroll_x_dip / max_s).clamp(0.0, 1.0);
+        let thumb = DipRect::new(pad_x + usable * frac, track_y, thumb_w, track_h);
+        Some((track, thumb))
+    }
+
+    /// Sets `scroll_x_dip` from a scrollbar thumb left edge in DIPs.
+    pub fn scroll_from_thumb_x(
+        &mut self,
+        thumb_left_dip: f32,
+        track: DipRect,
+        thumb_w: f32,
+        item_count: usize,
+        client_w_dip: f32,
+    ) {
+        let max_s = Self::max_scroll(item_count, client_w_dip);
+        let usable = (track.width() - thumb_w).max(1.0);
+        let frac = ((thumb_left_dip - track.left) / usable).clamp(0.0, 1.0);
+        self.scroll_x_dip = frac * max_s;
+    }
+}
+
+/// Computes focus-outward, forward-biased thumbnail request indices so jumping to e.g.
+/// image `210 / 300` loads `210, 211, 209, 212, 208, ...` first, followed by lookahead
+/// radiating outward around the visible strip (`~114..300`) instead of starting from index `0`.
+pub fn prioritize_thumbnail_indices(
+    item_count: usize,
+    first_visible: usize,
+    last_visible_exclusive: usize,
+    active_idx: Option<usize>,
+) -> Vec<usize> {
+    if item_count == 0 || first_visible >= item_count {
+        return Vec::new();
+    }
+    let first = first_visible.min(item_count - 1);
+    let last_excl = last_visible_exclusive.max(first + 1).min(item_count);
+    let last_vis = last_excl - 1;
+
+    let anchor = match active_idx {
+        Some(a) if a < item_count && a >= first.saturating_sub(4) && a <= last_vis + 4 => a,
+        _ => (first + last_vis) / 2,
+    };
+
+    let mut out = Vec::with_capacity((last_excl - first) + 192);
+    // Tier 1: visible cards radiating outward from anchor (forward-biased).
+    if anchor >= first && anchor < last_excl {
+        out.push(anchor);
+    }
+    let max_vis_dist = anchor.saturating_sub(first).max(last_vis.saturating_sub(anchor));
+    for d in 1..=max_vis_dist {
+        if let Some(fwd) = anchor.checked_add(d)
+            && fwd >= first
+            && fwd < last_excl
+        {
+            out.push(fwd);
+        }
+        if let Some(bwd) = anchor.checked_sub(d)
+            && bwd >= first
+            && bwd < last_excl
+        {
+            out.push(bwd);
+        }
+    }
+
+    // Tier 2 (immediate ±32 lookahead) & Tier 3 (extended ±96 neighborhood pre-warm).
+    for d in 1..=96usize {
+        if let Some(fwd) = last_vis.checked_add(d)
+            && fwd < item_count
+        {
+            out.push(fwd);
+        }
+        if let Some(bwd) = first.checked_sub(d) {
+            out.push(bwd);
+        }
+    }
+
+    out
 }
 
 /// Delayed hover tooltip anchored to a toolbar button, gallery card, or settings control.
@@ -345,6 +459,12 @@ pub fn settings_tooltip(hit: &SettingsHit) -> Option<&'static str> {
         SettingsHit::ToggleCheckerboard => Some("Show checkerboard behind transparent images"),
         SettingsHit::ToggleSidecars => Some("Write .xmp sidecars for RAW and unsupported formats"),
         SettingsHit::TogglePreserveMtime => Some("Keep original Date Modified when rating or flagging"),
+        SettingsHit::ToggleAutoAdvance => Some("Automatically step to the next image after rating or flagging"),
+        SettingsHit::SetDoubleClick(DoubleClickAction::ToggleFullscreen) => Some("Double-clicking the image toggles borderless fullscreen"),
+        SettingsHit::SetDoubleClick(DoubleClickAction::ToggleZoomFit100) => Some("Double-clicking the image toggles Fit ↔ 100%"),
+        SettingsHit::SetWheelBehavior(WheelBehavior::Zoom) => Some("Scroll wheel zooms the image"),
+        SettingsHit::SetWheelBehavior(WheelBehavior::Navigate) => Some("Scroll wheel steps Prev/Next (Ctrl+Wheel always zooms)"),
+        SettingsHit::SetSlideshowInterval(_) => Some("Interval between slideshow images (press S to start/stop)"),
         SettingsHit::SetFileManager(FileManagerPreference::Auto) => Some("Use RustyFiles if installed, else Windows Explorer"),
         SettingsHit::SetFileManager(FileManagerPreference::RustyFiles) => Some("Always reveal files in RustyFiles"),
         SettingsHit::SetFileManager(FileManagerPreference::WindowsExplorer) => Some("Always reveal files in Windows Explorer"),
@@ -463,6 +583,10 @@ pub enum SettingsHit {
     ToggleCheckerboard,
     ToggleSidecars,
     TogglePreserveMtime,
+    ToggleAutoAdvance,
+    SetDoubleClick(DoubleClickAction),
+    SetWheelBehavior(WheelBehavior),
+    SetSlideshowInterval(u32),
     SetFileManager(FileManagerPreference),
     PickRustyFilesPath,
     RegisterDefaultApp,
@@ -553,6 +677,7 @@ pub fn compute_settings_layout(
                 SettingsHit::ToggleCheckerboard,
                 SettingsHit::ToggleSidecars,
                 SettingsHit::TogglePreserveMtime,
+                SettingsHit::ToggleAutoAdvance,
             ];
             for hit in toggles {
                 let row = DipRect::new(inner_x, y, inner_w, 34.0);
@@ -560,6 +685,42 @@ pub fn compute_settings_layout(
                 y += 40.0;
             }
             y += 10.0;
+            // Double-click canvas selector
+            let dbl_w = 148.0;
+            for (i, action) in [
+                DoubleClickAction::ToggleFullscreen,
+                DoubleClickAction::ToggleZoomFit100,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                hits.push(SettingsHitBox {
+                    rect: DipRect::new(inner_x + (i as f32) * (dbl_w + 8.0), y + 22.0, dbl_w, 28.0),
+                    hit: SettingsHit::SetDoubleClick(action),
+                });
+            }
+            y += 60.0;
+            // Mouse wheel behavior selector
+            let wh_w = 148.0;
+            for (i, mode) in [WheelBehavior::Zoom, WheelBehavior::Navigate]
+                .into_iter()
+                .enumerate()
+            {
+                hits.push(SettingsHitBox {
+                    rect: DipRect::new(inner_x + (i as f32) * (wh_w + 8.0), y + 22.0, wh_w, 28.0),
+                    hit: SettingsHit::SetWheelBehavior(mode),
+                });
+            }
+            y += 60.0;
+            // Slideshow speed selector
+            let sl_w = 72.0;
+            for (i, ms) in [2000u32, 3000, 5000, 10000].into_iter().enumerate() {
+                hits.push(SettingsHitBox {
+                    rect: DipRect::new(inner_x + (i as f32) * (sl_w + 8.0), y + 22.0, sl_w, 28.0),
+                    hit: SettingsHit::SetSlideshowInterval(ms),
+                });
+            }
+            y += 60.0;
             // File manager preference selector pills
             let pill_w = 128.0;
             let prefs = [
@@ -720,6 +881,32 @@ mod tests {
         let visible = g.visible_items(10_000, 1280.0, 800.0);
         assert!(visible.len() <= 20, "expected virtualized slice, got {}", visible.len());
         assert!(visible.iter().any(|v| v.index == 5000));
+    }
+
+    #[test]
+    fn center_on_and_focus_outward_priority_work_at_210_of_300() {
+        let mut g = GalleryState::default();
+        g.center_on(210, 300, 1280.0);
+        let visible = g.visible_items(300, 1280.0, 800.0);
+        let first = visible.first().unwrap().index;
+        let last_excl = visible.last().unwrap().index + 1;
+        // 210 should sit roughly in the middle of the visible slice.
+        assert!(first < 206 && last_excl > 214, "got visible {first}..{last_excl}");
+
+        let order = prioritize_thumbnail_indices(300, first, last_excl, Some(210));
+        assert_eq!(order[0], 210);
+        assert_eq!(order[1], 211);
+        assert_eq!(order[2], 209);
+        assert_eq!(order[3], 212);
+        assert_eq!(order[4], 208);
+        assert!(!order.contains(&0), "index 0 must not be queued when viewing 210/300");
+        assert!(order.contains(&190) && order.contains(&240));
+
+        let (track, thumb) = g
+            .scrollbar_rects(300, 1280.0, 800.0)
+            .expect("300 items should show scrollbar");
+        assert!(thumb.left >= track.left && thumb.right <= track.right + 0.01);
+        assert!(thumb.width() >= 36.0);
     }
 
     #[test]

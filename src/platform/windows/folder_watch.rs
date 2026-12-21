@@ -1,15 +1,17 @@
 use crate::core::decode::is_supported_extension;
+use crate::core::metadata::RecentSelfWrite;
 use std::cmp::Ordering;
 use std::fs;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, ReadDirectoryChangesW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED,
-    FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, OPEN_EXISTING,
+    FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_INFORMATION, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Threading::{
@@ -63,7 +65,7 @@ pub struct FolderWatcher {
 }
 
 impl FolderWatcher {
-    pub fn start<F>(dir: PathBuf, on_change: F) -> Option<Self>
+    pub fn start<F>(dir: PathBuf, recent_self_write: RecentSelfWrite, on_change: F) -> Option<Self>
     where
         F: Fn() + Send + 'static,
     {
@@ -75,7 +77,13 @@ impl FolderWatcher {
         let handle = std::thread::Builder::new()
             .name("imgview-folder-watch".into())
             .spawn(move || {
-                watch_loop(&dir, stop_event_raw, &stop_flag_bg, on_change);
+                watch_loop(
+                    &dir,
+                    stop_event_raw,
+                    &stop_flag_bg,
+                    &recent_self_write,
+                    on_change,
+                );
             })
             .ok()?;
 
@@ -104,8 +112,64 @@ impl Drop for FolderWatcher {
     }
 }
 
-fn watch_loop<F>(dir: &Path, stop_event_raw: isize, stop_flag: &AtomicBool, on_change: F)
-where
+fn should_trigger_rescan(bytes: &[u8], recent_self_write: &RecentSelfWrite) -> bool {
+    // Buffer overflow reported by ReadDirectoryChangesW -> safely rescan.
+    if bytes.is_empty() {
+        return true;
+    }
+    let self_write_name = recent_self_write.lock().ok().and_then(|guard| {
+        guard.as_ref().and_then(|(name, ts)| {
+            if Instant::now().duration_since(*ts) < Duration::from_millis(1500) {
+                Some(name.clone())
+            } else {
+                None
+            }
+        })
+    });
+
+    let mut offset = 0usize;
+    let header_size = std::mem::size_of::<FILE_NOTIFY_INFORMATION>();
+    while offset + header_size <= bytes.len() {
+        let info = unsafe { &*(bytes.as_ptr().add(offset) as *const FILE_NOTIFY_INFORMATION) };
+        let name_byte_len = info.FileNameLength as usize;
+        let name_off = offset + std::mem::offset_of!(FILE_NOTIFY_INFORMATION, FileName);
+        if name_off + name_byte_len <= bytes.len() && name_byte_len % 2 == 0 {
+            let u16_slice = unsafe {
+                std::slice::from_raw_parts(
+                    bytes.as_ptr().add(name_off) as *const u16,
+                    name_byte_len / 2,
+                )
+            };
+            let file_name = String::from_utf16_lossy(u16_slice);
+            let lower = file_name.to_ascii_lowercase();
+            let is_temp = lower.contains(".imgview.tmp.");
+            let is_xmp = lower.ends_with(".xmp");
+            let is_self = self_write_name
+                .as_ref()
+                .is_some_and(|w| w.to_ascii_lowercase() == lower);
+            if !is_temp && !is_xmp && !is_self && is_supported_extension(Path::new(&file_name)) {
+                return true;
+            }
+        }
+        if info.NextEntryOffset == 0 {
+            break;
+        }
+        let next = offset.saturating_add(info.NextEntryOffset as usize);
+        if next <= offset {
+            break;
+        }
+        offset = next;
+    }
+    false
+}
+
+fn watch_loop<F>(
+    dir: &Path,
+    stop_event_raw: isize,
+    stop_flag: &AtomicBool,
+    recent_self_write: &RecentSelfWrite,
+    on_change: F,
+) where
     F: Fn(),
 {
     let wide_dir: Vec<u16> = dir.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
@@ -168,10 +232,13 @@ where
                 GetOverlappedResult(dir_handle, &overlapped, &mut bytes_transferred, false)
             };
             if ok.is_ok() && !stop_flag.load(AtomicOrdering::Acquire) {
-                // Brief debounce so multi-file operations collapse into one re-scan.
-                std::thread::sleep(std::time::Duration::from_millis(80));
-                if !stop_flag.load(AtomicOrdering::Acquire) {
-                    on_change();
+                let valid_len = (bytes_transferred as usize).min(buffer.len());
+                if should_trigger_rescan(&buffer[..valid_len], recent_self_write) {
+                    // Brief debounce so multi-file operations collapse into one re-scan.
+                    std::thread::sleep(std::time::Duration::from_millis(80));
+                    if !stop_flag.load(AtomicOrdering::Acquire) {
+                        on_change();
+                    }
                 }
             }
         } else {

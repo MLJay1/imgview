@@ -55,8 +55,14 @@ impl TitlebarField {
 pub enum Action {
     NextImage,
     PrevImage,
+    FirstImage,
+    LastImage,
+    StepBackBatch,
+    StepForwardBatch,
     ZoomFit,
     Zoom100,
+    ZoomIn,
+    ZoomOut,
     RotateCcw,
     RotateCw,
     FlipHorizontal,
@@ -71,7 +77,17 @@ pub enum Action {
     ToggleReject,
     ToggleRawDemosaic,
     ToggleGallery,
+    CycleGalleryFilter,
     ToggleCheckerboard,
+    ToggleFullscreen,
+    ToggleAlwaysOnTop,
+    ToggleInfoHud,
+    ToggleSlideshow,
+    TogglePlayPause,
+    CopyImage,
+    CopyPath,
+    DeleteToRecycleBin,
+    FileProperties,
     RevealInExplorer,
     UndoMetadata,
     OpenFile,
@@ -84,8 +100,14 @@ impl Action {
         match self {
             Self::NextImage => "Next Image",
             Self::PrevImage => "Previous Image",
+            Self::FirstImage => "First Image",
+            Self::LastImage => "Last Image",
+            Self::StepBackBatch => "Back 10 Images",
+            Self::StepForwardBatch => "Forward 10 Images",
             Self::ZoomFit => "Fit to Window",
             Self::Zoom100 => "Zoom 100%",
+            Self::ZoomIn => "Zoom In",
+            Self::ZoomOut => "Zoom Out",
             Self::RotateCcw => "Rotate Left 90° (View)",
             Self::RotateCw => "Rotate Right 90° (View)",
             Self::FlipHorizontal => "Flip Horizontal (View)",
@@ -100,7 +122,17 @@ impl Action {
             Self::ToggleReject => "Reject (DigiKam Reject)",
             Self::ToggleRawDemosaic => "Toggle RAW Direct Demosaic",
             Self::ToggleGallery => "Toggle Gallery Strip",
+            Self::CycleGalleryFilter => "Cycle Gallery Filter",
             Self::ToggleCheckerboard => "Toggle Transparency Checkerboard",
+            Self::ToggleFullscreen => "Toggle Fullscreen",
+            Self::ToggleAlwaysOnTop => "Always on Top",
+            Self::ToggleInfoHud => "Toggle EXIF & Histogram HUD",
+            Self::ToggleSlideshow => "Toggle Slideshow",
+            Self::TogglePlayPause => "Pause / Resume Animation or Slideshow",
+            Self::CopyImage => "Copy Image to Clipboard",
+            Self::CopyPath => "Copy File Path",
+            Self::DeleteToRecycleBin => "Move to Recycle Bin",
+            Self::FileProperties => "File Properties (Metadata)",
             Self::RevealInExplorer => "Reveal in File Manager",
             Self::UndoMetadata => "Undo Metadata Edit",
             Self::OpenFile => "Open File",
@@ -164,6 +196,20 @@ pub enum FileManagerPreference {
     WindowsExplorer,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum DoubleClickAction {
+    #[default]
+    ToggleFullscreen,
+    ToggleZoomFit100,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum WheelBehavior {
+    #[default]
+    Zoom,
+    Navigate,
+}
+
 pub fn default_rustyfiles_path() -> String {
     std::env::var_os("LOCALAPPDATA")
         .map(|base| {
@@ -187,6 +233,15 @@ pub struct AppConfig {
     pub checkerboard_transparency: bool,
     pub enable_xmp_sidecars: bool,
     pub preserve_mtime_on_rate: bool,
+    pub auto_advance_on_rate: bool,
+    pub double_click_action: DoubleClickAction,
+    pub wheel_behavior: WheelBehavior,
+    pub slideshow_interval_ms: u32,
+    pub window_x: Option<i32>,
+    pub window_y: Option<i32>,
+    pub window_width: u32,
+    pub window_height: u32,
+    pub window_maximized: bool,
     pub file_manager: FileManagerPreference,
     pub rustyfiles_path: String,
     pub titlebar_separator: String,
@@ -206,6 +261,15 @@ impl Default for AppConfig {
             checkerboard_transparency: true,
             enable_xmp_sidecars: false,
             preserve_mtime_on_rate: true,
+            auto_advance_on_rate: false,
+            double_click_action: DoubleClickAction::ToggleFullscreen,
+            wheel_behavior: WheelBehavior::Zoom,
+            slideshow_interval_ms: 3000,
+            window_x: None,
+            window_y: None,
+            window_width: 1280,
+            window_height: 820,
+            window_maximized: false,
             file_manager: FileManagerPreference::Auto,
             rustyfiles_path: default_rustyfiles_path(),
             titlebar_separator: String::from("  |  "),
@@ -220,8 +284,14 @@ pub fn default_keybinds() -> BTreeMap<Action, KeyChord> {
     let mut map = BTreeMap::new();
     map.insert(Action::NextImage, KeyChord::new("Right"));
     map.insert(Action::PrevImage, KeyChord::new("Left"));
+    map.insert(Action::FirstImage, KeyChord::new("Home"));
+    map.insert(Action::LastImage, KeyChord::new("End"));
+    map.insert(Action::StepBackBatch, KeyChord::new("PageUp"));
+    map.insert(Action::StepForwardBatch, KeyChord::new("PageDown"));
     map.insert(Action::ZoomFit, KeyChord::new("F"));
     map.insert(Action::Zoom100, KeyChord::new("Z"));
+    map.insert(Action::ZoomIn, KeyChord::new("="));
+    map.insert(Action::ZoomOut, KeyChord::new("-"));
     map.insert(Action::RotateCcw, KeyChord::new("Q"));
     map.insert(Action::RotateCw, KeyChord::new("E"));
     map.insert(Action::FlipHorizontal, KeyChord::new("H"));
@@ -236,7 +306,33 @@ pub fn default_keybinds() -> BTreeMap<Action, KeyChord> {
     map.insert(Action::ToggleReject, KeyChord::new("R"));
     map.insert(Action::ToggleRawDemosaic, KeyChord::new("D"));
     map.insert(Action::ToggleGallery, KeyChord::new("G"));
+    map.insert(Action::CycleGalleryFilter, KeyChord::ctrl("F"));
     map.insert(Action::ToggleCheckerboard, KeyChord::new("B"));
+    map.insert(Action::ToggleFullscreen, KeyChord::new("F11"));
+    map.insert(Action::ToggleAlwaysOnTop, KeyChord::new("T"));
+    map.insert(Action::ToggleInfoHud, KeyChord::new("I"));
+    map.insert(Action::ToggleSlideshow, KeyChord::new("S"));
+    map.insert(Action::TogglePlayPause, KeyChord::new("Space"));
+    map.insert(Action::CopyImage, KeyChord::ctrl("C"));
+    map.insert(
+        Action::CopyPath,
+        KeyChord {
+            ctrl: true,
+            shift: true,
+            alt: false,
+            key: "C".to_string(),
+        },
+    );
+    map.insert(Action::DeleteToRecycleBin, KeyChord::new("Delete"));
+    map.insert(
+        Action::FileProperties,
+        KeyChord {
+            ctrl: false,
+            shift: false,
+            alt: true,
+            key: "Enter".to_string(),
+        },
+    );
     map.insert(Action::RevealInExplorer, KeyChord::new("L"));
     map.insert(Action::UndoMetadata, KeyChord::ctrl("Z"));
     map.insert(Action::OpenFile, KeyChord::ctrl("O"));
@@ -324,9 +420,15 @@ impl AppConfig {
         if let Some((action, _)) = self.keybinds.iter().find(|(_, bound)| *bound == chord) {
             return Some(*action);
         }
-        // Built-in ergonomic alias: Ctrl+0 always triggers 100% zoom if unbound elsewhere.
+        // Built-in ergonomic aliases if unbound elsewhere.
         if chord.ctrl && !chord.shift && !chord.alt && chord.key == "0" {
             return Some(Action::Zoom100);
+        }
+        if !chord.ctrl && !chord.alt && (chord.key == "NumpadAdd" || (chord.shift && chord.key == "=")) {
+            return Some(Action::ZoomIn);
+        }
+        if !chord.ctrl && !chord.shift && !chord.alt && chord.key == "NumpadSubtract" {
+            return Some(Action::ZoomOut);
         }
         None
     }
@@ -417,6 +519,10 @@ mod tests {
     fn legacy_config_defaults_gallery_overflow_to_true() {
         let parsed: AppConfig = serde_json::from_str("{}").unwrap();
         assert!(parsed.gallery_overflow);
+        assert_eq!(parsed.window_width, 1280);
+        assert_eq!(parsed.window_height, 820);
+        assert_eq!(parsed.slideshow_interval_ms, 3000);
+        assert!(!parsed.auto_advance_on_rate);
     }
 
     #[test]

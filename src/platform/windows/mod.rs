@@ -4,5 +4,7 @@ pub mod pipe;
 pub mod register;
 pub mod renderer;
 pub mod reveal;
+pub mod shell_ops;
 pub mod ui;
+pub mod wic;
 pub mod window;

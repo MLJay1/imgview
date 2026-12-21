@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
-/// Default RAM budget for decoded neighbor images (`512 MB`).
-pub const DEFAULT_RAM_CACHE_BYTES: usize = 512 * 1024 * 1024;
+/// Default RAM budget for decoded neighbor images (`256 MB`).
+pub const DEFAULT_RAM_CACHE_BYTES: usize = 256 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {
@@ -37,10 +37,26 @@ impl DecodedRamCache {
         }
     }
 
+    #[allow(dead_code)]
     pub fn get(&mut self, key: &CacheKey) -> Option<Arc<DecodedImage>> {
         let img = self.entries.get(key).cloned()?;
         self.touch(key);
         Some(img)
+    }
+
+    /// Removes and returns a cached entry so callers can promote it to VRAM without
+    /// duplicating the full BGRA buffer in both CPU RAM and GPU VRAM.
+    pub fn take(&mut self, key: &CacheKey) -> Option<Arc<DecodedImage>> {
+        let img = self.entries.remove(key)?;
+        self.total_bytes = self.total_bytes.saturating_sub(img.bgra.len());
+        self.lru.retain(|k| k != key);
+        Some(img)
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.lru.clear();
+        self.total_bytes = 0;
     }
 
     pub fn contains(&self, key: &CacheKey) -> bool {
@@ -88,6 +104,7 @@ impl DecodedRamCache {
         }
     }
 
+    #[allow(dead_code)]
     fn touch(&mut self, key: &CacheKey) {
         self.lru.retain(|k| k != key);
         self.lru.push_back(key.clone());
@@ -316,6 +333,7 @@ mod tests {
                 format_name: "Test",
                 color_space: "sRGB".into(),
                 date_label: None,
+                exif_details: crate::core::decode::ExifDetails::default(),
             },
             bgra: vec![0u8; bytes],
         })
@@ -338,5 +356,25 @@ mod tests {
         assert!(!cache.contains(&k2));
         assert!(cache.contains(&k3));
         assert_eq!(cache.total_bytes, 80);
+    }
+
+    #[test]
+    fn ram_cache_take_and_clear_release_accounting() {
+        let mut cache = DecodedRamCache::new(200);
+        let k1 = CacheKey::new("a.jpg".into(), DecodeMode::FastPreview);
+        let k2 = CacheKey::new("b.jpg".into(), DecodeMode::FastPreview);
+
+        cache.insert(k1.clone(), dummy_img(60), None);
+        cache.insert(k2.clone(), dummy_img(40), None);
+        assert_eq!(cache.total_bytes, 100);
+
+        let taken = cache.take(&k1).expect("k1 should be present");
+        assert_eq!(taken.bgra.len(), 60);
+        assert!(!cache.contains(&k1));
+        assert_eq!(cache.total_bytes, 40);
+
+        cache.clear();
+        assert!(!cache.contains(&k2));
+        assert_eq!(cache.total_bytes, 0);
     }
 }

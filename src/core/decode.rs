@@ -1,5 +1,5 @@
 use crate::core::canvas::ViewTransform;
-use image::ImageDecoder;
+use image::{AnimationDecoder, ImageDecoder};
 use jxl_oxide::{AuxBoxData, EnumColourEncoding, JxlImage, RenderingIntent};
 use qcms::{DataType, Intent, Profile, Transform};
 use rawler::decoders::RawDecodeParams;
@@ -7,7 +7,7 @@ use rawler::imgop::develop::{Intermediate, RawDevelop};
 use rawler::rawsource::RawSource;
 use std::fs;
 use std::io::Cursor;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 use zune_core::bytestream::ZCursor;
@@ -24,6 +24,18 @@ pub enum DecodeMode {
     #[default]
     FastPreview,
     RawDemosaic,
+}
+
+/// Rich camera EXIF details displayed lazily in the Info HUD (`I`).
+#[derive(Debug, Clone, Default)]
+pub struct ExifDetails {
+    pub camera: Option<String>,
+    pub lens: Option<String>,
+    pub focal_length: Option<String>,
+    pub aperture: Option<String>,
+    pub shutter: Option<String>,
+    pub iso: Option<String>,
+    pub exposure_bias: Option<String>,
 }
 
 /// Lightweight metadata kept in window state after GPU texture upload (pixels can be freed!).
@@ -43,10 +55,25 @@ pub struct ImageMeta {
     pub is_raw: bool,
     pub is_raw_demosaiced: bool,
     pub file_size_bytes: u64,
-    #[allow(dead_code)]
     pub format_name: &'static str,
     pub color_space: String,
     pub date_label: Option<String>,
+    pub exif_details: ExifDetails,
+}
+
+#[derive(Debug, Clone)]
+pub struct AnimFrame {
+    pub bgra: Vec<u8>,
+    pub delay_ms: u32,
+    pub has_alpha: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct DecodedAnimation {
+    pub path: PathBuf,
+    pub width: u32,
+    pub height: u32,
+    pub frames: Vec<AnimFrame>,
 }
 
 #[derive(Debug, Clone)]
@@ -59,8 +86,32 @@ pub struct DecodedImage {
 
 pub const STANDARD_EXTENSIONS: &[&str] = &[
     "jpg", "jpeg", "jpe", "jfif", "png", "webp", "gif", "bmp", "tif", "tiff", "ico", "tga", "qoi",
-    "jxl",
+    "jxl", "heic", "heif", "hif", "avif", "jxr",
 ];
+
+fn is_wic_only_extension(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "heic" | "heif" | "hif" | "avif" | "jxr"
+    )
+}
+
+fn wic_format_label(path: &Path) -> &'static str {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "heic" | "heif" | "hif" => "HEIC",
+        "avif" => "AVIF",
+        "jxr" => "JPEG XR",
+        _ => "Image",
+    }
+}
 
 pub const RAW_EXTENSIONS: &[&str] = &[
     "cr2", "cr3", "crw", "nef", "nrw", "arw", "srf", "sr2", "dng", "raf", "orf", "rw2", "pef",
@@ -99,6 +150,73 @@ struct ExifSummary {
     orientation: u16,
     date_taken: Option<String>,
     exif_color_space: Option<String>,
+    details: ExifDetails,
+}
+
+fn combine_camera_name(make: Option<&str>, model: Option<&str>) -> Option<String> {
+    let mk = make.map(str::trim).unwrap_or("");
+    let md = model.map(str::trim).unwrap_or("");
+    if md.is_empty() && mk.is_empty() {
+        None
+    } else if mk.is_empty() {
+        Some(md.to_string())
+    } else if md.is_empty() {
+        Some(mk.to_string())
+    } else if md.to_ascii_lowercase().starts_with(&mk.to_ascii_lowercase()) {
+        Some(md.to_string())
+    } else {
+        Some(format!("{mk} {md}"))
+    }
+}
+
+fn format_focal_mm(mm: f64) -> Option<String> {
+    if !mm.is_finite() || mm <= 0.0 {
+        return None;
+    }
+    if (mm - mm.round()).abs() < 0.05 {
+        Some(format!("{:.0} mm", mm))
+    } else {
+        Some(format!("{:.1} mm", mm))
+    }
+}
+
+fn format_aperture(fnum: f64) -> Option<String> {
+    if !fnum.is_finite() || fnum <= 0.0 {
+        return None;
+    }
+    if (fnum - fnum.round()).abs() < 0.05 {
+        Some(format!("f/{:.0}", fnum))
+    } else {
+        Some(format!("f/{:.1}", fnum))
+    }
+}
+
+fn format_shutter(num: u32, den: u32) -> Option<String> {
+    if num == 0 || den == 0 {
+        return None;
+    }
+    let secs = f64::from(num) / f64::from(den);
+    if secs >= 0.4 {
+        if (secs - secs.round()).abs() < 0.05 {
+            Some(format!("{:.0} s", secs))
+        } else {
+            Some(format!("{:.1} s", secs))
+        }
+    } else {
+        let inv = (1.0 / secs).round() as u32;
+        Some(format!("1/{} s", inv.max(1)))
+    }
+}
+
+fn format_ev(ev: f64) -> Option<String> {
+    if !ev.is_finite() {
+        return None;
+    }
+    if ev.abs() < 0.01 {
+        Some("0 EV".to_string())
+    } else {
+        Some(format!("{ev:+.1} EV"))
+    }
 }
 
 fn extract_exif_fields(exif: &exif::Exif) -> ExifSummary {
@@ -106,6 +224,7 @@ fn extract_exif_fields(exif: &exif::Exif) -> ExifSummary {
         orientation: 1,
         date_taken: None,
         exif_color_space: None,
+        details: ExifDetails::default(),
     };
 
     if let Some(field) = exif.get_field(exif::Tag::Orientation, exif::In::PRIMARY)
@@ -133,6 +252,53 @@ fn extract_exif_fields(exif: &exif::Exif) -> ExifSummary {
             2 => Some("AdobeRGB".to_string()),
             _ => None,
         };
+    }
+
+    let ascii_str = |tag: exif::Tag| -> Option<String> {
+        exif.get_field(tag, exif::In::PRIMARY).and_then(|f| {
+            let s = f.display_value().to_string();
+            let clean = s.trim().trim_matches('"').trim();
+            (!clean.is_empty()).then(|| clean.to_string())
+        })
+    };
+    summary.details.camera = combine_camera_name(
+        ascii_str(exif::Tag::Make).as_deref(),
+        ascii_str(exif::Tag::Model).as_deref(),
+    );
+    summary.details.lens = ascii_str(exif::Tag::LensModel);
+
+    if let Some(field) = exif.get_field(exif::Tag::FocalLength, exif::In::PRIMARY)
+        && let exif::Value::Rational(ref v) = field.value
+        && let Some(r) = v.first()
+        && r.denom != 0
+    {
+        summary.details.focal_length = format_focal_mm(f64::from(r.num) / f64::from(r.denom));
+    }
+    if let Some(field) = exif.get_field(exif::Tag::FNumber, exif::In::PRIMARY)
+        && let exif::Value::Rational(ref v) = field.value
+        && let Some(r) = v.first()
+        && r.denom != 0
+    {
+        summary.details.aperture = format_aperture(f64::from(r.num) / f64::from(r.denom));
+    }
+    if let Some(field) = exif.get_field(exif::Tag::ExposureTime, exif::In::PRIMARY)
+        && let exif::Value::Rational(ref v) = field.value
+        && let Some(r) = v.first()
+    {
+        summary.details.shutter = format_shutter(r.num, r.denom);
+    }
+    if let Some(field) = exif.get_field(exif::Tag::PhotographicSensitivity, exif::In::PRIMARY)
+        && let Some(iso) = field.value.get_uint(0)
+        && iso > 0
+    {
+        summary.details.iso = Some(format!("ISO {iso}"));
+    }
+    if let Some(field) = exif.get_field(exif::Tag::ExposureBiasValue, exif::In::PRIMARY)
+        && let exif::Value::SRational(ref v) = field.value
+        && let Some(r) = v.first()
+        && r.denom != 0
+    {
+        summary.details.exposure_bias = format_ev(f64::from(r.num) / f64::from(r.denom));
     }
 
     summary
@@ -498,6 +664,43 @@ fn decode_raw_file(path: &Path, mode: DecodeMode) -> Result<DecodedImage, String
         .as_ref()
         .and_then(|m| m.exif.orientation)
         .unwrap_or(1);
+    let exif_details = md.as_ref().map_or_else(ExifDetails::default, |m| {
+        let iso_val = m
+            .exif
+            .iso_speed
+            .or_else(|| m.exif.iso_speed_ratings.map(u32::from))
+            .or(m.exif.recommended_exposure_index);
+        ExifDetails {
+            camera: combine_camera_name(Some(&m.make), Some(&m.model)),
+            lens: m
+                .exif
+                .lens_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            focal_length: m
+                .exif
+                .focal_length
+                .filter(|r| r.d != 0)
+                .and_then(|r| format_focal_mm(f64::from(r.n) / f64::from(r.d))),
+            aperture: m
+                .exif
+                .fnumber
+                .filter(|r| r.d != 0)
+                .and_then(|r| format_aperture(f64::from(r.n) / f64::from(r.d))),
+            shutter: m
+                .exif
+                .exposure_time
+                .and_then(|r| format_shutter(r.n, r.d)),
+            iso: iso_val.filter(|&v| v > 0).map(|v| format!("ISO {v}")),
+            exposure_bias: m
+                .exif
+                .exposure_bias
+                .filter(|r| r.d != 0)
+                .and_then(|r| format_ev(f64::from(r.n) / f64::from(r.d))),
+        }
+    });
     let date_label = md
         .as_ref()
         .and_then(|m| {
@@ -539,6 +742,7 @@ fn decode_raw_file(path: &Path, mode: DecodeMode) -> Result<DecodedImage, String
                     format_name: "RAW Preview",
                     color_space: "sRGB (RAW Preview)".to_string(),
                     date_label,
+                    exif_details,
                 },
                 bgra,
             });
@@ -577,6 +781,7 @@ fn decode_raw_file(path: &Path, mode: DecodeMode) -> Result<DecodedImage, String
             format_name: "RAW",
             color_space: "sRGB (RAW)".to_string(),
             date_label,
+            exif_details,
         },
         bgra,
     })
@@ -718,22 +923,207 @@ fn format_system_time_utc_approx(t: SystemTime) -> Option<String> {
     ))
 }
 
+fn decode_via_wic(path: &Path, file_size_bytes: u64) -> Result<DecodedImage, String> {
+    let wic = crate::platform::windows::wic::decode_wic_full(path)?;
+    let mut bgra = wic.bgra_straight;
+    if wic.has_alpha {
+        premultiply_bgra8_in_place(&mut bgra);
+    }
+    let (tw, th, bgra) = downscale_bgra_if_oversized(wic.width, wic.height, bgra);
+    Ok(DecodedImage {
+        meta: ImageMeta {
+            texture_width: tw,
+            texture_height: th,
+            natural_width: wic.width,
+            natural_height: wic.height,
+            base_orientation: ViewTransform::from_exif(wic.orientation),
+            has_alpha: wic.has_alpha,
+            is_raw: false,
+            is_raw_demosaiced: false,
+            file_size_bytes,
+            format_name: wic_format_label(path),
+            color_space: "sRGB".to_string(),
+            date_label: format_file_mtime(path),
+            exif_details: ExifDetails::default(),
+        },
+        bgra,
+    })
+}
+
 /// Decodes an image file with the requested mode (`FastPreview` or `RawDemosaic`).
 pub fn decode_file_with_mode(path: &Path, mode: DecodeMode) -> Result<DecodedImage, String> {
     if is_raw_extension(path) {
         return decode_raw_file(path, mode);
     }
+    if is_wic_only_extension(path) {
+        let size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        return decode_via_wic(path, size);
+    }
     let bytes = fs::read(path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
     let file_size_bytes = bytes.len() as u64;
-    let mut decoded = decode_bytes(&bytes, file_size_bytes, path)?;
+    let mut decoded = match decode_bytes(&bytes, file_size_bytes, path) {
+        Ok(d) => d,
+        Err(first_err) => decode_via_wic(path, file_size_bytes).map_err(|_| first_err)?,
+    };
     if decoded.meta.date_label.is_none() {
         decoded.meta.date_label = format_file_mtime(path);
     }
     Ok(decoded)
 }
 
+/// Checks quickly whether a file header represents a potentially animated GIF or WebP.
+pub fn might_be_animated(path: &Path, header: &[u8]) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if ext == "gif" || header.starts_with(b"GIF89a") || header.starts_with(b"GIF87a") {
+        return true;
+    }
+    (ext == "webp" || (header.len() >= 12 && &header[0..4] == b"RIFF" && &header[8..12] == b"WEBP"))
+        && header.len() >= 21
+        && &header[12..16] == b"VP8X"
+        && (header[20] & 0x02) != 0
+}
+
+fn collect_animation_frames<I>(path: &Path, iter: I) -> Option<DecodedAnimation>
+where
+    I: Iterator<Item = image::ImageResult<image::Frame>>,
+{
+    const MAX_ANIM_RAM_BYTES: usize = 256 * 1024 * 1024;
+    let mut frames = Vec::new();
+    let mut total_bytes = 0usize;
+    let mut anim_w = 0u32;
+    let mut anim_h = 0u32;
+
+    for frame_res in iter {
+        let Ok(frame) = frame_res else {
+            break;
+        };
+        let (numer, denom) = frame.delay().numer_denom_ms();
+        let raw_ms = if denom > 0 { numer / denom } else { 100 };
+        // Per browser GIF/WebP standard: delays <= 10 ms normalize to 100 ms.
+        let delay_ms = if raw_ms <= 10 { 100 } else { raw_ms }.clamp(16, 60_000);
+
+        let rgba = frame.into_buffer();
+        let (fw, fh) = rgba.dimensions();
+        let mut bgra = rgba.into_raw();
+        let has_alpha = rgba8_to_bgra8_in_place(&mut bgra);
+        if has_alpha {
+            premultiply_bgra8_in_place(&mut bgra);
+        }
+        let (tw, th, bgra) = downscale_bgra_if_oversized(fw, fh, bgra);
+        if total_bytes + bgra.len() > MAX_ANIM_RAM_BYTES && !frames.is_empty() {
+            break;
+        }
+        anim_w = tw;
+        anim_h = th;
+        total_bytes += bgra.len();
+        frames.push(AnimFrame {
+            bgra,
+            delay_ms,
+            has_alpha,
+        });
+    }
+
+    (frames.len() > 1).then(|| DecodedAnimation {
+        path: path.to_path_buf(),
+        width: anim_w,
+        height: anim_h,
+        frames,
+    })
+}
+
+/// Decodes multi-frame GIF or animated WebP on a background thread (returns `None` for stills).
+pub fn decode_animation(path: &Path) -> Option<DecodedAnimation> {
+    let bytes = fs::read(path).ok()?;
+    if !might_be_animated(path, &bytes) {
+        return None;
+    }
+    if bytes.starts_with(b"GIF8") {
+        let dec = image::codecs::gif::GifDecoder::new(Cursor::new(&bytes)).ok()?;
+        collect_animation_frames(path, dec.into_frames())
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        let dec = image::codecs::webp::WebPDecoder::new(Cursor::new(&bytes)).ok()?;
+        if !dec.has_animation() {
+            return None;
+        }
+        collect_animation_frames(path, dec.into_frames())
+    } else {
+        None
+    }
+}
+
 pub fn decode_file(path: &Path) -> Result<DecodedImage, String> {
     decode_file_with_mode(path, DecodeMode::FastPreview)
+}
+
+/// Lightweight fallback thumbnail decoder for formats WIC does not natively decode (e.g. JXL, QOI, TGA):
+/// decodes raw BGRA, downscales to `<= max_dim × max_dim` FIRST, then runs ICC conversion & alpha
+/// premultiplication on the tiny thumbnail buffer (~1,500× faster ICC work than full-frame).
+pub fn decode_for_thumbnail_fallback(path: &Path, max_dim: u32) -> Option<(u32, u32, Vec<u8>, bool)> {
+    let bytes = fs::read(path).ok()?;
+    let ext_is_jxl = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("jxl"));
+
+    let (w, h, bgra_straight, has_alpha, icc_to_apply, base_orientation) =
+        if ext_is_jxl || is_jxl_magic(&bytes) {
+            let jxl = decode_jxl_bytes(&bytes).ok()?;
+            (
+                jxl.width,
+                jxl.height,
+                jxl.bgra_straight,
+                jxl.has_alpha,
+                jxl.icc_to_apply,
+                ViewTransform::IDENTITY,
+            )
+        } else if is_jpeg_magic(&bytes) {
+            let exif_summary = parse_exif_from_container(&bytes);
+            let (w, h, bgra_straight, icc) = decode_jpeg_direct_bgra(&bytes).ok()?;
+            (
+                w,
+                h,
+                bgra_straight,
+                false,
+                icc,
+                ViewTransform::from_exif(exif_summary.orientation),
+            )
+        } else {
+            let exif_summary = parse_exif_from_container(&bytes);
+            let reader = image::ImageReader::new(Cursor::new(&bytes))
+                .with_guessed_format()
+                .ok()?;
+            let mut decoder = reader.into_decoder().ok()?;
+            let icc = decoder.icc_profile().ok().flatten();
+            let dyn_img = image::DynamicImage::from_decoder(decoder).ok()?;
+            let (w, h, bgra_straight, has_alpha) = dyn_image_to_bgra(dyn_img);
+            (
+                w,
+                h,
+                bgra_straight,
+                has_alpha,
+                icc,
+                ViewTransform::from_exif(exif_summary.orientation),
+            )
+        };
+
+    let (tw, th, mut thumb_bgra) = crate::core::thumbnails::build_oriented_thumbnail(
+        w,
+        h,
+        &bgra_straight,
+        base_orientation,
+        max_dim,
+    );
+    if let Some(ref icc_bytes) = icc_to_apply {
+        apply_icc_to_bgra8_in_place(&mut thumb_bgra, icc_bytes);
+    }
+    if has_alpha {
+        premultiply_bgra8_in_place(&mut thumb_bgra);
+    }
+    Some((tw, th, thumb_bgra, has_alpha))
 }
 
 fn is_jpeg_magic(bytes: &[u8]) -> bool {
@@ -778,6 +1168,7 @@ pub fn decode_bytes(
         format_name,
         base_orientation,
         date_label,
+        exif_details,
     ) = if ext_is_jxl || is_jxl_magic(bytes) {
         let jxl = decode_jxl_bytes(bytes)?;
         (
@@ -790,6 +1181,7 @@ pub fn decode_bytes(
             "JPEG XL",
             ViewTransform::IDENTITY,
             jxl.exif.date_taken,
+            jxl.exif.details,
         )
     } else if is_jpeg_magic(bytes) {
         let exif_summary = parse_exif_from_container(bytes);
@@ -811,6 +1203,7 @@ pub fn decode_bytes(
             "JPEG",
             ViewTransform::from_exif(exif_summary.orientation),
             exif_summary.date_taken,
+            exif_summary.details,
         )
     } else {
         let exif_summary = parse_exif_from_container(bytes);
@@ -846,6 +1239,7 @@ pub fn decode_bytes(
             format_label(fmt),
             ViewTransform::from_exif(exif_summary.orientation),
             exif_summary.date_taken,
+            exif_summary.details,
         )
     };
 
@@ -874,6 +1268,7 @@ pub fn decode_bytes(
             format_name,
             color_space,
             date_label,
+            exif_details,
         },
         bgra,
     })
@@ -975,6 +1370,34 @@ mod tests {
             decoded.bgra.len(),
             (decoded.meta.texture_width as usize) * (decoded.meta.texture_height as usize) * 4
         );
+    }
+
+    #[test]
+    fn decodes_multi_frame_animated_gif() {
+        let f1 = image::Frame::from_parts(
+            image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 0, 0, 255])),
+            0,
+            0,
+            image::Delay::from_numer_denom_ms(50, 1),
+        );
+        let f2 = image::Frame::from_parts(
+            image::RgbaImage::from_pixel(4, 4, image::Rgba([0, 0, 255, 255])),
+            0,
+            0,
+            image::Delay::from_numer_denom_ms(80, 1),
+        );
+        let tmp = std::env::temp_dir().join(format!("imgview_anim_test_{}.gif", std::process::id()));
+        {
+            let file = fs::File::create(&tmp).unwrap();
+            let mut enc = image::codecs::gif::GifEncoder::new(file);
+            enc.encode_frame(f1).unwrap();
+            enc.encode_frame(f2).unwrap();
+        }
+        let anim = decode_animation(&tmp).expect("2-frame GIF should decode as animation");
+        let _ = fs::remove_file(&tmp);
+        assert_eq!(anim.frames.len(), 2);
+        assert_eq!((anim.width, anim.height), (4, 4));
+        assert!(anim.frames[0].delay_ms >= 16);
     }
 
     #[test]

@@ -1,7 +1,10 @@
 use crate::core::cache::CacheKey;
 use crate::core::canvas::{CanvasCamera, ViewTransform, ViewportRect};
-use crate::core::config::{AppConfig, FileManagerPreference};
+use crate::core::config::{AppConfig, DoubleClickAction, FileManagerPreference, WheelBehavior};
 use crate::core::decode::ImageMeta;
+use crate::core::folder::GalleryFilter;
+use crate::core::histogram::HistogramData;
+use crate::core::metadata::{ImageRatingMeta, PICK_ACCEPTED, PICK_REJECTED};
 use crate::core::thumbnails::DecodedThumbnail;
 use crate::platform::windows::ui::{
     compute_settings_layout, ordered_titlebar_fields, DipRect, GalleryState, SettingsState,
@@ -13,15 +16,16 @@ use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, HMODULE, HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
-    D2D_POINT_2F, D2D_RECT_F,
+    D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, D2D1_ANTIALIAS_MODE_ALIASED, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-    D2D1_BITMAP_BRUSH_PROPERTIES1, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_NONE,
-    D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE, D2D1_EXTEND_MODE_WRAP,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
-    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_ROUNDED_RECT,
+    D2D1_BITMAP_BRUSH_PROPERTIES1, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_CPU_READ,
+    D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
+    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_NONE,
+    D2D1_ELLIPSE, D2D1_EXTEND_MODE_WRAP, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_INTERPOLATION_MODE_LINEAR,
+    D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_MAP_OPTIONS_READ, D2D1_ROUNDED_RECT,
     ID2D1Bitmap1, ID2D1BitmapBrush1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1,
     ID2D1SolidColorBrush,
 };
@@ -30,10 +34,9 @@ use windows::Win32::Graphics::Direct3D::{
     D3D_FEATURE_LEVEL_11_1,
 };
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11CreateDevice, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_WRITE,
-    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_WRITE, D3D11_MAP_WRITE_DISCARD,
-    D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
-    D3D11_USAGE_DYNAMIC, D3D11_USAGE_STAGING, ID3D11Device,
+    D3D11CreateDevice, D3D11_BIND_SHADER_RESOURCE, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    D3D11_SDK_VERSION, D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC, D3D11_USAGE_IMMUTABLE,
+    ID3D11Device,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
@@ -47,8 +50,9 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows::Win32::Graphics::Dxgi::{
     IDXGIDevice, IDXGIFactory2, IDXGISurface, IDXGISwapChain1, DXGI_ERROR_DEVICE_REMOVED,
-    DXGI_ERROR_DEVICE_RESET, DXGI_PRESENT, DXGI_SCALING_NONE, DXGI_SWAP_CHAIN_DESC1,
-    DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
+    DXGI_ERROR_DEVICE_RESET, DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT, DXGI_SCALING_NONE,
+    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_DISCARD,
+    DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 use windows::core::{w, Error, Interface, Result};
@@ -56,7 +60,7 @@ use windows_numerics::Matrix3x2;
 
 const MAX_VRAM_CACHE_BYTES: usize = 384 * 1024 * 1024;
 const MAX_VRAM_TEXTURES: usize = 6;
-const MAX_VRAM_THUMBNAILS: usize = 180;
+const MAX_VRAM_THUMBNAILS: usize = 512;
 
 struct CachedGpuEntry {
     bitmap: ID2D1Bitmap1,
@@ -83,6 +87,7 @@ struct LazyTextResources {
     ui_left: IDWriteTextFormat,
     ui_bold_left: IDWriteTextFormat,
     ui_center: IDWriteTextFormat,
+    small_left: IDWriteTextFormat,
 }
 
 struct DeviceResources {
@@ -105,6 +110,14 @@ struct DeviceResources {
     modal_card_brush: ID2D1SolidColorBrush,
     pill_bg_brush: ID2D1SolidColorBrush,
     toast_bg_brush: ID2D1SolidColorBrush,
+    badge_bg_brush: ID2D1SolidColorBrush,
+    pick_green_brush: ID2D1SolidColorBrush,
+    reject_red_brush: ID2D1SolidColorBrush,
+    star_gold_brush: ID2D1SolidColorBrush,
+    hist_r_brush: ID2D1SolidColorBrush,
+    hist_g_brush: ID2D1SolidColorBrush,
+    hist_b_brush: ID2D1SolidColorBrush,
+    hist_luma_brush: ID2D1SolidColorBrush,
     checker_brush: Option<ID2D1BitmapBrush1>,
 }
 
@@ -114,12 +127,22 @@ pub struct RenderFrameParams<'a> {
     pub img_tex_size: Option<(u32, u32)>,
     pub img_has_alpha: bool,
     pub config: &'a AppConfig,
+    pub show_toolbar: bool,
+    pub show_gallery: bool,
     pub toolbar: &'a ToolbarLayout,
     pub hovered_toolbar: Option<ToolbarIcon>,
     pub gallery_items: &'a [PathBuf],
+    pub gallery_total_count: usize,
+    pub gallery_filter: GalleryFilter,
     pub active_folder_index: Option<usize>,
+    pub ratings: &'a HashMap<PathBuf, ImageRatingMeta>,
     pub gallery_state: &'a GalleryState,
     pub settings: &'a SettingsState,
+    pub info_hud_visible: bool,
+    pub current_path: Option<&'a Path>,
+    pub current_meta: Option<&'a ImageMeta>,
+    pub anim_frame_info: Option<(usize, usize)>,
+    pub histogram: Option<&'a HistogramData>,
     pub toast_message: Option<&'a str>,
     pub tooltip: Option<&'a TooltipState>,
     pub interactive_motion: bool,
@@ -213,7 +236,7 @@ unsafe fn upload_bgra_to_d2d_bitmap(
     bgra: &[u8],
     has_alpha: bool,
 ) -> Result<ID2D1Bitmap1> {
-    let row_bytes = (width as usize) * 4;
+    let row_bytes = width.saturating_mul(4);
     let alpha_mode = if has_alpha {
         D2D1_ALPHA_MODE_PREMULTIPLIED
     } else {
@@ -230,101 +253,43 @@ unsafe fn upload_bgra_to_d2d_bitmap(
         colorContext: std::mem::ManuallyDrop::new(None),
     };
 
-    let dyn_desc = D3D11_TEXTURE2D_DESC {
-        Width: width,
-        Height: height,
-        MipLevels: 1,
-        ArraySize: 1,
-        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-        SampleDesc: DXGI_SAMPLE_DESC {
-            Count: 1,
-            Quality: 0,
-        },
-        Usage: D3D11_USAGE_DYNAMIC,
-        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
-        CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
-        MiscFlags: 0,
-    };
-
     unsafe {
-        let imm_ctx = d3d_device.GetImmediateContext()?;
-        let mut dyn_tex_opt = None;
-        if d3d_device
-            .CreateTexture2D(&dyn_desc, None, Some(&mut dyn_tex_opt))
-            .is_ok()
-            && let Some(dyn_tex) = dyn_tex_opt
-        {
-            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            if imm_ctx
-                .Map(&dyn_tex, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
-                .is_ok()
-            {
-                copy_rows(
-                    bgra,
-                    mapped.pData as *mut u8,
-                    row_bytes,
-                    mapped.RowPitch as usize,
-                    height as usize,
-                );
-                imm_ctx.Unmap(&dyn_tex, 0);
-                if let Ok(surface) = dyn_tex.cast::<IDXGISurface>()
-                    && let Ok(bmp) = d2d_context.CreateBitmapFromDxgiSurface(&surface, Some(&props))
-                {
-                    return Ok(bmp);
-                }
-            }
+        // Fast single-call upload directly into a GPU-optimal default texture (no WDDM CPU shadow copy!).
+        if let Ok(bmp) = d2d_context.CreateBitmap(
+            D2D_SIZE_U { width, height },
+            Some(bgra.as_ptr() as *const std::ffi::c_void),
+            row_bytes,
+            &props,
+        ) {
+            return Ok(bmp);
         }
 
-        let tex_desc = D3D11_TEXTURE2D_DESC {
-            Usage: D3D11_USAGE_DEFAULT,
+        // Fallback: D3D11_USAGE_IMMUTABLE texture initialized in one shot via pInitialData.
+        let imm_desc = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_IMMUTABLE,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
             CPUAccessFlags: 0,
-            ..dyn_desc
+            MiscFlags: 0,
+        };
+        let init_data = D3D11_SUBRESOURCE_DATA {
+            pSysMem: bgra.as_ptr() as *const std::ffi::c_void,
+            SysMemPitch: row_bytes,
+            SysMemSlicePitch: 0,
         };
         let mut tex_opt = None;
-        d3d_device.CreateTexture2D(&tex_desc, None, Some(&mut tex_opt))?;
-        let tex = tex_opt.expect("D3D11 texture created");
-
-        let stg_desc = D3D11_TEXTURE2D_DESC {
-            Usage: D3D11_USAGE_STAGING,
-            BindFlags: 0,
-            CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
-            ..tex_desc
-        };
-        let mut stg_opt = None;
-        d3d_device.CreateTexture2D(&stg_desc, None, Some(&mut stg_opt))?;
-        let stg = stg_opt.expect("D3D11 staging texture created");
-
-        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-        imm_ctx.Map(&stg, 0, D3D11_MAP_WRITE, 0, Some(&mut mapped))?;
-        copy_rows(
-            bgra,
-            mapped.pData as *mut u8,
-            row_bytes,
-            mapped.RowPitch as usize,
-            height as usize,
-        );
-        imm_ctx.Unmap(&stg, 0);
-        imm_ctx.CopyResource(&tex, &stg);
-
+        d3d_device.CreateTexture2D(&imm_desc, Some(&init_data), Some(&mut tex_opt))?;
+        let tex = tex_opt.expect("D3D11 immutable texture created");
         let surface: IDXGISurface = tex.cast()?;
         d2d_context.CreateBitmapFromDxgiSurface(&surface, Some(&props))
-    }
-}
-
-#[inline]
-unsafe fn copy_rows(src: &[u8], dst: *mut u8, row_bytes: usize, dst_pitch: usize, height: usize) {
-    unsafe {
-        if dst_pitch == row_bytes {
-            std::ptr::copy_nonoverlapping(src.as_ptr(), dst, row_bytes * height);
-        } else {
-            for y in 0..height {
-                std::ptr::copy_nonoverlapping(
-                    src.as_ptr().add(y * row_bytes),
-                    dst.add(y * dst_pitch),
-                    row_bytes,
-                );
-            }
-        }
     }
 }
 
@@ -355,6 +320,8 @@ impl DeviceResources {
 
             let swap_chain =
                 dxgi_factory.CreateSwapChainForHwnd(&d3d_device, hwnd, &swap_desc, None, None)?;
+            // Prevent DXGI from hijacking Alt+Enter into unmanaged exclusive fullscreen.
+            let _ = dxgi_factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
 
             let d2d_factory: ID2D1Factory1 =
                 D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
@@ -376,6 +343,14 @@ impl DeviceResources {
             let modal_card_brush = d2d_context.CreateSolidColorBrush(&rgba(0.155, 0.158, 0.180, 1.0), None)?;
             let pill_bg_brush = d2d_context.CreateSolidColorBrush(&rgba(0.20, 0.21, 0.24, 1.0), None)?;
             let toast_bg_brush = d2d_context.CreateSolidColorBrush(&rgba(0.12, 0.13, 0.15, 0.94), None)?;
+            let badge_bg_brush = d2d_context.CreateSolidColorBrush(&rgba(0.06, 0.06, 0.08, 0.80), None)?;
+            let pick_green_brush = d2d_context.CreateSolidColorBrush(&rgba(0.20, 0.78, 0.46, 0.95), None)?;
+            let reject_red_brush = d2d_context.CreateSolidColorBrush(&rgba(0.90, 0.30, 0.32, 0.95), None)?;
+            let star_gold_brush = d2d_context.CreateSolidColorBrush(&rgba(0.98, 0.78, 0.22, 0.95), None)?;
+            let hist_r_brush = d2d_context.CreateSolidColorBrush(&rgba(0.95, 0.34, 0.34, 0.85), None)?;
+            let hist_g_brush = d2d_context.CreateSolidColorBrush(&rgba(0.32, 0.85, 0.44, 0.85), None)?;
+            let hist_b_brush = d2d_context.CreateSolidColorBrush(&rgba(0.34, 0.62, 0.98, 0.85), None)?;
+            let hist_luma_brush = d2d_context.CreateSolidColorBrush(&rgba(0.92, 0.93, 0.96, 0.68), None)?;
 
             let mut res = Self {
                 d3d_device,
@@ -397,6 +372,14 @@ impl DeviceResources {
                 modal_card_brush,
                 pill_bg_brush,
                 toast_bg_brush,
+                badge_bg_brush,
+                pick_green_brush,
+                reject_red_brush,
+                star_gold_brush,
+                hist_r_brush,
+                hist_g_brush,
+                hist_b_brush,
+                hist_luma_brush,
                 checker_brush: None,
             };
             res.bind_backbuffer(dpi)?;
@@ -574,6 +557,86 @@ impl D2DRenderer {
     pub fn clear_image(&mut self) {
         self.current_key = None;
         self.current_image = None;
+    }
+
+    /// Releases all non-active prefetched neighbor GPU textures when the window is minimized.
+    pub fn trim_for_minimize(&mut self) {
+        if let Some(ref cur) = self.current_key {
+            self.vram_cache.retain(|k, _| k == cur);
+            self.vram_lru.retain(|k| k == cur);
+            self.vram_bytes = self.vram_cache.values().map(|e| e.vram_bytes).sum();
+        } else {
+            self.vram_cache.clear();
+            self.vram_lru.clear();
+            self.vram_bytes = 0;
+        }
+    }
+
+    /// Uploads a transient animation frame directly to `current_image` without disturbing VRAM cache.
+    pub fn upload_ephemeral_frame(
+        &mut self,
+        width: u32,
+        height: u32,
+        bgra: &[u8],
+        has_alpha: bool,
+    ) -> Result<()> {
+        let bmp = unsafe {
+            upload_bgra_to_d2d_bitmap(
+                &self.dev.d3d_device,
+                &self.dev.d2d_context,
+                width,
+                height,
+                bgra,
+                has_alpha,
+            )?
+        };
+        self.current_image = Some(bmp);
+        Ok(())
+    }
+
+    /// Reads back the currently displayed GPU bitmap on demand (for `Ctrl+C` copy or lazy histogram).
+    /// Zero steady-state CPU RAM overhead when idle.
+    pub fn read_current_image_bgra(&self) -> Option<(u32, u32, Vec<u8>)> {
+        let bmp = self.current_image.as_ref()?;
+        unsafe {
+            let size = bmp.GetPixelSize();
+            let w = size.width;
+            let h = size.height;
+            if w == 0 || h == 0 {
+                return None;
+            }
+            let fmt = bmp.GetPixelFormat();
+            let staging_props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: fmt,
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                colorContext: std::mem::ManuallyDrop::new(None),
+            };
+            let staging = self
+                .dev
+                .d2d_context
+                .CreateBitmap(D2D_SIZE_U { width: w, height: h }, None, 0, &staging_props)
+                .ok()?;
+            staging.CopyFromBitmap(None, bmp, None).ok()?;
+            let mapped = staging.Map(D2D1_MAP_OPTIONS_READ).ok()?;
+            let row_bytes = (w as usize) * 4;
+            let pitch = mapped.pitch as usize;
+            let mut out = vec![0u8; row_bytes * (h as usize)];
+            if pitch == row_bytes {
+                std::ptr::copy_nonoverlapping(mapped.bits, out.as_mut_ptr(), out.len());
+            } else {
+                for y in 0..(h as usize) {
+                    std::ptr::copy_nonoverlapping(
+                        mapped.bits.add(y * pitch),
+                        out.as_mut_ptr().add(y * row_bytes),
+                        row_bytes,
+                    );
+                }
+            }
+            let _ = staging.Unmap();
+            Some((w, h, out))
+        }
     }
 
     pub fn has_vram_cached(&self, key: &CacheKey) -> bool {
@@ -759,6 +822,12 @@ impl D2DRenderer {
                         DWRITE_TEXT_ALIGNMENT_CENTER,
                         false,
                     )?,
+                    small_left: make_fmt(
+                        11.5,
+                        DWRITE_FONT_WEIGHT_NORMAL,
+                        DWRITE_TEXT_ALIGNMENT_LEADING,
+                        false,
+                    )?,
                     _factory: factory,
                 });
             }
@@ -767,8 +836,9 @@ impl D2DRenderer {
     }
 
     pub fn render(&mut self, p: &RenderFrameParams<'_>) -> Result<RenderOutcome> {
-        let show_gallery = p.config.gallery_visible && !p.gallery_items.is_empty();
-        let viewport_px = self.canvas_viewport_px(p.config.toolbar_visible, show_gallery);
+        let show_gallery = p.show_gallery;
+        let show_toolbar = p.show_toolbar;
+        let viewport_px = self.canvas_viewport_px(show_toolbar, show_gallery);
         let needs_checker = self.current_image.is_some()
             && p.img_has_alpha
             && p.config.checkerboard_transparency;
@@ -777,8 +847,11 @@ impl D2DRenderer {
         }
         let show_empty_text =
             self.current_image.is_none() && (p.status_hint.is_some() || !p.suppress_empty_prompt);
+        let show_filter_badge = p.gallery_filter != GalleryFilter::All;
         if show_empty_text
             || show_gallery
+            || show_filter_badge
+            || p.info_hud_visible
             || p.toast_message.is_some()
             || p.tooltip.is_some()
             || p.settings.open
@@ -856,7 +929,7 @@ impl D2DRenderer {
                 let msg = p
                     .status_hint
                     .unwrap_or("Drop an image here or press Ctrl+O to open");
-                let top_dip = if p.config.toolbar_visible {
+                let top_dip = if show_toolbar {
                     TOOLBAR_HEIGHT_DIP
                 } else {
                     0.0
@@ -876,7 +949,7 @@ impl D2DRenderer {
                 );
             }
 
-            if p.config.toolbar_visible {
+            if show_toolbar {
                 self.draw_toolbar(client_w_dip, p.toolbar, p.hovered_toolbar);
             }
 
@@ -887,6 +960,35 @@ impl D2DRenderer {
                     p.gallery_items,
                     p.active_folder_index,
                     p.gallery_state,
+                    p.ratings,
+                );
+            }
+
+            if show_filter_badge {
+                let badge = format!(
+                    "Filter: {} ({}/{})  [Ctrl+F]",
+                    p.gallery_filter.label(),
+                    p.gallery_items.len(),
+                    p.gallery_total_count
+                );
+                self.draw_filter_badge(client_w_dip, client_h_dip, show_gallery, &badge);
+            }
+
+            if p.info_hud_visible
+                && let Some(meta) = p.current_meta
+            {
+                let top_dip = if show_toolbar {
+                    TOOLBAR_HEIGHT_DIP
+                } else {
+                    0.0
+                };
+                self.draw_info_hud(
+                    top_dip,
+                    p.current_path,
+                    meta,
+                    p.ratings,
+                    p.anim_frame_info,
+                    p.histogram,
                 );
             }
 
@@ -991,6 +1093,7 @@ impl D2DRenderer {
         items: &[PathBuf],
         active_index: Option<usize>,
         gallery: &GalleryState,
+        ratings: &HashMap<PathBuf, ImageRatingMeta>,
     ) {
         let ctx = &self.dev.d2d_context;
         let strip_top = (client_h_dip - GALLERY_HEIGHT_DIP).max(0.0);
@@ -1031,6 +1134,7 @@ impl D2DRenderer {
                 let Some(path) = items.get(card.index) else {
                     continue;
                 };
+                let rating_meta = ratings.get(path).copied().unwrap_or_default();
                 let is_active = active_index == Some(card.index);
                 let is_hovered = gallery.hovered_index == Some(card.index);
                 let rr = to_rounded(card.card_rect, 6.0);
@@ -1038,8 +1142,13 @@ impl D2DRenderer {
                 if is_active {
                     ctx.FillRoundedRectangle(&rr, &self.dev.accent_fill_brush);
                     ctx.DrawRoundedRectangle(&rr, &self.dev.accent_border_brush, 1.25, None);
-                } else if is_hovered {
-                    ctx.FillRoundedRectangle(&rr, &self.dev.hover_brush);
+                } else {
+                    if is_hovered {
+                        ctx.FillRoundedRectangle(&rr, &self.dev.hover_brush);
+                    }
+                    if rating_meta.pick_label == PICK_ACCEPTED {
+                        ctx.DrawRoundedRectangle(&rr, &self.dev.pick_green_brush, 1.0, None);
+                    }
                 }
 
                 // Thumbnail box backdrop
@@ -1054,13 +1163,58 @@ impl D2DRenderer {
                         right: entry.width as f32,
                         bottom: entry.height as f32,
                     };
+                    let opacity = if rating_meta.pick_label == PICK_REJECTED {
+                        0.46
+                    } else {
+                        1.0
+                    };
                     ctx.DrawBitmap(
                         &entry.bitmap,
                         Some(&to_d2d_rect(dst)),
-                        1.0,
+                        opacity,
                         D2D1_INTERPOLATION_MODE_LINEAR,
                         Some(&src),
                         None,
+                    );
+                }
+
+                // Culling badges: emerald/red Pick/Reject dot (top-right) and gold ★N pill (bottom-left)
+                if rating_meta.pick_label == PICK_ACCEPTED || rating_meta.pick_label == PICK_REJECTED
+                {
+                    let dot_brush = if rating_meta.pick_label == PICK_ACCEPTED {
+                        &self.dev.pick_green_brush
+                    } else {
+                        &self.dev.reject_red_brush
+                    };
+                    let dot = D2D1_ELLIPSE {
+                        point: D2D_POINT_2F {
+                            x: card.thumb_rect.right - 6.0,
+                            y: card.thumb_rect.top + 6.0,
+                        },
+                        radiusX: 3.5,
+                        radiusY: 3.5,
+                    };
+                    ctx.FillEllipse(&dot, dot_brush);
+                }
+                if rating_meta.rating > 0
+                    && let Some(tr) = &self.text_res
+                {
+                    let pill = DipRect::new(
+                        card.thumb_rect.left + 2.0,
+                        card.thumb_rect.bottom - 14.0,
+                        24.0,
+                        12.5,
+                    );
+                    let pill_rr = to_rounded(pill, 3.0);
+                    ctx.FillRoundedRectangle(&pill_rr, &self.dev.badge_bg_brush);
+                    let star_txt = format!("★{}", rating_meta.rating.min(5));
+                    draw_text(
+                        ctx,
+                        &star_txt,
+                        &tr.small_center,
+                        pill,
+                        &self.dev.star_gold_brush,
+                        true,
                     );
                 }
 
@@ -1079,7 +1233,191 @@ impl D2DRenderer {
                 }
             }
 
+            // Gallery scrollbar indicator when items overflow width
+            if let Some((track, thumb)) =
+                gallery.scrollbar_rects(items.len(), client_w_dip, client_h_dip)
+            {
+                let track_rr = to_rounded(track, 2.25);
+                let thumb_rr = to_rounded(thumb, 2.25);
+                ctx.FillRoundedRectangle(&track_rr, &self.dev.border_brush);
+                let thumb_brush = if gallery.scrollbar_dragging || gallery.scrollbar_hovered {
+                    &self.dev.accent_border_brush
+                } else {
+                    &self.dev.text_muted_brush
+                };
+                ctx.FillRoundedRectangle(&thumb_rr, thumb_brush);
+            }
+
             ctx.PopAxisAlignedClip();
+        }
+    }
+
+    unsafe fn draw_filter_badge(
+        &self,
+        client_w_dip: f32,
+        client_h_dip: f32,
+        show_gallery: bool,
+        text: &str,
+    ) {
+        let Some(tr) = &self.text_res else {
+            return;
+        };
+        let w = ((text.chars().count() as f32) * 6.5 + 24.0).clamp(140.0, client_w_dip - 24.0);
+        let h = 24.0;
+        let bottom = if show_gallery {
+            client_h_dip - GALLERY_HEIGHT_DIP - 8.0
+        } else {
+            client_h_dip - 12.0
+        };
+        let rect = DipRect::new((client_w_dip - w - 12.0).max(8.0), (bottom - h).max(8.0), w, h);
+        let rr = to_rounded(rect, 12.0);
+        unsafe {
+            self.dev.d2d_context.FillRoundedRectangle(&rr, &self.dev.toast_bg_brush);
+            self.dev.d2d_context.DrawRoundedRectangle(&rr, &self.dev.accent_border_brush, 1.0, None);
+            draw_text(
+                &self.dev.d2d_context,
+                text,
+                &tr.small_center,
+                rect,
+                &self.dev.text_brush,
+                true,
+            );
+        }
+    }
+
+    unsafe fn draw_info_hud(
+        &self,
+        top_offset_dip: f32,
+        current_path: Option<&Path>,
+        meta: &ImageMeta,
+        ratings: &HashMap<PathBuf, ImageRatingMeta>,
+        anim_frame_info: Option<(usize, usize)>,
+        histogram: Option<&HistogramData>,
+    ) {
+        let Some(tr) = &self.text_res else {
+            return;
+        };
+        let ctx = &self.dev.d2d_context;
+
+        let mut lines: Vec<String> = Vec::with_capacity(8);
+        let fname = current_path
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Image".to_string());
+        if let Some((cur, total)) = anim_frame_info {
+            lines.push(format!("{fname}  •  {} [{cur}/{total}]", meta.format_name));
+        } else {
+            lines.push(format!("{fname}  •  {}", meta.format_name));
+        }
+
+        let mp = (f64::from(meta.natural_width) * f64::from(meta.natural_height)) / 1_000_000.0;
+        let size_mb = meta.file_size_bytes as f64 / (1024.0 * 1024.0);
+        let size_str = if size_mb >= 1.0 {
+            format!("{size_mb:.2} MB")
+        } else {
+            format!("{:.1} KB", meta.file_size_bytes as f64 / 1024.0)
+        };
+        lines.push(format!(
+            "{}×{} ({mp:.1} MP)  •  {size_str}",
+            meta.natural_width, meta.natural_height
+        ));
+
+        if let Some(ref date) = meta.date_label {
+            lines.push(format!("{}  •  {date}", meta.color_space));
+        } else {
+            lines.push(meta.color_space.clone());
+        }
+
+        let d = &meta.exif_details;
+        if let Some(ref cam) = d.camera {
+            lines.push(cam.clone());
+        }
+        if let Some(ref lens) = d.lens {
+            lines.push(lens.clone());
+        }
+        let mut exp = Vec::new();
+        for opt in [&d.focal_length, &d.aperture, &d.shutter, &d.iso, &d.exposure_bias] {
+            if let Some(s) = opt {
+                exp.push(s.as_str());
+            }
+        }
+        if !exp.is_empty() {
+            lines.push(exp.join("  •  "));
+        }
+        if let Some(p) = current_path
+            && let Some(rm) = ratings.get(p)
+            && (rm.rating > 0 || rm.pick_label != 0)
+        {
+            let mut st = Vec::new();
+            if let Some(stars) = rm.format_stars() {
+                st.push(stars);
+            }
+            if let Some(flag) = rm.format_flag() {
+                st.push(flag.to_string());
+            }
+            lines.push(st.join("  •  "));
+        }
+
+        let card_w = 272.0;
+        let hist_h = if histogram.is_some() { 76.0 } else { 0.0 };
+        let line_h = 18.0;
+        let card_h = 18.0 + hist_h + (lines.len() as f32) * line_h;
+        let card = DipRect::new(14.0, top_offset_dip + 14.0, card_w, card_h);
+        let card_rr = to_rounded(card, 8.0);
+
+        unsafe {
+            ctx.FillRoundedRectangle(&card_rr, &self.dev.toast_bg_brush);
+            ctx.DrawRoundedRectangle(&card_rr, &self.dev.border_brush, 1.0, None);
+
+            let mut y = card.top + 10.0;
+            if let Some(hist) = histogram {
+                let plot = DipRect::new(card.left + 12.0, y, card_w - 24.0, 66.0);
+                let plot_rr = to_rounded(plot, 4.0);
+                ctx.FillRoundedRectangle(&plot_rr, &self.dev.badge_bg_brush);
+                ctx.DrawRoundedRectangle(&plot_rr, &self.dev.border_brush, 0.75, None);
+
+                let peak = hist.peak.max(1) as f32;
+                let step_x = plot.width() / 255.0;
+                let draw_curve = |bins: &[u32; 256], brush: &ID2D1SolidColorBrush, width: f32| {
+                    let mut prev_y = plot.bottom - ((bins[0] as f32 / peak).min(1.0) * (plot.height() - 4.0));
+                    for i in 1..256 {
+                        let nx = plot.left + (i as f32) * step_x;
+                        let px = plot.left + ((i - 1) as f32) * step_x;
+                        let ny = plot.bottom - ((bins[i] as f32 / peak).min(1.0) * (plot.height() - 4.0));
+                        ctx.DrawLine(
+                            D2D_POINT_2F { x: px, y: prev_y },
+                            D2D_POINT_2F { x: nx, y: ny },
+                            brush,
+                            width,
+                            None,
+                        );
+                        prev_y = ny;
+                    }
+                };
+                draw_curve(&hist.b, &self.dev.hist_b_brush, 1.0);
+                draw_curve(&hist.g, &self.dev.hist_g_brush, 1.0);
+                draw_curve(&hist.r, &self.dev.hist_r_brush, 1.0);
+                draw_curve(&hist.luma, &self.dev.hist_luma_brush, 1.15);
+
+                y += hist_h;
+            }
+
+            for (i, line) in lines.iter().enumerate() {
+                let brush = if i == 0 {
+                    &self.dev.text_brush
+                } else {
+                    &self.dev.text_muted_brush
+                };
+                draw_text(
+                    ctx,
+                    line,
+                    &tr.small_left,
+                    DipRect::new(card.left + 12.0, y, card_w - 24.0, line_h),
+                    brush,
+                    true,
+                );
+                y += line_h;
+            }
         }
     }
 
@@ -1242,12 +1580,75 @@ impl D2DRenderer {
                         ("Transparency Checkerboard (B)", config.checkerboard_transparency),
                         ("Enable .xmp Sidecar Files (RAW / BMP / TGA)", config.enable_xmp_sidecars),
                         ("Preserve Last-Modified Timestamp on Rating", config.preserve_mtime_on_rate),
+                        ("Auto-Advance After Rating / Flagging", config.auto_advance_on_rate),
                     ];
                     for (label, enabled) in toggles {
                         self.draw_toggle_row(tr, inner_x, y, inner_w, label, enabled);
                         y += 40.0;
                     }
                     y += 10.0;
+                    draw_text(
+                        ctx,
+                        "Double-Click Canvas",
+                        &tr.ui_left,
+                        DipRect::new(inner_x, y, inner_w, 20.0),
+                        &self.dev.text_muted_brush,
+                        true,
+                    );
+                    let dbl_w = 148.0;
+                    for (i, (action, label)) in [
+                        (DoubleClickAction::ToggleFullscreen, "Fullscreen"),
+                        (DoubleClickAction::ToggleZoomFit100, "Fit ↔ 100%"),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        let r = DipRect::new(inner_x + (i as f32) * (dbl_w + 8.0), y + 22.0, dbl_w, 28.0);
+                        self.draw_pill_button(tr, r, label, config.double_click_action == action);
+                    }
+                    y += 60.0;
+                    draw_text(
+                        ctx,
+                        "Mouse Wheel on Canvas (Ctrl+Wheel always zooms)",
+                        &tr.ui_left,
+                        DipRect::new(inner_x, y, inner_w, 20.0),
+                        &self.dev.text_muted_brush,
+                        true,
+                    );
+                    let wh_w = 148.0;
+                    for (i, (mode, label)) in [
+                        (WheelBehavior::Zoom, "Zoom Image"),
+                        (WheelBehavior::Navigate, "Prev / Next Image"),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        let r = DipRect::new(inner_x + (i as f32) * (wh_w + 8.0), y + 22.0, wh_w, 28.0);
+                        self.draw_pill_button(tr, r, label, config.wheel_behavior == mode);
+                    }
+                    y += 60.0;
+                    draw_text(
+                        ctx,
+                        "Slideshow Speed (S)",
+                        &tr.ui_left,
+                        DipRect::new(inner_x, y, inner_w, 20.0),
+                        &self.dev.text_muted_brush,
+                        true,
+                    );
+                    let sl_w = 72.0;
+                    for (i, (ms, label)) in [
+                        (2000u32, "2s"),
+                        (3000u32, "3s"),
+                        (5000u32, "5s"),
+                        (10000u32, "10s"),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        let r = DipRect::new(inner_x + (i as f32) * (sl_w + 8.0), y + 22.0, sl_w, 28.0);
+                        self.draw_pill_button(tr, r, label, config.slideshow_interval_ms == ms);
+                    }
+                    y += 60.0;
                     draw_text(
                         ctx,
                         "File Manager for Reveal (L)",
@@ -1863,10 +2264,6 @@ pub fn build_canvas_matrix(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U;
-    use windows::Win32::Graphics::Direct2D::{
-        D2D1_BITMAP_OPTIONS_CPU_READ, D2D1_MAP_OPTIONS_READ,
-    };
 
     #[test]
     fn headless_d2d_uploads_and_renders_rotated_flipped_image() {

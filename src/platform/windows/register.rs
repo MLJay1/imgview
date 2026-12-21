@@ -8,8 +8,9 @@ use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{w, PCWSTR};
 
 pub const REGISTERED_EXTENSIONS: &[&str] = &[
-    ".jpg", ".jpeg", ".png", ".webp", ".jxl", ".gif", ".bmp", ".tif", ".tiff", ".ico", ".tga",
-    ".qoi", ".cr2", ".cr3", ".nef", ".nrw", ".arw", ".dng", ".raf", ".orf", ".rw2", ".pef", ".srw",
+    ".jpg", ".jpeg", ".png", ".webp", ".jxl", ".heic", ".heif", ".hif", ".avif", ".jxr", ".gif",
+    ".bmp", ".tif", ".tiff", ".ico", ".tga", ".qoi", ".cr2", ".cr3", ".nef", ".nrw", ".arw", ".dng",
+    ".raf", ".orf", ".rw2", ".pef", ".srw",
 ];
 
 fn to_wide_null(s: &str) -> Vec<u16> {

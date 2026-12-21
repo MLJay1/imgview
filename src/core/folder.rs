@@ -1,18 +1,137 @@
+use crate::core::metadata::{ImageRatingMeta, PICK_ACCEPTED, PICK_REJECTED};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-/// Manages the naturally sorted image list for the currently active folder.
+/// Culling filter applied to the gallery strip and navigation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GalleryFilter {
+    #[default]
+    All,
+    AcceptedOnly,
+    Unrejected,
+    StarsAtLeast(u8),
+}
+
+impl GalleryFilter {
+    pub fn next(self) -> Self {
+        match self {
+            Self::All => Self::AcceptedOnly,
+            Self::AcceptedOnly => Self::Unrejected,
+            Self::Unrejected => Self::StarsAtLeast(1),
+            Self::StarsAtLeast(1) => Self::StarsAtLeast(3),
+            Self::StarsAtLeast(3) => Self::StarsAtLeast(5),
+            Self::StarsAtLeast(_) => Self::All,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::AcceptedOnly => "Accepted",
+            Self::Unrejected => "Unrejected",
+            Self::StarsAtLeast(1) => "1★+",
+            Self::StarsAtLeast(3) => "3★+",
+            Self::StarsAtLeast(5) => "5★",
+            Self::StarsAtLeast(_) => "Filtered",
+        }
+    }
+
+    pub fn matches(self, meta: ImageRatingMeta) -> bool {
+        match self {
+            Self::All => true,
+            Self::AcceptedOnly => meta.pick_label == PICK_ACCEPTED,
+            Self::Unrejected => meta.pick_label != PICK_REJECTED,
+            Self::StarsAtLeast(min_stars) => meta.rating >= min_stars,
+        }
+    }
+}
+
+/// Manages the naturally sorted image list for the currently active folder,
+/// with optional culling filter over `all_items`.
 #[derive(Debug, Clone, Default)]
 pub struct FolderIndex {
     pub folder: Option<PathBuf>,
+    pub all_items: Vec<PathBuf>,
     pub items: Vec<PathBuf>,
+    pub filter: GalleryFilter,
     pub current_index: Option<usize>,
 }
 
 impl FolderIndex {
+    #[cfg(test)]
     pub fn set_items(&mut self, folder: PathBuf, items: Vec<PathBuf>, active_path: Option<&Path>) {
         self.folder = Some(folder);
+        self.all_items = items.clone();
         self.items = items;
+        self.filter = GalleryFilter::All;
         self.current_index = active_path.and_then(|p| self.find_index(p));
+    }
+
+    pub fn set_items_with_filter(
+        &mut self,
+        folder: PathBuf,
+        all_items: Vec<PathBuf>,
+        filter: GalleryFilter,
+        ratings: &HashMap<PathBuf, ImageRatingMeta>,
+        active_path: Option<&Path>,
+    ) {
+        self.folder = Some(folder);
+        self.all_items = all_items;
+        self.apply_filter(filter, ratings, active_path);
+    }
+
+    pub fn apply_filter(
+        &mut self,
+        filter: GalleryFilter,
+        ratings: &HashMap<PathBuf, ImageRatingMeta>,
+        active_path: Option<&Path>,
+    ) {
+        self.filter = filter;
+        if filter == GalleryFilter::All {
+            self.items = self.all_items.clone();
+        } else {
+            self.items = self
+                .all_items
+                .iter()
+                .filter(|p| filter.matches(ratings.get(*p).copied().unwrap_or_default()))
+                .cloned()
+                .collect();
+        }
+        self.current_index = active_path.and_then(|p| self.find_index(p));
+    }
+
+    /// Removes `path` from both `all_items` and `items` (e.g. after Recycle Bin delete),
+    /// returning the next active path to display (or `None` if no images remain).
+    pub fn remove_path(&mut self, path: &Path) -> Option<PathBuf> {
+        let removed_idx = self.find_index(path);
+        let target_name = path.file_name().map(|n| n.to_string_lossy().to_lowercase());
+        let matches = |p: &PathBuf| {
+            p == path
+                || target_name.as_ref().is_some_and(|tn| {
+                    p.file_name()
+                        .is_some_and(|n| n.to_string_lossy().to_lowercase() == *tn)
+                })
+        };
+        self.all_items.retain(|p| !matches(p));
+        self.items.retain(|p| !matches(p));
+
+        if self.items.is_empty() {
+            self.current_index = None;
+            return None;
+        }
+        let next_idx = removed_idx
+            .or(self.current_index)
+            .unwrap_or(0)
+            .min(self.items.len() - 1);
+        self.current_index = Some(next_idx);
+        self.items.get(next_idx).cloned()
+    }
+
+    pub fn clear(&mut self, folder: PathBuf) {
+        self.folder = Some(folder);
+        self.all_items.clear();
+        self.items.clear();
+        self.current_index = None;
     }
 
     pub fn set_active_path(&mut self, path: &Path) {
@@ -62,6 +181,15 @@ impl FolderIndex {
             }
             None => true,
         }
+    }
+
+    pub fn jump_to(&mut self, target_idx: usize) -> Option<PathBuf> {
+        if self.items.is_empty() {
+            return None;
+        }
+        let idx = target_idx.min(self.items.len() - 1);
+        self.current_index = Some(idx);
+        self.items.get(idx).cloned()
     }
 
     pub fn step(&mut self, delta: isize, overflow: bool) -> Option<PathBuf> {
@@ -294,5 +422,49 @@ mod tests {
         idx.set_items(PathBuf::from("."), items, Some(Path::new("DSC_1000.JPG")));
         assert_eq!(idx.display_position(), Some((1001, 2000)));
         assert_eq!(idx.prefetch_neighbors(2, true).len(), 4);
+    }
+
+    #[test]
+    fn gallery_filter_and_remove_path_work_cleanly() {
+        let mut idx = FolderIndex::default();
+        let items: Vec<PathBuf> = ["a.jpg", "b.jpg", "c.jpg", "d.jpg"]
+            .into_iter()
+            .map(PathBuf::from)
+            .collect();
+        idx.set_items(PathBuf::from("."), items, Some(Path::new("b.jpg")));
+
+        let mut ratings = HashMap::new();
+        ratings.insert(
+            PathBuf::from("a.jpg"),
+            ImageRatingMeta { rating: 4, pick_label: PICK_ACCEPTED },
+        );
+        ratings.insert(
+            PathBuf::from("b.jpg"),
+            ImageRatingMeta { rating: 1, pick_label: PICK_REJECTED },
+        );
+        ratings.insert(
+            PathBuf::from("c.jpg"),
+            ImageRatingMeta { rating: 3, pick_label: 0 },
+        );
+
+        idx.apply_filter(GalleryFilter::AcceptedOnly, &ratings, Some(Path::new("b.jpg")));
+        assert_eq!(idx.items, vec![PathBuf::from("a.jpg")]);
+        assert_eq!(idx.current_index, None);
+
+        idx.apply_filter(GalleryFilter::Unrejected, &ratings, Some(Path::new("a.jpg")));
+        assert_eq!(
+            idx.items,
+            vec![PathBuf::from("a.jpg"), PathBuf::from("c.jpg"), PathBuf::from("d.jpg")]
+        );
+        assert_eq!(idx.current_index, Some(0));
+
+        idx.apply_filter(GalleryFilter::StarsAtLeast(3), &ratings, Some(Path::new("a.jpg")));
+        assert_eq!(idx.items, vec![PathBuf::from("a.jpg"), PathBuf::from("c.jpg")]);
+
+        // Removing a.jpg advances cleanly to c.jpg
+        let next = idx.remove_path(Path::new("a.jpg"));
+        assert_eq!(next, Some(PathBuf::from("c.jpg")));
+        assert_eq!(idx.items, vec![PathBuf::from("c.jpg")]);
+        assert_eq!(idx.all_items.len(), 3);
     }
 }

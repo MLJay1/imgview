@@ -54,6 +54,14 @@ const ID_ACCEPT: usize = 1020;
 const ID_REJECT: usize = 1021;
 const ID_CLEAR_RATING: usize = 1022;
 const ID_UNDO_META: usize = 1023;
+const ID_FULLSCREEN: usize = 1024;
+const ID_ALWAYS_ON_TOP: usize = 1025;
+const ID_INFO_HUD: usize = 1026;
+const ID_SLIDESHOW: usize = 1027;
+const ID_CYCLE_FILTER: usize = 1028;
+const ID_COPY_IMAGE: usize = 1029;
+const ID_DELETE_RECYCLE: usize = 1030;
+const ID_PROPERTIES: usize = 1031;
 
 fn fmt_menu_label(config: &AppConfig, text: &str, action: Option<Action>) -> Vec<u16> {
     let full = match action.and_then(|a| config.keybinds.get(&a)) {
@@ -70,6 +78,10 @@ pub struct ContextMenuFlags {
     pub is_raw: bool,
     pub raw_demosaiced: bool,
     pub fit_mode: bool,
+    pub fullscreen: bool,
+    pub always_on_top: bool,
+    pub info_hud_visible: bool,
+    pub slideshow_active: bool,
     pub gallery_visible: bool,
     pub toolbar_visible: bool,
     pub checkerboard: bool,
@@ -110,6 +122,10 @@ pub fn show_canvas_context_menu(
         sep();
         add(ID_FIT, "Fit to Window", Some(Action::ZoomFit), flags.fit_mode, flags.has_image);
         add(ID_ZOOM_100, "Actual Size (100%)", Some(Action::Zoom100), false, flags.has_image);
+        add(ID_FULLSCREEN, "Fullscreen", Some(Action::ToggleFullscreen), flags.fullscreen, true);
+        add(ID_ALWAYS_ON_TOP, "Always on Top", Some(Action::ToggleAlwaysOnTop), flags.always_on_top, true);
+        add(ID_INFO_HUD, "EXIF & Histogram HUD", Some(Action::ToggleInfoHud), flags.info_hud_visible, true);
+        add(ID_SLIDESHOW, "Slideshow", Some(Action::ToggleSlideshow), flags.slideshow_active, flags.has_image);
         sep();
         add(ID_ROT_CCW, "Rotate Left 90°", Some(Action::RotateCcw), false, flags.has_image);
         add(ID_ROT_CW, "Rotate Right 90°", Some(Action::RotateCw), false, flags.has_image);
@@ -124,6 +140,7 @@ pub fn show_canvas_context_menu(
             flags.is_raw,
         );
         add(ID_GALLERY, "Show Gallery Strip", Some(Action::ToggleGallery), flags.gallery_visible, true);
+        add(ID_CYCLE_FILTER, "Cycle Gallery Filter", Some(Action::CycleGalleryFilter), false, true);
         add(ID_TOOLBAR, "Show Top Toolbar", None, flags.toolbar_visible, true);
         add(
             ID_CHECKER,
@@ -162,8 +179,11 @@ pub fn show_canvas_context_menu(
             flags.has_image && flags.can_undo_meta,
         );
         sep();
+        add(ID_COPY_IMAGE, "Copy Image", Some(Action::CopyImage), false, flags.has_image);
+        add(ID_COPY_PATH, "Copy File Path", Some(Action::CopyPath), false, flags.has_image);
         add(ID_REVEAL, "Reveal in File Manager", Some(Action::RevealInExplorer), false, flags.has_image);
-        add(ID_COPY_PATH, "Copy File Path", None, false, flags.has_image);
+        add(ID_PROPERTIES, "Properties…", Some(Action::FileProperties), false, flags.has_image);
+        add(ID_DELETE_RECYCLE, "Move to Recycle Bin", Some(Action::DeleteToRecycleBin), false, flags.has_image);
         sep();
         add(ID_SETTINGS, "Settings…", Some(Action::OpenSettings), false, true);
 
@@ -189,6 +209,10 @@ pub fn show_hamburger_menu(
     config: &AppConfig,
     gallery_visible: bool,
     toolbar_visible: bool,
+    fullscreen: bool,
+    always_on_top: bool,
+    info_hud_visible: bool,
+    slideshow_active: bool,
 ) -> Option<MenuCommand> {
     unsafe {
         let hmenu = CreatePopupMenu().ok()?;
@@ -207,7 +231,12 @@ pub fn show_hamburger_menu(
         add(ID_OPEN, "Open File…", Some(Action::OpenFile), false);
         sep();
         add(ID_GALLERY, "Show Gallery Strip", Some(Action::ToggleGallery), gallery_visible);
+        add(ID_CYCLE_FILTER, "Cycle Gallery Filter", Some(Action::CycleGalleryFilter), false);
         add(ID_TOOLBAR, "Show Top Toolbar", None, toolbar_visible);
+        add(ID_INFO_HUD, "EXIF & Histogram HUD", Some(Action::ToggleInfoHud), info_hud_visible);
+        add(ID_FULLSCREEN, "Fullscreen", Some(Action::ToggleFullscreen), fullscreen);
+        add(ID_ALWAYS_ON_TOP, "Always on Top", Some(Action::ToggleAlwaysOnTop), always_on_top);
+        add(ID_SLIDESHOW, "Slideshow", Some(Action::ToggleSlideshow), slideshow_active);
         sep();
         add(ID_SETTINGS, "Settings & Keybinds…", Some(Action::OpenSettings), false);
         add(ID_EXPORT, "Export Settings…", None, false);
@@ -254,6 +283,14 @@ fn decode_menu_cmd(id: usize) -> Option<MenuCommand> {
         ID_REJECT => Some(MenuCommand::Action(Action::ToggleReject)),
         ID_CLEAR_RATING => Some(MenuCommand::Action(Action::ClearRating)),
         ID_UNDO_META => Some(MenuCommand::Action(Action::UndoMetadata)),
+        ID_FULLSCREEN => Some(MenuCommand::Action(Action::ToggleFullscreen)),
+        ID_ALWAYS_ON_TOP => Some(MenuCommand::Action(Action::ToggleAlwaysOnTop)),
+        ID_INFO_HUD => Some(MenuCommand::Action(Action::ToggleInfoHud)),
+        ID_SLIDESHOW => Some(MenuCommand::Action(Action::ToggleSlideshow)),
+        ID_CYCLE_FILTER => Some(MenuCommand::Action(Action::CycleGalleryFilter)),
+        ID_COPY_IMAGE => Some(MenuCommand::Action(Action::CopyImage)),
+        ID_DELETE_RECYCLE => Some(MenuCommand::Action(Action::DeleteToRecycleBin)),
+        ID_PROPERTIES => Some(MenuCommand::Action(Action::FileProperties)),
         _ => None,
     }
 }
@@ -289,7 +326,7 @@ pub fn open_image_dialog(owner: HWND) -> Option<PathBuf> {
             COMDLG_FILTERSPEC {
                 pszName: w!("All Supported Images & RAW"),
                 pszSpec: w!(
-                    "*.jpg;*.jpeg;*.png;*.webp;*.jxl;*.gif;*.bmp;*.tif;*.tiff;*.ico;*.tga;*.qoi;*.cr2;*.cr3;*.nef;*.arw;*.dng;*.raf;*.orf;*.rw2;*.pef;*.srw"
+                    "*.jpg;*.jpeg;*.png;*.webp;*.jxl;*.heic;*.heif;*.hif;*.avif;*.jxr;*.gif;*.bmp;*.tif;*.tiff;*.ico;*.tga;*.qoi;*.cr2;*.cr3;*.nef;*.arw;*.dng;*.raf;*.orf;*.rw2;*.pef;*.srw"
                 ),
             },
             COMDLG_FILTERSPEC {
