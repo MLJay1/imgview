@@ -10,9 +10,7 @@ fn main() {
     let first_arg = std::env::args_os().nth(1);
     if let Some(ref arg) = first_arg {
         if arg == "--register" {
-            if platform::windows::register::register_default_app().is_ok() {
-                platform::windows::register::open_windows_default_apps_settings();
-            }
+            let _ = platform::windows::register::register_default_app();
             return;
         }
         if arg == "--unregister" {

@@ -74,6 +74,8 @@ pub struct ToolbarLayout {
 /// Computes the centered Windows 11 Fluent toolbar layout (matching the ImageGlass inspiration).
 pub fn compute_toolbar_layout(
     client_w_dip: f32,
+    can_prev: bool,
+    can_next: bool,
     fit_active: bool,
     zoom_100_active: bool,
     checker_active: bool,
@@ -91,8 +93,8 @@ pub fn compute_toolbar_layout(
     // [Prev, Next] | [RotCCW, RotCW, FlipH, FlipV] | [Fit, 100%, Checker] | [RAW, Gallery, Reveal]
     let groups: &[&[(ToolbarIcon, bool, bool)]] = &[
         &[
-            (ToolbarIcon::Prev, false, true),
-            (ToolbarIcon::Next, false, true),
+            (ToolbarIcon::Prev, false, can_prev),
+            (ToolbarIcon::Next, false, can_next),
         ],
         &[
             (ToolbarIcon::RotateCcw, false, true),
@@ -338,6 +340,7 @@ pub fn settings_tooltip(hit: &SettingsHit) -> Option<&'static str> {
         SettingsHit::CloseButton => Some("Close Settings (Esc)"),
         SettingsHit::ToggleSingleInstance => Some("Open new files in this window instead of spawning a new window"),
         SettingsHit::ToggleGallery => Some("Show or hide the bottom thumbnail strip"),
+        SettingsHit::ToggleGalleryOverflow => Some("Wrap from last image to first (and vice versa) when navigating"),
         SettingsHit::ToggleToolbar => Some("Show or hide the top control bar"),
         SettingsHit::ToggleCheckerboard => Some("Show checkerboard behind transparent images"),
         SettingsHit::ToggleSidecars => Some("Write .xmp sidecars for RAW and unsupported formats"),
@@ -348,8 +351,7 @@ pub fn settings_tooltip(hit: &SettingsHit) -> Option<&'static str> {
         SettingsHit::PickRustyFilesPath => Some("Browse for rustyfiles.exe"),
         SettingsHit::RegisterDefaultApp => Some("Register imgview in Windows 11 Default Apps & Open With"),
         SettingsHit::UnregisterDefaultApp => Some("Remove imgview file-association registration"),
-        SettingsHit::MoveTitlebarFieldUp(_) => Some("Move column left"),
-        SettingsHit::MoveTitlebarFieldDown(_) => Some("Move column right"),
+        SettingsHit::TitlebarRow { .. } => Some("Click to toggle  •  Drag to reorder"),
         SettingsHit::CaptureKeybind(_) => Some("Click, then press a key combo (Esc cancels)"),
         SettingsHit::ResetKeybinds => Some("Restore all default keyboard shortcuts"),
         SettingsHit::ExportConfig => Some("Save all settings and keybinds to a JSON file"),
@@ -406,12 +408,26 @@ impl SettingsTab {
     }
 }
 
+pub const TITLEBAR_ROW_H_DIP: f32 = 30.0;
+pub const TITLEBAR_ROW_PITCH_DIP: f32 = 35.0;
+
+#[derive(Debug, Clone, Copy)]
+pub struct TitlebarDragState {
+    pub field: TitlebarField,
+    pub from_index: usize,
+    pub start_y_dip: f32,
+    pub current_y_dip: f32,
+    pub insert_index: usize,
+    pub active: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct SettingsState {
     pub open: bool,
     pub tab: SettingsTab,
     pub scroll_y_dip: f32,
     pub capturing_action: Option<Action>,
+    pub titlebar_drag: Option<TitlebarDragState>,
 }
 
 impl Default for SettingsState {
@@ -421,7 +437,17 @@ impl Default for SettingsState {
             tab: SettingsTab::General,
             scroll_y_dip: 0.0,
             capturing_action: None,
+            titlebar_drag: None,
         }
+    }
+}
+
+pub fn titlebar_insert_index(y_dip: f32, list_top_dip: f32, count: usize) -> usize {
+    let rel = y_dip - list_top_dip;
+    if rel <= 0.0 {
+        0
+    } else {
+        ((rel / TITLEBAR_ROW_PITCH_DIP).round() as usize).min(count)
     }
 }
 
@@ -432,6 +458,7 @@ pub enum SettingsHit {
     Tab(SettingsTab),
     ToggleSingleInstance,
     ToggleGallery,
+    ToggleGalleryOverflow,
     ToggleToolbar,
     ToggleCheckerboard,
     ToggleSidecars,
@@ -440,9 +467,10 @@ pub enum SettingsHit {
     PickRustyFilesPath,
     RegisterDefaultApp,
     UnregisterDefaultApp,
-    ToggleTitlebarField(TitlebarField),
-    MoveTitlebarFieldUp(TitlebarField),
-    MoveTitlebarFieldDown(TitlebarField),
+    TitlebarRow {
+        field: TitlebarField,
+        index: usize,
+    },
     SetSeparator(&'static str),
     CaptureKeybind(Action),
     ResetKeybinds,
@@ -469,6 +497,7 @@ pub struct SettingsLayout {
     pub close_rect: DipRect,
     pub tab_rects: [(SettingsTab, DipRect); 4],
     pub content_clip: DipRect,
+    pub titlebar_list_top_dip: f32,
     pub hits: Vec<SettingsHitBox>,
     pub max_scroll: f32,
 }
@@ -512,12 +541,14 @@ pub fn compute_settings_layout(
     let inner_w = content_clip.width() - 12.0;
     let mut y = content_clip.top + 6.0 - settings.scroll_y_dip;
     let content_start_y = y;
+    let mut titlebar_list_top_dip = y;
 
     match settings.tab {
         SettingsTab::General => {
             let toggles = [
                 SettingsHit::ToggleSingleInstance,
                 SettingsHit::ToggleGallery,
+                SettingsHit::ToggleGalleryOverflow,
                 SettingsHit::ToggleToolbar,
                 SettingsHit::ToggleCheckerboard,
                 SettingsHit::ToggleSidecars,
@@ -570,27 +601,19 @@ pub fn compute_settings_layout(
                     hit: SettingsHit::SetSeparator(sep),
                 });
             }
-            y += 62.0;
+            y += 60.0;
+            // Hint row ("Click to toggle • Drag to reorder")
+            y += 22.0;
+            titlebar_list_top_dip = y;
 
-            // Ordered active fields first, followed by disabled fields
             let ordered = ordered_titlebar_fields(config);
-            for field in ordered {
-                let toggle_r = DipRect::new(inner_x, y, inner_w - 76.0, 30.0);
-                let up_r = DipRect::new(inner_x + inner_w - 68.0, y, 30.0, 30.0);
-                let down_r = DipRect::new(inner_x + inner_w - 32.0, y, 30.0, 30.0);
+            for (index, field) in ordered.into_iter().enumerate() {
+                let row_r = DipRect::new(inner_x, y, inner_w, TITLEBAR_ROW_H_DIP);
                 hits.push(SettingsHitBox {
-                    rect: toggle_r,
-                    hit: SettingsHit::ToggleTitlebarField(field),
+                    rect: row_r,
+                    hit: SettingsHit::TitlebarRow { field, index },
                 });
-                hits.push(SettingsHitBox {
-                    rect: up_r,
-                    hit: SettingsHit::MoveTitlebarFieldUp(field),
-                });
-                hits.push(SettingsHitBox {
-                    rect: down_r,
-                    hit: SettingsHit::MoveTitlebarFieldDown(field),
-                });
-                y += 35.0;
+                y += TITLEBAR_ROW_PITCH_DIP;
             }
         }
         SettingsTab::Keybinds => {
@@ -635,13 +658,18 @@ pub fn compute_settings_layout(
         close_rect,
         tab_rects,
         content_clip,
+        titlebar_list_top_dip,
         hits,
         max_scroll,
     }
 }
 
 pub fn ordered_titlebar_fields(config: &AppConfig) -> Vec<TitlebarField> {
-    let mut out = config.titlebar_fields.clone();
+    let mut out = if config.titlebar_field_order.is_empty() {
+        config.titlebar_fields.clone()
+    } else {
+        config.titlebar_field_order.clone()
+    };
     for &f in TitlebarField::all() {
         if !out.contains(&f) {
             out.push(f);
@@ -672,7 +700,7 @@ mod tests {
 
     #[test]
     fn toolbar_layout_keeps_buttons_in_bounds_and_non_overlapping() {
-        let layout = compute_toolbar_layout(1280.0, true, false, true, true, false, true);
+        let layout = compute_toolbar_layout(1280.0, true, true, true, false, true, true, false, true);
         assert_eq!(layout.buttons.len(), 14);
         for pair in layout.buttons.windows(2) {
             assert!(
@@ -707,6 +735,23 @@ mod tests {
         assert_eq!(
             hit_test_settings(&layout, kb_tab.left + 10.0, kb_tab.top + 10.0),
             Some(SettingsHit::Tab(SettingsTab::Keybinds))
+        );
+    }
+
+    #[test]
+    fn general_settings_includes_gallery_overflow_toggle() {
+        let cfg = AppConfig::default();
+        let st = SettingsState {
+            open: true,
+            tab: SettingsTab::General,
+            ..Default::default()
+        };
+        let layout = compute_settings_layout(1280.0, 800.0, &st, &cfg);
+        assert!(
+            layout
+                .hits
+                .iter()
+                .any(|hb| hb.hit == SettingsHit::ToggleGalleryOverflow)
         );
     }
 }

@@ -65,6 +65,8 @@ fn fmt_menu_label(config: &AppConfig, text: &str, action: Option<Action>) -> Vec
 
 pub struct ContextMenuFlags {
     pub has_image: bool,
+    pub can_prev: bool,
+    pub can_next: bool,
     pub is_raw: bool,
     pub raw_demosaiced: bool,
     pub fit_mode: bool,
@@ -103,8 +105,8 @@ pub fn show_canvas_context_menu(
             let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
         };
 
-        add(ID_NEXT, "Next Image", Some(Action::NextImage), false, flags.has_image);
-        add(ID_PREV, "Previous Image", Some(Action::PrevImage), false, flags.has_image);
+        add(ID_NEXT, "Next Image", Some(Action::NextImage), false, flags.can_next);
+        add(ID_PREV, "Previous Image", Some(Action::PrevImage), false, flags.can_prev);
         sep();
         add(ID_FIT, "Fit to Window", Some(Action::ZoomFit), flags.fit_mode, flags.has_image);
         add(ID_ZOOM_100, "Actual Size (100%)", Some(Action::Zoom100), false, flags.has_image);

@@ -182,6 +182,7 @@ pub fn default_rustyfiles_path() -> String {
 pub struct AppConfig {
     pub single_instance: bool,
     pub gallery_visible: bool,
+    pub gallery_overflow: bool,
     pub toolbar_visible: bool,
     pub checkerboard_transparency: bool,
     pub enable_xmp_sidecars: bool,
@@ -190,14 +191,17 @@ pub struct AppConfig {
     pub rustyfiles_path: String,
     pub titlebar_separator: String,
     pub titlebar_fields: Vec<TitlebarField>,
+    pub titlebar_field_order: Vec<TitlebarField>,
     pub keybinds: BTreeMap<Action, KeyChord>,
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
+        let all_fields = TitlebarField::all().to_vec();
         Self {
             single_instance: false,
             gallery_visible: true,
+            gallery_overflow: true,
             toolbar_visible: true,
             checkerboard_transparency: true,
             enable_xmp_sidecars: false,
@@ -205,18 +209,8 @@ impl Default for AppConfig {
             file_manager: FileManagerPreference::Auto,
             rustyfiles_path: default_rustyfiles_path(),
             titlebar_separator: String::from("  |  "),
-            titlebar_fields: vec![
-                TitlebarField::Filename,
-                TitlebarField::Index,
-                TitlebarField::Zoom,
-                TitlebarField::Dimensions,
-                TitlebarField::FileSize,
-                TitlebarField::ColorSpace,
-                TitlebarField::Date,
-                TitlebarField::Rating,
-                TitlebarField::Flag,
-                TitlebarField::AppName,
-            ],
+            titlebar_fields: all_fields.clone(),
+            titlebar_field_order: all_fields,
             keybinds: default_keybinds(),
         }
     }
@@ -256,6 +250,76 @@ impl AppConfig {
         self.keybinds = default_keybinds();
     }
 
+    /// Ensures `titlebar_field_order` contains every field exactly once (migrating older configs
+    /// seamlessly) and keeps `titlebar_fields` ordered to match `titlebar_field_order`.
+    pub fn normalize_titlebar_order(&mut self) {
+        let mut dedup = Vec::with_capacity(TitlebarField::all().len());
+        let seed = if self.titlebar_field_order.is_empty() {
+            &self.titlebar_fields
+        } else {
+            &self.titlebar_field_order
+        };
+        for &f in seed {
+            if !dedup.contains(&f) {
+                dedup.push(f);
+            }
+        }
+        for &f in TitlebarField::all() {
+            if !dedup.contains(&f) {
+                dedup.push(f);
+            }
+        }
+        self.titlebar_field_order = dedup;
+        self.titlebar_fields = self
+            .titlebar_field_order
+            .iter()
+            .copied()
+            .filter(|f| self.titlebar_fields.contains(f))
+            .collect();
+    }
+
+    /// Toggles `field` active/inactive WITHOUT changing its position in `titlebar_field_order`.
+    pub fn toggle_titlebar_field(&mut self, field: TitlebarField) {
+        self.normalize_titlebar_order();
+        if let Some(pos) = self.titlebar_fields.iter().position(|f| *f == field) {
+            self.titlebar_fields.remove(pos);
+        } else {
+            self.titlebar_fields.push(field);
+            self.titlebar_fields = self
+                .titlebar_field_order
+                .iter()
+                .copied()
+                .filter(|f| self.titlebar_fields.contains(f))
+                .collect();
+        }
+    }
+
+    /// Reorders a titlebar field from `from_idx` to gap `insert_before_idx` (`0..=len`).
+    pub fn move_titlebar_field(&mut self, from_idx: usize, insert_before_idx: usize) -> bool {
+        self.normalize_titlebar_order();
+        let len = self.titlebar_field_order.len();
+        if from_idx >= len || insert_before_idx > len {
+            return false;
+        }
+        let target = if insert_before_idx > from_idx {
+            insert_before_idx - 1
+        } else {
+            insert_before_idx
+        };
+        if target == from_idx {
+            return false;
+        }
+        let item = self.titlebar_field_order.remove(from_idx);
+        self.titlebar_field_order.insert(target, item);
+        self.titlebar_fields = self
+            .titlebar_field_order
+            .iter()
+            .copied()
+            .filter(|f| self.titlebar_fields.contains(f))
+            .collect();
+        true
+    }
+
     pub fn action_for_chord(&self, chord: &KeyChord) -> Option<Action> {
         if let Some((action, _)) = self.keybinds.iter().find(|(_, bound)| *bound == chord) {
             return Some(*action);
@@ -282,6 +346,7 @@ impl AppConfig {
         if cfg.rustyfiles_path.is_empty() {
             cfg.rustyfiles_path = default_rustyfiles_path();
         }
+        cfg.normalize_titlebar_order();
         cfg
     }
 
@@ -301,6 +366,7 @@ impl AppConfig {
         for (action, chord) in default_keybinds() {
             cfg.keybinds.entry(action).or_insert(chord);
         }
+        cfg.normalize_titlebar_order();
         Ok(cfg)
     }
 }
@@ -333,14 +399,48 @@ mod tests {
     #[test]
     fn config_round_trip_and_reset_work() {
         let mut cfg = AppConfig::default();
+        assert!(cfg.gallery_overflow);
+        cfg.gallery_overflow = false;
         cfg.keybinds.insert(Action::RotateCw, KeyChord::new("K"));
         cfg.single_instance = true;
         let json = serde_json::to_string_pretty(&cfg).unwrap();
         let mut parsed: AppConfig = serde_json::from_str(&json).unwrap();
         assert!(parsed.single_instance);
+        assert!(!parsed.gallery_overflow);
         assert_eq!(parsed.keybinds[&Action::RotateCw], KeyChord::new("K"));
 
         parsed.reset_keybinds();
         assert_eq!(parsed.keybinds[&Action::RotateCw], KeyChord::new("E"));
+    }
+
+    #[test]
+    fn legacy_config_defaults_gallery_overflow_to_true() {
+        let parsed: AppConfig = serde_json::from_str("{}").unwrap();
+        assert!(parsed.gallery_overflow);
+    }
+
+    #[test]
+    fn titlebar_toggle_keeps_position_and_drag_reorders_cleanly() {
+        let mut cfg = AppConfig::default();
+        let zoom_idx = cfg
+            .titlebar_field_order
+            .iter()
+            .position(|&f| f == TitlebarField::Zoom)
+            .unwrap();
+        assert_eq!(zoom_idx, 2);
+
+        // Unchecking Zoom keeps it at index 2 in titlebar_field_order!
+        cfg.toggle_titlebar_field(TitlebarField::Zoom);
+        assert_eq!(cfg.titlebar_field_order[2], TitlebarField::Zoom);
+        assert!(!cfg.titlebar_fields.contains(&TitlebarField::Zoom));
+
+        // Re-checking Zoom restores it right back at index 2 in titlebar_fields!
+        cfg.toggle_titlebar_field(TitlebarField::Zoom);
+        assert_eq!(cfg.titlebar_fields[2], TitlebarField::Zoom);
+
+        // Dragging Zoom (index 2) to the very top (gap 0)
+        assert!(cfg.move_titlebar_field(2, 0));
+        assert_eq!(cfg.titlebar_field_order[0], TitlebarField::Zoom);
+        assert_eq!(cfg.titlebar_fields[0], TitlebarField::Zoom);
     }
 }

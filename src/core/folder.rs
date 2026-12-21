@@ -48,20 +48,55 @@ impl FolderIndex {
         Some((idx + 1, self.items.len()))
     }
 
-    pub fn step(&mut self, delta: isize) -> Option<PathBuf> {
+    pub fn can_step(&self, delta: isize, overflow: bool) -> bool {
+        if self.items.is_empty() {
+            return false;
+        }
+        if overflow {
+            return true;
+        }
+        match self.current_index {
+            Some(cur) => {
+                let target = cur as isize + delta;
+                target >= 0 && target < self.items.len() as isize
+            }
+            None => true,
+        }
+    }
+
+    pub fn step(&mut self, delta: isize, overflow: bool) -> Option<PathBuf> {
         let len = self.items.len();
         if len == 0 {
             return None;
         }
-        let cur = self.current_index.unwrap_or(0) as isize;
-        let next = (cur + delta).rem_euclid(len as isize) as usize;
+        let next = if overflow {
+            let cur = self.current_index.unwrap_or(0) as isize;
+            (cur + delta).rem_euclid(len as isize) as usize
+        } else {
+            match self.current_index {
+                Some(cur) => {
+                    let target = cur as isize + delta;
+                    if target < 0 || target >= len as isize {
+                        return None;
+                    }
+                    target as usize
+                }
+                None => {
+                    if delta >= 0 {
+                        0
+                    } else {
+                        len - 1
+                    }
+                }
+            }
+        };
         self.current_index = Some(next);
         self.items.get(next).cloned()
     }
 
     /// Returns neighbor paths ordered strictly by prefetch priority:
     /// `[N+1, N-1, N+2, N-2, ...]` (deduplicated, excluding `N`).
-    pub fn prefetch_neighbors(&self, radius: usize) -> Vec<PathBuf> {
+    pub fn prefetch_neighbors(&self, radius: usize, overflow: bool) -> Vec<PathBuf> {
         let len = self.items.len();
         let Some(cur) = self.current_index else {
             return Vec::new();
@@ -74,13 +109,25 @@ impl FolderIndex {
         seen.push(cur);
 
         for offset in 1..=radius {
-            let fwd = (cur + offset) % len;
-            if !seen.contains(&fwd) {
+            let fwd = if overflow {
+                Some((cur + offset) % len)
+            } else {
+                cur.checked_add(offset).filter(|&i| i < len)
+            };
+            if let Some(fwd) = fwd
+                && !seen.contains(&fwd)
+            {
                 seen.push(fwd);
                 out.push(self.items[fwd].clone());
             }
-            let bwd = (cur + len - (offset % len)) % len;
-            if !seen.contains(&bwd) {
+            let bwd = if overflow {
+                Some((cur + len - (offset % len)) % len)
+            } else {
+                cur.checked_sub(offset)
+            };
+            if let Some(bwd) = bwd
+                && !seen.contains(&bwd)
+            {
                 seen.push(bwd);
                 out.push(self.items[bwd].clone());
             }
@@ -154,7 +201,7 @@ mod tests {
         idx.set_items(PathBuf::from("."), items, Some(Path::new("img1.jpg")));
 
         assert_eq!(idx.display_position(), Some((1, 5)));
-        let neighbors = idx.prefetch_neighbors(2);
+        let neighbors = idx.prefetch_neighbors(2, true);
         assert_eq!(
             neighbors,
             vec![
@@ -165,9 +212,59 @@ mod tests {
             ]
         );
 
-        assert_eq!(idx.step(-1), Some(PathBuf::from("img5.jpg")));
+        assert_eq!(idx.step(-1, true), Some(PathBuf::from("img5.jpg")));
         assert_eq!(idx.display_position(), Some((5, 5)));
-        assert_eq!(idx.step(1), Some(PathBuf::from("img1.jpg")));
+        assert_eq!(idx.step(1, true), Some(PathBuf::from("img1.jpg")));
+    }
+
+    #[test]
+    fn step_and_neighbors_respect_disabled_overflow() {
+        let mut idx = FolderIndex::default();
+        let items: Vec<PathBuf> = (1..=5).map(|i| PathBuf::from(format!("img{i}.jpg"))).collect();
+        idx.set_items(PathBuf::from("."), items, Some(Path::new("img1.jpg")));
+
+        // At first image: cannot step backward, can step forward, prefetch does not wrap.
+        assert!(!idx.can_step(-1, false));
+        assert!(idx.can_step(1, false));
+        assert_eq!(idx.step(-1, false), None);
+        assert_eq!(idx.display_position(), Some((1, 5)));
+        assert_eq!(
+            idx.prefetch_neighbors(2, false),
+            vec![PathBuf::from("img2.jpg"), PathBuf::from("img3.jpg")]
+        );
+
+        // Step inward succeeds.
+        assert_eq!(idx.step(1, false), Some(PathBuf::from("img2.jpg")));
+        assert_eq!(idx.display_position(), Some((2, 5)));
+        assert_eq!(idx.step(-1, false), Some(PathBuf::from("img1.jpg")));
+
+        // Jump to last image: cannot step forward, can step backward, prefetch does not wrap.
+        idx.set_active_path(Path::new("img5.jpg"));
+        assert!(idx.can_step(-1, false));
+        assert!(!idx.can_step(1, false));
+        assert_eq!(idx.step(1, false), None);
+        assert_eq!(idx.display_position(), Some((5, 5)));
+        assert_eq!(
+            idx.prefetch_neighbors(2, false),
+            vec![PathBuf::from("img4.jpg"), PathBuf::from("img3.jpg")]
+        );
+        assert_eq!(idx.step(-1, false), Some(PathBuf::from("img4.jpg")));
+        assert_eq!(idx.display_position(), Some((4, 5)));
+    }
+
+    #[test]
+    fn single_item_folder_cannot_step_without_overflow() {
+        let mut idx = FolderIndex::default();
+        idx.set_items(
+            PathBuf::from("."),
+            vec![PathBuf::from("only.jpg")],
+            Some(Path::new("only.jpg")),
+        );
+        assert!(!idx.can_step(-1, false));
+        assert!(!idx.can_step(1, false));
+        assert_eq!(idx.step(-1, false), None);
+        assert_eq!(idx.step(1, false), None);
+        assert_eq!(idx.display_position(), Some((1, 1)));
     }
 
     #[test]
@@ -196,6 +293,6 @@ mod tests {
         let mut idx = FolderIndex::default();
         idx.set_items(PathBuf::from("."), items, Some(Path::new("DSC_1000.JPG")));
         assert_eq!(idx.display_position(), Some((1001, 2000)));
-        assert_eq!(idx.prefetch_neighbors(2).len(), 4);
+        assert_eq!(idx.prefetch_neighbors(2, true).len(), 4);
     }
 }

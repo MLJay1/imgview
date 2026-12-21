@@ -19,4 +19,4 @@ Write-Host "Registering file associations in Windows 11 (per-user, no admin requ
 
 & $dstExe --register
 
-Write-Host "Done! Windows 11 Default Apps Settings should now open to imgview so you can assign your preferred image extensions." -ForegroundColor Green
+Write-Host "Done! imgview is registered. You can assign your preferred image extensions in Windows 11 Settings -> Apps -> Default apps." -ForegroundColor Green

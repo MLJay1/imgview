@@ -6,7 +6,7 @@ use crate::core::thumbnails::DecodedThumbnail;
 use crate::platform::windows::ui::{
     compute_settings_layout, ordered_titlebar_fields, DipRect, GalleryState, SettingsState,
     SettingsTab, ToolbarIcon, ToolbarLayout, TooltipState, GALLERY_HEIGHT_DIP, SEPARATORS,
-    TOOLBAR_HEIGHT_DIP,
+    TITLEBAR_ROW_H_DIP, TITLEBAR_ROW_PITCH_DIP, TOOLBAR_HEIGHT_DIP,
 };
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -1237,6 +1237,7 @@ impl D2DRenderer {
                     let toggles = [
                         ("Reuse Existing Window (Single Instance)", config.single_instance),
                         ("Show Bottom Gallery Strip (G)", config.gallery_visible),
+                        ("Gallery Overflow (Wrap First / Last Image)", config.gallery_overflow),
                         ("Show Top Toolbar", config.toolbar_visible),
                         ("Transparency Checkerboard (B)", config.checkerboard_transparency),
                         ("Enable .xmp Sidecar Files (RAW / BMP / TGA)", config.enable_xmp_sidecars),
@@ -1321,32 +1322,143 @@ impl D2DRenderer {
                         let r = DipRect::new(inner_x + (i as f32) * (sep_w + 8.0), y + 22.0, sep_w, 26.0);
                         self.draw_pill_button(tr, r, label, config.titlebar_separator == sep);
                     }
-                    y += 62.0;
+                    y += 60.0;
+                    draw_text(
+                        ctx,
+                        "Columns  (click to toggle, drag rows to reorder)",
+                        &tr.ui_left,
+                        DipRect::new(inner_x, y, inner_w, 18.0),
+                        &self.dev.text_muted_brush,
+                        true,
+                    );
+                    y += 22.0;
 
-                    for field in ordered_titlebar_fields(config) {
-                        let active = config.titlebar_fields.contains(&field);
-                        let toggle_r = DipRect::new(inner_x, y, inner_w - 76.0, 30.0);
-                        let up_r = DipRect::new(inner_x + inner_w - 68.0, y, 30.0, 30.0);
-                        let down_r = DipRect::new(inner_x + inner_w - 32.0, y, 30.0, 30.0);
+                    let active_drag = settings.titlebar_drag.filter(|d| d.active);
+                    let ordered = ordered_titlebar_fields(config);
 
-                        let prefix = if active { "☑  " } else { "☐  " };
-                        let row_rr = to_rounded(toggle_r, 5.0);
-                        ctx.FillRoundedRectangle(&row_rr, &self.dev.pill_bg_brush);
+                    for (idx, field) in ordered.iter().copied().enumerate() {
+                        let enabled = config.titlebar_fields.contains(&field);
+                        let is_drag_source = active_drag.is_some_and(|d| d.from_index == idx);
+                        let row_r = DipRect::new(inner_x, y, inner_w, TITLEBAR_ROW_H_DIP);
+                        let row_rr = to_rounded(row_r, 5.0);
+
+                        if is_drag_source {
+                            ctx.FillRoundedRectangle(&row_rr, &self.dev.bar_brush);
+                            ctx.DrawRoundedRectangle(&row_rr, &self.dev.border_brush, 1.0, None);
+                        } else {
+                            ctx.FillRoundedRectangle(&row_rr, &self.dev.pill_bg_brush);
+                        }
+
+                        // 6-dot drag grip handle on left
+                        let grip_brush = if is_drag_source {
+                            &self.dev.icon_dim_brush
+                        } else {
+                            &self.dev.text_muted_brush
+                        };
+                        let gx = row_r.left + 11.0;
+                        let gy_center = row_r.top + row_r.height() * 0.5;
+                        for dx in [0.0_f32, 4.5] {
+                            for dy in [-4.5_f32, 0.0, 4.5] {
+                                ctx.FillEllipse(
+                                    &D2D1_ELLIPSE {
+                                        point: D2D_POINT_2F {
+                                            x: gx + dx,
+                                            y: gy_center + dy,
+                                        },
+                                        radiusX: 1.15,
+                                        radiusY: 1.15,
+                                    },
+                                    grip_brush,
+                                );
+                            }
+                        }
+
+                        let prefix = if enabled { "☑  " } else { "☐  " };
+                        let text_brush = if enabled && !is_drag_source {
+                            &self.dev.text_brush
+                        } else {
+                            &self.dev.text_muted_brush
+                        };
                         draw_text(
                             ctx,
                             &format!("{prefix}{}", field.label()),
                             &tr.ui_left,
-                            DipRect::new(toggle_r.left + 10.0, toggle_r.top, toggle_r.width() - 14.0, toggle_r.height()),
-                            if active {
-                                &self.dev.text_brush
-                            } else {
-                                &self.dev.text_muted_brush
-                            },
+                            DipRect::new(
+                                row_r.left + 26.0,
+                                row_r.top,
+                                row_r.width() - 96.0,
+                                row_r.height(),
+                            ),
+                            text_brush,
                             true,
                         );
-                        self.draw_pill_button(tr, up_r, "↑", false);
-                        self.draw_pill_button(tr, down_r, "↓", false);
-                        y += 35.0;
+                        if !enabled {
+                            draw_text(
+                                ctx,
+                                "Hidden",
+                                &tr.small_center,
+                                DipRect::new(row_r.right - 64.0, row_r.top, 56.0, row_r.height()),
+                                &self.dev.icon_dim_brush,
+                                true,
+                            );
+                        }
+                        y += TITLEBAR_ROW_PITCH_DIP;
+                    }
+
+                    // Active drag visual: crisp Fluent blue insertion indicator + lifted ghost row
+                    if let Some(drag) = active_drag {
+                        let line_y = layout.titlebar_list_top_dip
+                            + (drag.insert_index as f32) * TITLEBAR_ROW_PITCH_DIP
+                            - 2.5;
+                        ctx.DrawLine(
+                            D2D_POINT_2F {
+                                x: inner_x + 4.0,
+                                y: line_y,
+                            },
+                            D2D_POINT_2F {
+                                x: inner_x + inner_w - 4.0,
+                                y: line_y,
+                            },
+                            &self.dev.accent_border_brush,
+                            2.5,
+                            None,
+                        );
+                        ctx.FillEllipse(
+                            &D2D1_ELLIPSE {
+                                point: D2D_POINT_2F {
+                                    x: inner_x + 4.0,
+                                    y: line_y,
+                                },
+                                radiusX: 3.0,
+                                radiusY: 3.0,
+                            },
+                            &self.dev.accent_border_brush,
+                        );
+
+                        let ghost_y = (drag.current_y_dip - TITLEBAR_ROW_H_DIP * 0.5).clamp(
+                            layout.content_clip.top + 2.0,
+                            layout.content_clip.bottom - TITLEBAR_ROW_H_DIP - 2.0,
+                        );
+                        let ghost_r = DipRect::new(inner_x + 2.0, ghost_y, inner_w - 4.0, TITLEBAR_ROW_H_DIP);
+                        let ghost_rr = to_rounded(ghost_r, 5.0);
+                        ctx.FillRoundedRectangle(&ghost_rr, &self.dev.accent_fill_brush);
+                        ctx.DrawRoundedRectangle(&ghost_rr, &self.dev.accent_border_brush, 1.2, None);
+
+                        let enabled = config.titlebar_fields.contains(&drag.field);
+                        let prefix = if enabled { "☑  " } else { "☐  " };
+                        draw_text(
+                            ctx,
+                            &format!("{prefix}{}", drag.field.label()),
+                            &tr.ui_left,
+                            DipRect::new(
+                                ghost_r.left + 26.0,
+                                ghost_r.top,
+                                ghost_r.width() - 36.0,
+                                ghost_r.height(),
+                            ),
+                            &self.dev.text_brush,
+                            true,
+                        );
                     }
                 }
                 SettingsTab::Keybinds => {

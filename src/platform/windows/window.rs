@@ -23,9 +23,10 @@ use crate::platform::windows::register::{
 use crate::platform::windows::renderer::{D2DRenderer, RenderFrameParams, RenderOutcome};
 use crate::platform::windows::reveal::reveal_in_file_manager;
 use crate::platform::windows::ui::{
-    compute_settings_layout, compute_toolbar_layout, hit_test_settings, settings_tooltip,
-    toolbar_tooltip, GalleryState, SettingsHit, SettingsState, ToastState, ToolbarIcon,
-    ToolbarLayout, TooltipState, GALLERY_HEIGHT_DIP, TOOLBAR_HEIGHT_DIP,
+    compute_settings_layout, compute_toolbar_layout, hit_test_settings, ordered_titlebar_fields,
+    settings_tooltip, titlebar_insert_index, toolbar_tooltip, GalleryState, SettingsHit,
+    SettingsState, TitlebarDragState, ToastState, ToolbarIcon, ToolbarLayout, TooltipState,
+    GALLERY_HEIGHT_DIP, TOOLBAR_HEIGHT_DIP,
 };
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -207,6 +208,7 @@ enum DeferredOp {
     },
     CaptureMouse,
     ReleaseMouse,
+    ReleaseMouseAndSetTitle(String),
 }
 
 struct WindowState {
@@ -307,8 +309,12 @@ impl WindowState {
     fn toolbar_layout(&self) -> ToolbarLayout {
         let (client_w_dip, _) = self.renderer.client_size_dip();
         let zoom_100 = !self.camera.fit_mode && (self.camera.zoom - 1.0).abs() < 0.005;
+        let can_prev = self.folder_index.can_step(-1, self.config.gallery_overflow);
+        let can_next = self.folder_index.can_step(1, self.config.gallery_overflow);
         compute_toolbar_layout(
             client_w_dip,
+            can_prev,
+            can_next,
             self.camera.fit_mode,
             zoom_100,
             self.config.checkerboard_transparency,
@@ -517,7 +523,9 @@ impl WindowState {
     }
 
     fn schedule_neighbor_prefetch(&mut self) {
-        let neighbors = self.folder_index.prefetch_neighbors(PREFETCH_RADIUS);
+        let neighbors = self
+            .folder_index
+            .prefetch_neighbors(PREFETCH_RADIUS, self.config.gallery_overflow);
         let mut to_decode = Vec::new();
         for (idx, path) in neighbors.into_iter().enumerate() {
             let mode = self.decode_mode_for(&path);
@@ -695,7 +703,9 @@ impl WindowState {
             Some(title)
         } else {
             if let Ok(decoded) = event.result {
-                let immediate_neighbors = self.folder_index.prefetch_neighbors(1);
+                let immediate_neighbors = self
+                    .folder_index
+                    .prefetch_neighbors(1, self.config.gallery_overflow);
                 let is_immediate = immediate_neighbors.contains(&event.key.path);
                 if is_immediate && !self.renderer.has_vram_cached(&event.key) {
                     let _ = self.renderer.upload_and_cache(
@@ -881,6 +891,13 @@ impl WindowState {
                 self.invalidate();
                 DeferredOp::SetTitle(self.format_current_title())
             }
+            SettingsHit::ToggleGalleryOverflow => {
+                self.config.gallery_overflow = !self.config.gallery_overflow;
+                self.save_config();
+                self.schedule_neighbor_prefetch();
+                self.invalidate();
+                DeferredOp::None
+            }
             SettingsHit::ToggleToolbar => {
                 self.config.toolbar_visible = !self.config.toolbar_visible;
                 self.save_config();
@@ -930,37 +947,16 @@ impl WindowState {
                 }
                 DeferredOp::None
             }
-            SettingsHit::ToggleTitlebarField(field) => {
-                if let Some(pos) = self.config.titlebar_fields.iter().position(|f| *f == field) {
-                    self.config.titlebar_fields.remove(pos);
-                } else {
-                    self.config.titlebar_fields.push(field);
-                }
-                self.save_config();
-                self.invalidate();
-                DeferredOp::SetTitle(self.format_current_title())
-            }
-            SettingsHit::MoveTitlebarFieldUp(field) => {
-                if let Some(pos) = self.config.titlebar_fields.iter().position(|f| *f == field)
-                    && pos > 0
-                {
-                    self.config.titlebar_fields.swap(pos, pos - 1);
-                    self.save_config();
-                    self.invalidate();
-                    return DeferredOp::SetTitle(self.format_current_title());
-                }
-                DeferredOp::None
-            }
-            SettingsHit::MoveTitlebarFieldDown(field) => {
-                if let Some(pos) = self.config.titlebar_fields.iter().position(|f| *f == field)
-                    && pos + 1 < self.config.titlebar_fields.len()
-                {
-                    self.config.titlebar_fields.swap(pos, pos + 1);
-                    self.save_config();
-                    self.invalidate();
-                    return DeferredOp::SetTitle(self.format_current_title());
-                }
-                DeferredOp::None
+            SettingsHit::TitlebarRow { field, index } => {
+                self.settings.titlebar_drag = Some(TitlebarDragState {
+                    field,
+                    from_index: index,
+                    start_y_dip: y_dip,
+                    current_y_dip: y_dip,
+                    insert_index: index,
+                    active: false,
+                });
+                DeferredOp::CaptureMouse
             }
             SettingsHit::SetSeparator(sep) => {
                 self.config.titlebar_separator = sep.to_string();
@@ -1023,14 +1019,14 @@ impl WindowState {
     fn handle_action(&mut self, action: Action) -> DeferredOp {
         match action {
             Action::NextImage => {
-                if let Some(next_path) = self.folder_index.step(1) {
+                if let Some(next_path) = self.folder_index.step(1, self.config.gallery_overflow) {
                     let title = self.open_path(next_path, false);
                     return DeferredOp::SetTitle(title);
                 }
                 DeferredOp::None
             }
             Action::PrevImage => {
-                if let Some(prev_path) = self.folder_index.step(-1) {
+                if let Some(prev_path) = self.folder_index.step(-1, self.config.gallery_overflow) {
                     let title = self.open_path(prev_path, false);
                     return DeferredOp::SetTitle(title);
                 }
@@ -1596,30 +1592,71 @@ unsafe extern "system" fn wnd_proc(
             } else if state.settings.open {
                 let (x_dip, y_dip) = state.px_to_dip(pt.0, pt.1);
                 let (client_w_dip, client_h_dip) = state.renderer.client_size_dip();
-                let layout = compute_settings_layout(
-                    client_w_dip,
-                    client_h_dip,
-                    &state.settings,
-                    &state.config,
-                );
-                let tip = layout.hits.iter().find_map(|hb| {
-                    let is_header =
-                        matches!(hb.hit, SettingsHit::CloseButton | SettingsHit::Tab(_));
-                    if !is_header && !layout.content_clip.contains(x_dip, y_dip) {
-                        return None;
+                if let Some(mut drag) = state.settings.titlebar_drag {
+                    drag.current_y_dip = y_dip;
+                    if !drag.active && (y_dip - drag.start_y_dip).abs() > 5.0 {
+                        drag.active = true;
+                        state.clear_tooltip();
                     }
-                    if hb.rect.contains(x_dip, y_dip) {
-                        settings_tooltip(&hb.hit).map(|text| TooltipState {
-                            text: text.to_string(),
-                            anchor_x_dip: (hb.rect.left + hb.rect.right) * 0.5,
-                            anchor_y_dip: hb.rect.top,
-                            below: false,
-                        })
-                    } else {
-                        None
+                    if drag.active {
+                        let layout = compute_settings_layout(
+                            client_w_dip,
+                            client_h_dip,
+                            &state.settings,
+                            &state.config,
+                        );
+                        // Gentle auto-scroll when dragging near top or bottom of the list viewport
+                        if y_dip < layout.content_clip.top + 24.0 && state.settings.scroll_y_dip > 0.0
+                        {
+                            state.settings.scroll_y_dip =
+                                (state.settings.scroll_y_dip - 10.0).max(0.0);
+                        } else if y_dip > layout.content_clip.bottom - 24.0
+                            && state.settings.scroll_y_dip < layout.max_scroll
+                        {
+                            state.settings.scroll_y_dip =
+                                (state.settings.scroll_y_dip + 10.0).min(layout.max_scroll);
+                        }
+                        let updated_layout = compute_settings_layout(
+                            client_w_dip,
+                            client_h_dip,
+                            &state.settings,
+                            &state.config,
+                        );
+                        let count = ordered_titlebar_fields(&state.config).len();
+                        drag.insert_index = titlebar_insert_index(
+                            y_dip,
+                            updated_layout.titlebar_list_top_dip,
+                            count,
+                        );
                     }
-                });
-                state.update_hover_tooltip(tip);
+                    state.settings.titlebar_drag = Some(drag);
+                    state.invalidate();
+                } else {
+                    let layout = compute_settings_layout(
+                        client_w_dip,
+                        client_h_dip,
+                        &state.settings,
+                        &state.config,
+                    );
+                    let tip = layout.hits.iter().find_map(|hb| {
+                        let is_header =
+                            matches!(hb.hit, SettingsHit::CloseButton | SettingsHit::Tab(_));
+                        if !is_header && !layout.content_clip.contains(x_dip, y_dip) {
+                            return None;
+                        }
+                        if hb.rect.contains(x_dip, y_dip) {
+                            settings_tooltip(&hb.hit).map(|text| TooltipState {
+                                text: text.to_string(),
+                                anchor_x_dip: (hb.rect.left + hb.rect.right) * 0.5,
+                                anchor_y_dip: hb.rect.top,
+                                below: false,
+                            })
+                        } else {
+                            None
+                        }
+                    });
+                    state.update_hover_tooltip(tip);
+                }
             } else {
                 let (x_dip, y_dip) = state.px_to_dip(pt.0, pt.1);
                 let (client_w_dip, client_h_dip) = state.renderer.client_size_dip();
@@ -1637,7 +1674,18 @@ unsafe extern "system" fn wnd_proc(
                             let tip_text = if b.enabled {
                                 label
                             } else {
-                                format!("{label} (RAW files only)")
+                                match b.icon {
+                                    ToolbarIcon::RawDemosaic => {
+                                        format!("{label} (RAW files only)")
+                                    }
+                                    ToolbarIcon::Prev if !state.folder_index.items.is_empty() => {
+                                        format!("{label} (At first image)")
+                                    }
+                                    ToolbarIcon::Next if !state.folder_index.items.is_empty() => {
+                                        format!("{label} (At last image)")
+                                    }
+                                    _ => label,
+                                }
                             };
                             next_tip = Some(TooltipState {
                                 text: tip_text,
@@ -1701,7 +1749,24 @@ unsafe extern "system" fn wnd_proc(
             (Some(LRESULT(0)), DeferredOp::None)
         }
         WM_LBUTTONUP => {
-            if state.dragging {
+            if let Some(drag) = state.settings.titlebar_drag.take() {
+                let changed = if drag.active {
+                    state
+                        .config
+                        .move_titlebar_field(drag.from_index, drag.insert_index)
+                } else {
+                    state.config.toggle_titlebar_field(drag.field);
+                    true
+                };
+                state.invalidate();
+                let op = if changed {
+                    state.save_config();
+                    DeferredOp::ReleaseMouseAndSetTitle(state.format_current_title())
+                } else {
+                    DeferredOp::ReleaseMouse
+                };
+                (Some(LRESULT(0)), op)
+            } else if state.dragging {
                 state.dragging = false;
                 state.schedule_hq_settle();
                 (Some(LRESULT(0)), DeferredOp::ReleaseMouse)
@@ -1722,6 +1787,14 @@ unsafe extern "system" fn wnd_proc(
                 let rating_meta = state.current_rating_meta();
                 let flags = ContextMenuFlags {
                     has_image: state.current_path.is_some(),
+                    can_prev: state.current_path.is_some()
+                        && state
+                            .folder_index
+                            .can_step(-1, state.config.gallery_overflow),
+                    can_next: state.current_path.is_some()
+                        && state
+                            .folder_index
+                            .can_step(1, state.config.gallery_overflow),
                     is_raw: state.current_is_raw(),
                     raw_demosaiced: state.current_raw_demosaiced(),
                     fit_mode: state.camera.fit_mode,
@@ -1744,6 +1817,9 @@ unsafe extern "system" fn wnd_proc(
             }
         }
         WM_CAPTURECHANGED => {
+            if state.settings.titlebar_drag.take().is_some() {
+                state.invalidate();
+            }
             if state.dragging {
                 state.dragging = false;
                 state.schedule_hq_settle();
@@ -2010,6 +2086,12 @@ fn execute_deferred(hwnd: HWND, cell: &RefCell<WindowState>, deferred: DeferredO
         DeferredOp::ReleaseMouse => unsafe {
             let _ = ReleaseCapture();
         },
+        DeferredOp::ReleaseMouseAndSetTitle(title) => {
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+            set_window_title(hwnd, &title);
+        }
     }
 }
 
