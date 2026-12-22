@@ -2,6 +2,8 @@
 name = "imgview"
 version = "0.1.0"
 edition = "2024"
+license = "GPL-3.0-only"
+repository = "https://github.com/MLJay1/imgview"
 description = "Ultra-fast, lightweight Windows 11 image viewer with JPEG XL and metadata rating support"
 
 [dependencies]
