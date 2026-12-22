@@ -93,7 +93,7 @@ const TIMER_SLIDESHOW: usize = 5;
 const TIMER_PREFETCH_PROMOTE: usize = 6;
 const SETTLE_HQ_DELAY_MS: u32 = 80;
 const PREFETCH_PROMOTE_DELAY_MS: u32 = 100;
-const RAPID_SCRUB_WINDOW_MS: u64 = 180;
+const RAPID_SCRUB_WINDOW_MS: u64 = 240;
 const TOAST_DURATION_MS: u32 = 2450;
 const TOOLTIP_DELAY_MS: u32 = 450;
 const TITLEBAR_THROTTLE_MS: u64 = 50;
@@ -342,6 +342,8 @@ struct WindowState {
     last_nav_dir: i8,
     /// Timestamp of the last `open_path` switch (used to detect rapid arrow-key scrubbing).
     last_open_time: Instant,
+    /// True while dispatching an auto-repeating `WM_KEYDOWN` (`lparam` bit 30 == 1).
+    key_auto_repeat: bool,
     decode_generation: u64,
     loading_initial: bool,
     status_hint: Option<String>,
@@ -783,8 +785,9 @@ impl WindowState {
     fn open_path(&mut self, path: PathBuf, preserve_camera_for_same_path: bool) -> String {
         let now = Instant::now();
         let rapid_scrub = !preserve_camera_for_same_path
-            && now.duration_since(self.last_open_time)
-                < Duration::from_millis(RAPID_SCRUB_WINDOW_MS);
+            && (self.key_auto_repeat
+                || now.duration_since(self.last_open_time)
+                    < Duration::from_millis(RAPID_SCRUB_WINDOW_MS));
         self.last_open_time = now;
 
         self.decode_generation = self.decode_generation.wrapping_add(1);
@@ -869,7 +872,21 @@ impl WindowState {
                     .unwrap_or_else(|| path.display().to_string())
             ));
         }
-        self.scheduler.request_target(key, generation);
+        if rapid_scrub && mode == DecodeMode::FastPreview && is_cr3_extension(&path) {
+            // While holding Left/Right arrow, decode ONLY the 7 MB 1620×1080 PRVW (~6 ms)
+            // and wait for the 100 ms settle timer before doing a 129 MB full decode!
+            self.scheduler.request_target_compact(key, generation);
+            unsafe {
+                let _ = SetTimer(
+                    Some(self.hwnd),
+                    TIMER_PREFETCH_PROMOTE,
+                    PREFETCH_PROMOTE_DELAY_MS,
+                    None,
+                );
+            }
+        } else {
+            self.scheduler.request_target(key, generation);
+        }
         self.invalidate();
         self.format_current_title()
     }
@@ -1969,6 +1986,7 @@ pub fn run(config: AppConfig, early_decode: Option<EarlyDecodeHandle>) -> window
             demosaicing_current: false,
             last_nav_dir: 1,
             last_open_time: Instant::now() - Duration::from_secs(10),
+            key_auto_repeat: false,
             decode_generation: 1,
             loading_initial: early_decode.is_some(),
             status_hint: None,
@@ -2993,7 +3011,9 @@ unsafe extern "system" fn wnd_proc(
             } else if let Some(chord) = vk_to_keychord(vk)
                 && let Some(action) = state.config.action_for_chord(&chord)
             {
+                state.key_auto_repeat = ((lparam.0 >> 30) & 1) != 0;
                 let op = state.handle_action(action);
+                state.key_auto_repeat = false;
                 (Some(LRESULT(0)), op)
             } else {
                 (None, DeferredOp::None)

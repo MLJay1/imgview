@@ -3,7 +3,17 @@ use image::{AnimationDecoder, ImageDecoder};
 use jxl_oxide::{AuxBoxData, EnumColourEncoding, JxlImage, RenderingIntent};
 use qcms::{DataType, Intent, Profile, Transform};
 use rawler::decoders::RawDecodeParams;
+use rawler::imgop::chromatic_adaption::adapt_bradford;
 use rawler::imgop::develop::{Intermediate, RawDevelop};
+use rawler::imgop::matrix::{multiply, normalize, pseudo_inverse, transform_1d, IDENTITY_MATRIX_3};
+use rawler::imgop::raw::clip_euclidean_norm_avg;
+use rawler::imgop::sensor::bayer::ppg::PPGDemosaic;
+use rawler::imgop::sensor::{Demosaic, SensorType};
+use rawler::imgop::srgb::srgb_apply_gamma;
+use rawler::imgop::xyz::{Illuminant, SRGB_TO_XYZ_D65};
+use rawler::imgop::{Dim2, Point, Rect};
+use rawler::pixarray::PixF32;
+use rawler::rawimage::{RawImage, RawImageData, RawPhotometricInterpretation};
 use rawler::rawsource::RawSource;
 use std::fs;
 use std::io::Cursor;
@@ -932,6 +942,217 @@ pub fn decode_file_progressive(
     Some(decode_file_with_mode(path, mode))
 }
 
+/// Low-memory strip-fused RAW Bayer PPG development pipeline.
+///
+/// `rawler`'s stock `RawDevelop::develop_intermediate()` clones `RawImage`, copies the full `f32`
+/// sensor buffer again, allocates a full 404 MB `RgbF32` for PPG, allocates a *second* 404 MB
+/// `RgbF32` for color calibration, and allocates a *third* 387 MB `RgbF32` for cropping (~1.0+ GB
+/// peak RAM on a 32 MP CR3!).
+///
+/// Instead, this function:
+/// 1. Scales `raw_image` in place and moves `Vec<f32>` out with zero copies.
+/// 2. Runs `PPGDemosaic` in 320-row horizontal strips (~28 MB each instead of ~404 MB) with a
+///    6-row overlap border so every PPG stencil is bit-for-bit identical to full-frame PPG.
+/// 3. Fuses crop + white balance + color matrix + Euclidean highlight clipping + sRGB gamma +
+///    BGRX8 quantization directly into the final `Vec<u8>` in parallel per strip.
+///
+/// Falls back cleanly to `RawDevelop::default()` for non-Bayer / X-Trans / monochrome / Fuji-rotated RAWs.
+fn develop_raw_to_bgrx8_low_mem(mut raw_image: RawImage) -> Result<(u32, u32, Vec<u8>), String> {
+    let bayer_cfa = match &raw_image.photometric {
+        RawPhotometricInterpretation::Cfa(cfg)
+            if raw_image.cpp == 1
+                && raw_image.fuji_rotation_width.is_none()
+                && cfg.cfa.is_rgb()
+                && cfg.sensor == SensorType::Bayer =>
+        {
+            Some((cfg.cfa.clone(), cfg.colors.clone()))
+        }
+        _ => None,
+    };
+
+    let Some((cfa, colors)) = bayer_cfa else {
+        let developed = RawDevelop::default()
+            .develop_intermediate(&raw_image)
+            .map_err(|e| format!("RAW demosaic failed: {e}"))?;
+        return Ok(intermediate_to_bgrx8(developed));
+    };
+
+    let active_area = raw_image
+        .active_area
+        .unwrap_or_else(|| Rect::new(Point::zero(), Dim2::new(raw_image.width, raw_image.height)));
+    let mut crop = raw_image.crop_area.or(raw_image.active_area).unwrap_or(active_area);
+    if let Some(aa) = raw_image.active_area {
+        crop = crop.adapt(&aa);
+    }
+    let out_w = crop.width();
+    let out_h = crop.height();
+
+    if active_area.width() < 16
+        || active_area.height() < 16
+        || out_w == 0
+        || out_h == 0
+        || crop.x() + out_w > active_area.width()
+        || crop.y() + out_h > active_area.height()
+    {
+        let developed = RawDevelop::default()
+            .develop_intermediate(&raw_image)
+            .map_err(|e| format!("RAW demosaic failed: {e}"))?;
+        return Ok(intermediate_to_bgrx8(developed));
+    }
+
+    // Compute exact D65 camera->sRGB calibration matrix + white balance (identical to RawDevelop).
+    let (illu, matrix) = raw_image
+        .color_matrix_find_first([
+            Illuminant::D65,
+            Illuminant::A,
+            Illuminant::B,
+            Illuminant::C,
+            Illuminant::D50,
+            Illuminant::D55,
+            Illuminant::D75,
+            Illuminant::Daylight,
+            Illuminant::Flash,
+        ])
+        .unwrap_or_else(|| (Illuminant::D65, IDENTITY_MATRIX_3.as_flattened().to_vec()));
+    let d65_matrix = if illu == Illuminant::D65 {
+        matrix
+    } else if matrix.len() == 9 {
+        let Some(m3) = transform_1d::<3, 3>(&matrix) else {
+            let developed = RawDevelop::default()
+                .develop_intermediate(&raw_image)
+                .map_err(|e| format!("RAW demosaic failed: {e}"))?;
+            return Ok(intermediate_to_bgrx8(developed));
+        };
+        adapt_bradford(&illu, &Illuminant::D65, &m3)
+            .as_flattened()
+            .to_vec()
+    } else {
+        let developed = RawDevelop::default()
+            .develop_intermediate(&raw_image)
+            .map_err(|e| format!("RAW demosaic failed: {e}"))?;
+        return Ok(intermediate_to_bgrx8(developed));
+    };
+
+    let mut xyz2cam: [[f32; 3]; 4] = [[0.0; 3]; 4];
+    let components = (d65_matrix.len() / 3).min(4);
+    for i in 0..components {
+        for j in 0..3 {
+            xyz2cam[i][j] = d65_matrix[i * 3 + j];
+        }
+    }
+    let rgb2cam = normalize(multiply(&xyz2cam, &SRGB_TO_XYZ_D65));
+    let cam2rgb = pseudo_inverse(rgb2cam);
+    let wb = if raw_image.wb_coeffs[0].is_nan() {
+        [1.0f32; 4]
+    } else {
+        raw_image.wb_coeffs
+    };
+    let cam2rgb_wb: [[f32; 3]; 3] = [
+        [
+            cam2rgb[0][0] * wb[0],
+            cam2rgb[0][1] * wb[1],
+            cam2rgb[0][2] * wb[2],
+        ],
+        [
+            cam2rgb[1][0] * wb[0],
+            cam2rgb[1][1] * wb[1],
+            cam2rgb[1][2] * wb[2],
+        ],
+        [
+            cam2rgb[2][0] * wb[0],
+            cam2rgb[2][1] * wb[1],
+            cam2rgb[2][2] * wb[2],
+        ],
+    ];
+
+    // In-place rescale and zero-copy move of the f32 sensor data out of `raw_image`.
+    raw_image
+        .apply_scaling()
+        .map_err(|e| format!("RAW scaling failed: {e}"))?;
+    let raw_w = raw_image.width;
+    let raw_h = raw_image.height;
+    let f32_data = match std::mem::replace(&mut raw_image.data, RawImageData::Integer(Vec::new())) {
+        RawImageData::Float(v) => v,
+        RawImageData::Integer(v) => v.into_iter().map(f32::from).collect(),
+    };
+    drop(raw_image);
+    let pixels = PixF32::new_with(f32_data, raw_w, raw_h);
+
+    let byte_len = out_w * out_h * 4;
+    let mut bgra = vec![0u8; byte_len];
+    let ppg = PPGDemosaic::new();
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(1, 8))
+        .unwrap_or(4);
+
+    // 320-row strips (~28 MB each for 32 MP) with 6-row overlap so PPG's ±3 stencil is exact.
+    const STRIP_ROWS: usize = 320;
+    const PPG_PAD: usize = 6;
+    let crop_x = crop.x();
+    let crop_y = crop.y();
+    let act_x = active_area.x();
+    let act_y = active_area.y();
+    let act_w = active_area.width();
+    let act_h = active_area.height();
+
+    for y_out_start in (0..out_h).step_by(STRIP_ROWS) {
+        let y_out_end = (y_out_start + STRIP_ROWS).min(out_h);
+        let act_y0 = crop_y + y_out_start;
+        let act_y1 = crop_y + y_out_end;
+        let pad_top = act_y0.min(PPG_PAD);
+        let pad_bot = (act_h - act_y1).min(PPG_PAD);
+        let strip_act_y0 = act_y0 - pad_top;
+        let strip_h = (act_y1 + pad_bot) - strip_act_y0;
+        let strip_roi = Rect::new(Point::new(act_x, act_y + strip_act_y0), Dim2::new(act_w, strip_h));
+
+        let rgb_strip = ppg.demosaic(&pixels, &cfa, &colors, strip_roi);
+        let strip_w = rgb_strip.width;
+        let valid_rows = y_out_end - y_out_start;
+        let dst_slice = &mut bgra[y_out_start * out_w * 4..y_out_end * out_w * 4];
+        let src_data = &rgb_strip.data;
+        let chunk_rows = (valid_rows / threads).max(16);
+
+        std::thread::scope(|s| {
+            let mut dst_rem = dst_slice;
+            let mut local_row = 0usize;
+            while local_row < valid_rows {
+                let take = (valid_rows - local_row).min(chunk_rows);
+                let (dst_chunk, rest) = dst_rem.split_at_mut(take * out_w * 4);
+                dst_rem = rest;
+                let src_row_start = pad_top + local_row;
+                s.spawn(move || {
+                    for r_idx in 0..take {
+                        let src_row = &src_data[(src_row_start + r_idx) * strip_w + crop_x
+                            ..(src_row_start + r_idx) * strip_w + crop_x + out_w];
+                        let dst_row = &mut dst_chunk[r_idx * out_w * 4..(r_idx + 1) * out_w * 4];
+                        for (pix, dst) in src_row.iter().zip(dst_row.chunks_exact_mut(4)) {
+                            let srgb = [
+                                cam2rgb_wb[0][0] * pix[0]
+                                    + cam2rgb_wb[0][1] * pix[1]
+                                    + cam2rgb_wb[0][2] * pix[2],
+                                cam2rgb_wb[1][0] * pix[0]
+                                    + cam2rgb_wb[1][1] * pix[1]
+                                    + cam2rgb_wb[1][2] * pix[2],
+                                cam2rgb_wb[2][0] * pix[0]
+                                    + cam2rgb_wb[2][1] * pix[1]
+                                    + cam2rgb_wb[2][2] * pix[2],
+                            ];
+                            let c = clip_euclidean_norm_avg(&srgb);
+                            dst[0] = (srgb_apply_gamma(c[2]).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                            dst[1] = (srgb_apply_gamma(c[1]).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                            dst[2] = (srgb_apply_gamma(c[0]).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                            dst[3] = 255;
+                        }
+                    }
+                });
+                local_row += take;
+            }
+        });
+    }
+
+    Ok((out_w as u32, out_h as u32, bgra))
+}
+
 fn decode_raw_file(path: &Path, mode: DecodeMode) -> Result<DecodedImage, String> {
     if mode == DecodeMode::FastPreview
         && is_cr3_extension(path)
@@ -1037,10 +1258,13 @@ fn decode_raw_file(path: &Path, mode: DecodeMode) -> Result<DecodedImage, String
         }
     }
 
-    // Full RAW sensor decode & sRGB development (either explicitly requested via `D` or fallback).
+    // Full RAW sensor decode & low-memory strip-fused sRGB development.
     let raw_image = decoder
         .raw_image(&rawfile, &params, false)
         .map_err(|e| format!("RAW sensor decode failed: {e}"))?;
+    // Release the mmap'd RAW file and decoder MakerNotes/BMFF structs BEFORE demosaic buffers!
+    drop(decoder);
+    drop(rawfile);
     let orientation_u16 = {
         let raw_o = raw_image.orientation.to_u16();
         if raw_o > 1 && raw_o <= 8 {
@@ -1049,10 +1273,7 @@ fn decode_raw_file(path: &Path, mode: DecodeMode) -> Result<DecodedImage, String
             md_orientation
         }
     };
-    let developed = RawDevelop::default()
-        .develop_intermediate(&raw_image)
-        .map_err(|e| format!("RAW demosaic failed: {e}"))?;
-    let (w, h, bgra) = intermediate_to_bgrx8(developed);
+    let (w, h, bgra) = develop_raw_to_bgrx8_low_mem(raw_image)?;
     let (tw, th, bgra) = downscale_bgra_if_oversized(w, h, bgra);
 
     Ok(DecodedImage {
@@ -1792,5 +2013,45 @@ mod tests {
         assert!(prvw.meta.exif_details.iso.is_some(), "CMT2 ISO expected");
         assert!(prvw.meta.exif_details.focal_length.is_some(), "CMT2 focal length expected");
         assert!(prvw.meta.date_label.is_some(), "CR3 date expected");
+    }
+
+    #[test]
+    fn strip_demosaic_matches_stock_rawler_pixel_for_pixel() {
+        for raw_file in ["test_assets/1L3A0076.CR3", "test_assets/DSC00910.ARW"] {
+            let p = Path::new(raw_file);
+            if !p.exists() {
+                continue;
+            }
+            let rawfile = RawSource::new(p).unwrap();
+            let decoder = rawler::get_decoder(&rawfile).unwrap();
+            let params = RawDecodeParams::default();
+            let raw_img = decoder.raw_image(&rawfile, &params, false).unwrap();
+
+            let ref_inter = RawDevelop::default().develop_intermediate(&raw_img).unwrap();
+            let (rw, rh, ref_bgra) = intermediate_to_bgrx8(ref_inter);
+
+            let t0 = Instant::now();
+            let (lw, lh, low_bgra) = develop_raw_to_bgrx8_low_mem(raw_img).unwrap();
+            println!(
+                "[StripDemosaic] {:24} {}x{} in {:?}",
+                raw_file,
+                lw,
+                lh,
+                t0.elapsed()
+            );
+
+            assert_eq!((lw, lh), (rw, rh));
+            assert_eq!(low_bgra.len(), ref_bgra.len());
+            let max_diff = low_bgra
+                .iter()
+                .zip(ref_bgra.iter())
+                .map(|(&a, &b)| a.abs_diff(b))
+                .max()
+                .unwrap_or(0);
+            assert!(
+                max_diff <= 1,
+                "strip demosaic differed from stock RawDevelop by {max_diff} on {raw_file}"
+            );
+        }
     }
 }

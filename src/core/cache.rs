@@ -171,12 +171,17 @@ pub struct DecodeEvent {
     pub result: Result<Arc<DecodedImage>, String>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TargetPolicy {
+    ProgressiveThenFull,
+    CompactOnly,
+    FullOnly,
+}
+
 struct TargetJob {
     key: CacheKey,
     generation: u64,
-    /// When true, skips emitting a progressive `PRVW` first (e.g. upgrading a `PRVW` that
-    /// was already displayed from `ram_cache`).
-    skip_progressive: bool,
+    policy: TargetPolicy,
 }
 
 struct PrefetchJob {
@@ -265,7 +270,7 @@ impl DecodeScheduler {
                                 if let Some(j) = guard.pending_target_fast.take() {
                                     let ifk = InFlightKey {
                                         key: j.key.clone(),
-                                        compact: false,
+                                        compact: j.policy == TargetPolicy::CompactOnly,
                                     };
                                     if !guard.in_flight.insert(ifk) {
                                         continue;
@@ -276,61 +281,80 @@ impl DecodeScheduler {
                             }
                         };
 
-                        let full_opt = if job.skip_progressive {
-                            if job.generation != gen_f.load(Ordering::Acquire) {
-                                None
-                            } else {
-                                Some(decode_file_with_mode(&job.key.path, job.key.mode))
-                            }
-                        } else {
-                            let key_for_prog = job.key.clone();
-                            let gen_for_prog = job.generation;
-                            let alive_for_prog = Arc::clone(&alive_f);
-                            let gen_atomic_prog = Arc::clone(&gen_f);
-                            let cb_for_prog = Arc::clone(&cb_f);
-
-                            decode_file_progressive(
-                                &job.key.path,
-                                job.key.mode,
-                                move |prvw| {
-                                    if alive_for_prog.load(Ordering::Acquire)
-                                        && gen_for_prog == gen_atomic_prog.load(Ordering::Acquire)
-                                    {
-                                        cb_for_prog(DecodeEvent {
-                                            key: key_for_prog,
-                                            generation: gen_for_prog,
-                                            is_target: true,
-                                            is_progressive: true,
-                                            result: Ok(Arc::new(prvw)),
-                                        });
+                        let is_compact_only = job.policy == TargetPolicy::CompactOnly;
+                        let full_opt = match job.policy {
+                            TargetPolicy::CompactOnly => {
+                                if job.generation != gen_f.load(Ordering::Acquire) {
+                                    None
+                                } else {
+                                    match try_decode_cr3_compact_preview(&job.key.path) {
+                                        Some(prvw) => Some(Ok(prvw)),
+                                        None => Some(decode_file_with_mode(&job.key.path, job.key.mode)),
                                     }
-                                },
-                                || {
-                                    alive_f.load(Ordering::Acquire)
-                                        && job.generation == gen_f.load(Ordering::Acquire)
-                                },
-                            )
+                                }
+                            }
+                            TargetPolicy::FullOnly => {
+                                if job.generation != gen_f.load(Ordering::Acquire) {
+                                    None
+                                } else {
+                                    Some(decode_file_with_mode(&job.key.path, job.key.mode))
+                                }
+                            }
+                            TargetPolicy::ProgressiveThenFull => {
+                                let key_for_prog = job.key.clone();
+                                let gen_for_prog = job.generation;
+                                let alive_for_prog = Arc::clone(&alive_f);
+                                let gen_atomic_prog = Arc::clone(&gen_f);
+                                let cb_for_prog = Arc::clone(&cb_f);
+
+                                decode_file_progressive(
+                                    &job.key.path,
+                                    job.key.mode,
+                                    move |prvw| {
+                                        if alive_for_prog.load(Ordering::Acquire)
+                                            && gen_for_prog == gen_atomic_prog.load(Ordering::Acquire)
+                                        {
+                                            cb_for_prog(DecodeEvent {
+                                                key: key_for_prog,
+                                                generation: gen_for_prog,
+                                                is_target: true,
+                                                is_progressive: true,
+                                                result: Ok(Arc::new(prvw)),
+                                            });
+                                        }
+                                    },
+                                    || {
+                                        alive_f.load(Ordering::Acquire)
+                                            && job.generation == gen_f.load(Ordering::Acquire)
+                                    },
+                                )
+                            }
                         };
 
                         {
                             let mut guard = sync_f.lock.lock().unwrap();
                             guard.in_flight.remove(&InFlightKey {
                                 key: job.key.clone(),
-                                compact: false,
+                                compact: is_compact_only,
                             });
                         }
 
                         if let Some(res) = full_opt
                             && alive_f.load(Ordering::Acquire)
                         {
-                            let result = res.map(Arc::new);
                             let still_current = job.generation == gen_f.load(Ordering::Acquire);
-                            if still_current || result.is_ok() {
+                            // Drop stale full FastPreview buffers right on the worker thread so
+                            // rapid scrubbing never ships orphaned 129 MB buffers to the UI thread!
+                            if still_current {
+                                let result = res.map(Arc::new);
+                                let is_prog = result
+                                    .as_ref()
+                                    .is_ok_and(|d| d.meta.is_progressive_preview);
                                 cb_f(DecodeEvent {
                                     key: job.key,
                                     generation: job.generation,
-                                    is_target: still_current,
-                                    is_progressive: false,
+                                    is_target: true,
+                                    is_progressive: is_prog,
                                     result,
                                 });
                             }
@@ -527,27 +551,39 @@ impl DecodeScheduler {
     }
 
     pub fn request_target(&self, key: CacheKey, generation: u64) {
-        self.request_target_inner(key, generation, false);
+        self.request_target_inner(key, generation, TargetPolicy::ProgressiveThenFull);
+    }
+
+    /// Requests ONLY the compact 7 MB CR3 `PRVW` (~6 ms) during rapid arrow-key scrubbing so
+    /// holding Left/Right never triggers 129 MB full-res decodes until the user stops!
+    pub fn request_target_compact(&self, key: CacheKey, generation: u64) {
+        self.request_target_inner(key, generation, TargetPolicy::CompactOnly);
     }
 
     /// Requests a full-resolution upgrade for `key` without emitting a duplicate progressive
     /// `PRVW` frame (used when `PRVW` was already displayed instantaneously from `ram_cache`).
     pub fn request_target_full(&self, key: CacheKey, generation: u64) {
-        self.request_target_inner(key, generation, true);
+        self.request_target_inner(key, generation, TargetPolicy::FullOnly);
     }
 
-    fn request_target_inner(&self, key: CacheKey, generation: u64, skip_progressive: bool) {
+    fn request_target_inner(&self, key: CacheKey, generation: u64, policy: TargetPolicy) {
         self.current_generation.store(generation, Ordering::Release);
         let mut guard = self.sync.lock.lock().unwrap();
         // Replace any stale queued targets immediately (rapid-scrub cancellation!).
         guard.pending_target_fast = None;
         guard.pending_target_demosaic = None;
-        // If a FULL decode of this exact (path, mode) is already running on any lane,
-        // do NOT launch a duplicate decode — the running worker will deliver it!
+        // If a FULL decode (or matching compact decode) of this exact (path, mode) is already
+        // running on any lane, do NOT launch a duplicate decode!
+        let check_compact = policy == TargetPolicy::CompactOnly;
         if guard.in_flight.contains(&InFlightKey {
             key: key.clone(),
             compact: false,
-        }) {
+        }) || (check_compact
+            && guard.in_flight.contains(&InFlightKey {
+                key: key.clone(),
+                compact: true,
+            }))
+        {
             return;
         }
         match key.mode {
@@ -555,7 +591,7 @@ impl DecodeScheduler {
                 guard.pending_target_fast = Some(TargetJob {
                     key,
                     generation,
-                    skip_progressive,
+                    policy,
                 });
                 self.sync.fast_cv.notify_one();
             }
@@ -563,7 +599,7 @@ impl DecodeScheduler {
                 guard.pending_target_demosaic = Some(TargetJob {
                     key,
                     generation,
-                    skip_progressive: true,
+                    policy: TargetPolicy::FullOnly,
                 });
                 self.sync.demosaic_cv.notify_one();
             }

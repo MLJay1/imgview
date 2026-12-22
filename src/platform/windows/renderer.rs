@@ -61,7 +61,7 @@ use windows_numerics::Matrix3x2;
 const MAX_VRAM_CACHE_BYTES: usize = 416 * 1024 * 1024;
 const MAX_VRAM_TEXTURES: usize = 6;
 const MAX_VRAM_THUMBNAILS: usize = 512;
-const GPU_TRIM_EVICTION_THRESHOLD_BYTES: usize = 192 * 1024 * 1024;
+const GPU_TRIM_EVICTION_THRESHOLD_BYTES: usize = 64 * 1024 * 1024;
 
 struct CachedGpuEntry {
     bitmap: ID2D1Bitmap1,
