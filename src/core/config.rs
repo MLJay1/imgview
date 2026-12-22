@@ -201,6 +201,8 @@ pub enum DoubleClickAction {
     #[default]
     ToggleFullscreen,
     ToggleZoomFit100,
+    #[serde(alias = "Disabled", alias = "Off")]
+    None,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -437,19 +439,121 @@ impl AppConfig {
         std::env::var_os("APPDATA").map(|dir| PathBuf::from(dir).join("imgview").join("config.json"))
     }
 
+    fn apply_post_load_fixups(&mut self) {
+        for (action, chord) in default_keybinds() {
+            self.keybinds.entry(action).or_insert(chord);
+        }
+        if self.rustyfiles_path.is_empty() {
+            self.rustyfiles_path = default_rustyfiles_path();
+        }
+        self.normalize_titlebar_order();
+    }
+
+    /// Parses a JSON config string resiliently:
+    /// - Strips UTF-8 BOM if present.
+    /// - Fast-paths full `AppConfig` deserialization.
+    /// - If any individual field, enum variant, titlebar entry, or keybind fails to deserialize
+    ///   (for example after an upgrade that renamed/removed a variant), merges every valid field
+    ///   individually onto `AppConfig::default()` so no valid user settings are ever lost.
+    pub fn parse_resilient(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim_start_matches('\u{feff}');
+        if let Ok(mut cfg) = serde_json::from_str::<Self>(trimmed) {
+            cfg.apply_post_load_fixups();
+            return Ok(cfg);
+        }
+
+        let value: serde_json::Value =
+            serde_json::from_str(trimmed).map_err(|e| format!("Invalid config JSON: {e}"))?;
+        let Some(map) = value.as_object() else {
+            return Err("Invalid config JSON: root value must be an object".to_string());
+        };
+
+        let mut cfg = Self::default();
+
+        fn load_field<T: for<'de> Deserialize<'de>>(
+            map: &serde_json::Map<String, serde_json::Value>,
+            key: &str,
+            slot: &mut T,
+        ) {
+            if let Some(v) = map.get(key)
+                && let Ok(parsed) = serde_json::from_value::<T>(v.clone())
+            {
+                *slot = parsed;
+            }
+        }
+
+        load_field(map, "single_instance", &mut cfg.single_instance);
+        load_field(map, "gallery_visible", &mut cfg.gallery_visible);
+        load_field(map, "gallery_overflow", &mut cfg.gallery_overflow);
+        load_field(map, "toolbar_visible", &mut cfg.toolbar_visible);
+        load_field(
+            map,
+            "checkerboard_transparency",
+            &mut cfg.checkerboard_transparency,
+        );
+        load_field(map, "enable_xmp_sidecars", &mut cfg.enable_xmp_sidecars);
+        load_field(
+            map,
+            "preserve_mtime_on_rate",
+            &mut cfg.preserve_mtime_on_rate,
+        );
+        load_field(map, "auto_advance_on_rate", &mut cfg.auto_advance_on_rate);
+        load_field(map, "double_click_action", &mut cfg.double_click_action);
+        load_field(map, "wheel_behavior", &mut cfg.wheel_behavior);
+        load_field(map, "slideshow_interval_ms", &mut cfg.slideshow_interval_ms);
+        load_field(map, "window_x", &mut cfg.window_x);
+        load_field(map, "window_y", &mut cfg.window_y);
+        load_field(map, "window_width", &mut cfg.window_width);
+        load_field(map, "window_height", &mut cfg.window_height);
+        load_field(map, "window_maximized", &mut cfg.window_maximized);
+        load_field(map, "file_manager", &mut cfg.file_manager);
+        load_field(map, "rustyfiles_path", &mut cfg.rustyfiles_path);
+        load_field(map, "titlebar_separator", &mut cfg.titlebar_separator);
+
+        if let Some(arr) = map.get("titlebar_fields").and_then(|v| v.as_array()) {
+            cfg.titlebar_fields = arr
+                .iter()
+                .filter_map(|v| serde_json::from_value::<TitlebarField>(v.clone()).ok())
+                .collect();
+        }
+        if let Some(arr) = map.get("titlebar_field_order").and_then(|v| v.as_array()) {
+            cfg.titlebar_field_order = arr
+                .iter()
+                .filter_map(|v| serde_json::from_value::<TitlebarField>(v.clone()).ok())
+                .collect();
+        }
+        if let Some(obj) = map.get("keybinds").and_then(|v| v.as_object()) {
+            let mut parsed_binds = BTreeMap::new();
+            for (k, v) in obj {
+                if let (Ok(action), Ok(chord)) = (
+                    serde_json::from_value::<Action>(serde_json::Value::String(k.clone())),
+                    serde_json::from_value::<KeyChord>(v.clone()),
+                ) {
+                    parsed_binds.insert(action, chord);
+                }
+            }
+            if !parsed_binds.is_empty() {
+                cfg.keybinds = parsed_binds;
+            }
+        }
+
+        cfg.apply_post_load_fixups();
+        Ok(cfg)
+    }
+
     pub fn load_or_default(path: &Path) -> Self {
         let Ok(raw) = fs::read_to_string(path) else {
             return Self::default();
         };
-        let mut cfg: Self = serde_json::from_str(&raw).unwrap_or_default();
-        for (action, chord) in default_keybinds() {
-            cfg.keybinds.entry(action).or_insert(chord);
+        match Self::parse_resilient(&raw) {
+            Ok(cfg) => cfg,
+            Err(_) => {
+                // Preserve the unreadable file so we never silently destroy user data.
+                let backup = path.with_extension("json.corrupt.bak");
+                let _ = fs::copy(path, backup);
+                Self::default()
+            }
         }
-        if cfg.rustyfiles_path.is_empty() {
-            cfg.rustyfiles_path = default_rustyfiles_path();
-        }
-        cfg.normalize_titlebar_order();
-        cfg
     }
 
     pub fn save_to_path(&self, path: &Path) -> std::io::Result<()> {
@@ -458,18 +562,35 @@ impl AppConfig {
         }
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        fs::write(path, json)
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("config.json");
+        let tmp_path = path.with_file_name(format!("{file_name}.{}.tmp", std::process::id()));
+        fs::write(&tmp_path, json)?;
+        if let Err(err) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Loads an existing config file with resilient migration and atomically writes the
+    /// upgraded schema back to disk. Returns `Ok(false)` if no config file exists yet.
+    pub fn migrate_config_file(path: &Path) -> Result<bool, String> {
+        if !path.is_file() {
+            return Ok(false);
+        }
+        let raw = fs::read_to_string(path).map_err(|e| format!("Failed to read config: {e}"))?;
+        let cfg = Self::parse_resilient(&raw)?;
+        cfg.save_to_path(path)
+            .map_err(|e| format!("Failed to save migrated config: {e}"))?;
+        Ok(true)
     }
 
     pub fn import_from_path(path: &Path) -> Result<Self, String> {
         let raw = fs::read_to_string(path).map_err(|e| format!("Failed to read config: {e}"))?;
-        let mut cfg: Self =
-            serde_json::from_str(&raw).map_err(|e| format!("Invalid config JSON: {e}"))?;
-        for (action, chord) in default_keybinds() {
-            cfg.keybinds.entry(action).or_insert(chord);
-        }
-        cfg.normalize_titlebar_order();
-        Ok(cfg)
+        Self::parse_resilient(&raw)
     }
 }
 
@@ -548,5 +669,59 @@ mod tests {
         assert!(cfg.move_titlebar_field(2, 0));
         assert_eq!(cfg.titlebar_field_order[0], TitlebarField::Zoom);
         assert_eq!(cfg.titlebar_fields[0], TitlebarField::Zoom);
+    }
+
+    #[test]
+    fn double_click_action_none_round_trips_and_aliases() {
+        let mut cfg = AppConfig::default();
+        cfg.double_click_action = DoubleClickAction::None;
+        let json = serde_json::to_string_pretty(&cfg).unwrap();
+        let parsed = AppConfig::parse_resilient(&json).unwrap();
+        assert_eq!(parsed.double_click_action, DoubleClickAction::None);
+
+        let from_alias =
+            AppConfig::parse_resilient(r#"{"double_click_action": "Disabled"}"#).unwrap();
+        assert_eq!(from_alias.double_click_action, DoubleClickAction::None);
+    }
+
+    #[test]
+    fn resilient_parse_preserves_valid_settings_across_schema_changes_and_bom() {
+        let raw = "\u{feff}{\
+            \"single_instance\": true,\
+            \"gallery_overflow\": false,\
+            \"double_click_action\": \"UnknownFutureVariant\",\
+            \"titlebar_fields\": [\"Filename\", \"RemovedLegacyField\", \"Zoom\"],\
+            \"keybinds\": {\
+                \"RotateCw\": {\"ctrl\": false, \"shift\": false, \"alt\": false, \"key\": \"K\"},\
+                \"RemovedLegacyAction\": {\"ctrl\": false, \"shift\": false, \"alt\": false, \"key\": \"X\"}\
+            }\
+        }";
+        let parsed = AppConfig::parse_resilient(raw).unwrap();
+        assert!(parsed.single_instance);
+        assert!(!parsed.gallery_overflow);
+        // Invalid enum falls back to default while all other settings survive.
+        assert_eq!(parsed.double_click_action, DoubleClickAction::ToggleFullscreen);
+        assert_eq!(parsed.titlebar_fields, vec![TitlebarField::Filename, TitlebarField::Zoom]);
+        assert_eq!(parsed.keybinds[&Action::RotateCw], KeyChord::new("K"));
+        // Missing default keybinds are still backfilled.
+        assert_eq!(parsed.keybinds[&Action::ToggleFullscreen], KeyChord::new("F11"));
+    }
+
+    #[test]
+    fn migrate_config_file_preserves_settings_atomically() {
+        let dir = std::env::temp_dir().join(format!("imgview_cfg_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+
+        fs::write(&path, r#"{"single_instance": true, "double_click_action": "None"}"#).unwrap();
+        assert!(AppConfig::migrate_config_file(&path).unwrap());
+
+        let reloaded = AppConfig::load_or_default(&path);
+        assert!(reloaded.single_instance);
+        assert_eq!(reloaded.double_click_action, DoubleClickAction::None);
+        assert_eq!(reloaded.keybinds[&Action::ToggleFullscreen], KeyChord::new("F11"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

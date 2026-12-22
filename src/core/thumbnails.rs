@@ -392,14 +392,91 @@ fn is_jxl_extension(path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("jxl"))
 }
 
+fn decode_embedded_jpeg_thumbnail(
+    path: &Path,
+    jpeg_slice: &[u8],
+    orient: u16,
+    max_dim: u32,
+) -> Option<DecodedThumbnail> {
+    let opts = ZuneOptions::default().jpeg_set_out_colorspace(ZuneColorSpace::BGRA);
+    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(jpeg_slice), opts);
+    decoder.decode_headers().ok()?;
+    let info = decoder.info()?;
+    let w = u32::from(info.width);
+    let h = u32::from(info.height);
+    if w < 64 || h < 48 {
+        return None;
+    }
+    let bgra = decoder.decode().ok()?;
+    let (tw, th, thumb_bgra) =
+        build_oriented_thumbnail(w, h, &bgra, ViewTransform::from_exif(orient), max_dim);
+    Some(DecodedThumbnail {
+        path: path.to_path_buf(),
+        width: tw,
+        height: th,
+        bgra: thumb_bgra,
+        has_alpha: false,
+    })
+}
+
+/// Fast CR3 gallery thumbnail extractor: reads only `moov` (~50 KB) and decodes the tiny 160×120
+/// `THMB` JPEG (~10–17 KB) directly to BGRA8 in ~0.3 ms (vs ~100 ms decoding full 32MP PreviewBig).
+fn try_extract_cr3_thumbnail(path: &Path, max_dim: u32) -> Option<DecodedThumbnail> {
+    let need_prvw = max_dim > 160;
+    let idx = crate::core::cr3::parse_cr3_header(path, need_prvw)?;
+    let orient = idx
+        .cmt1
+        .as_deref()
+        .map_or(1, crate::core::cr3::read_tiff_ifd0_orientation);
+    if !need_prvw
+        && let Some(ref thmb) = idx.thmb_jpeg
+        && let Some(decoded) = decode_embedded_jpeg_thumbnail(path, thmb, orient, max_dim)
+    {
+        return Some(decoded);
+    }
+    if let Some(prvw) = idx.prvw
+        && let Some(prvw_bytes) = crate::core::cr3::read_file_range(path, prvw.range)
+        && let Some(decoded) = decode_embedded_jpeg_thumbnail(path, &prvw_bytes, orient, max_dim)
+    {
+        return Some(decoded);
+    }
+    if let Some(ref thmb) = idx.thmb_jpeg
+        && let Some(decoded) = decode_embedded_jpeg_thumbnail(path, thmb, orient, max_dim)
+    {
+        return Some(decoded);
+    }
+    None
+}
+
+fn is_cr3_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("cr3"))
+}
+
 /// Multi-tier ultra-fast thumbnail decoder:
 /// 1. JPEG header-only EXIF IFD1 embedded thumbnail (~0.3 ms, never reads scan payload!)
-/// 2. Camera RAW embedded `thumbnail_image()` / `preview_image()` (direct RGB8 downscale)
-/// 3. Windows Imaging Component (WIC) scaled decode (native 1/8 DCT scaling + HEIC/AVIF!)
-/// 4. Pure-Rust fallback (`decode_for_thumbnail_fallback` for JXL/QOI/TGA with tiny-buffer ICC!)
+/// 2. CR3 header-only `THMB`/`PRVW` embedded JPEG (~0.3 ms, never decodes 32–45 MP PreviewBig!)
+/// 3. TIFF-based RAW (ARW/CR2/NEF/DNG/PEF/SRW) header-only IFD1/IFD0 embedded JPEG (~0.5 ms!)
+/// 4. Camera RAW `rawler` fallback (`thumbnail_image()` / `preview_image()`)
+/// 5. Windows Imaging Component (WIC) scaled decode (native 1/8 DCT scaling + HEIC/AVIF!)
+/// 6. Pure-Rust fallback (`decode_for_thumbnail_fallback` for JXL/QOI/TGA with tiny-buffer ICC!)
 pub fn decode_thumbnail_with_max_dim(path: &Path, max_dim: u32) -> Option<DecodedThumbnail> {
     if is_jpeg_extension(path)
         && let Some(thumb) = try_extract_jpeg_exif_thumbnail(path, max_dim)
+    {
+        return Some(thumb);
+    }
+
+    if is_cr3_extension(path)
+        && let Some(thumb) = try_extract_cr3_thumbnail(path, max_dim)
+    {
+        return Some(thumb);
+    }
+
+    if is_raw_extension(path)
+        && let Some((jpg, orient)) = crate::core::cr3::extract_tiff_raw_thumbnail_jpeg(path)
+        && let Some(thumb) = decode_embedded_jpeg_thumbnail(path, &jpg, orient, max_dim)
     {
         return Some(thumb);
     }

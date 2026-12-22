@@ -1,7 +1,8 @@
 use std::path::Path;
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW,
-    HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
+    RegSetValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE,
+    KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE,
 };
 use windows::Win32::UI::Shell::{SHChangeNotify, ShellExecuteW, SHCNE_ASSOCCHANGED, SHCNF_IDLIST};
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -198,21 +199,71 @@ pub fn unregister_default_app() -> Result<(), String> {
     Ok(())
 }
 
-/// Opens Windows 11 **Settings -> Apps -> Default apps** directly to the `imgview` entry.
+fn is_windows_11_or_later() -> bool {
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            w!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion"),
+            Some(0),
+            KEY_READ,
+            &mut hkey,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        let mut buf = [0u16; 32];
+        let mut byte_len = (buf.len() * std::mem::size_of::<u16>()) as u32;
+        let mut val_type = REG_VALUE_TYPE::default();
+        let ok = RegQueryValueExW(
+            hkey,
+            w!("CurrentBuildNumber"),
+            None,
+            Some(&mut val_type),
+            Some(buf.as_mut_ptr() as *mut u8),
+            Some(&mut byte_len),
+        )
+        .is_ok();
+        let _ = RegCloseKey(hkey);
+        if !ok || val_type != REG_SZ {
+            return false;
+        }
+        let wlen = (byte_len as usize / std::mem::size_of::<u16>()).min(buf.len());
+        let s = String::from_utf16_lossy(&buf[..wlen]);
+        s.trim_end_matches('\0')
+            .trim()
+            .parse::<u32>()
+            .is_ok_and(|build| build >= 22000)
+    }
+}
+
+/// Opens Windows **Settings -> Apps -> Default apps** (directly to `imgview` on Windows 11,
+/// and to the Default Apps page on Windows 10).
 pub fn open_windows_default_apps_settings() {
     unsafe {
-        let uri = w!("ms-settings:defaultapps?registeredAppUser=imgview");
-        let res = ShellExecuteW(None, w!("open"), uri, PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
-        if (res.0 as isize) <= 32 {
-            let _ = ShellExecuteW(
+        if is_windows_11_or_later() {
+            let uri = w!("ms-settings:defaultapps?registeredAppUser=imgview");
+            let res = ShellExecuteW(
                 None,
                 w!("open"),
-                w!("ms-settings:defaultapps"),
+                uri,
                 PCWSTR::null(),
                 PCWSTR::null(),
                 SW_SHOWNORMAL,
             );
+            if (res.0 as isize) > 32 {
+                return;
+            }
         }
+        let _ = ShellExecuteW(
+            None,
+            w!("open"),
+            w!("ms-settings:defaultapps"),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
     }
 }
 

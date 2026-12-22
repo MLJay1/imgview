@@ -53,7 +53,11 @@ pub struct ImageMeta {
     pub has_alpha: bool,
     #[allow(dead_code)]
     pub is_raw: bool,
+    #[allow(dead_code)]
     pub is_raw_demosaiced: bool,
+    /// True for transient medium-resolution progressive frames (e.g. CR3 1620×1080 `PRVW`)
+    /// displayed immediately during rapid scrubbing before the full-res preview upgrades in place.
+    pub is_progressive_preview: bool,
     pub file_size_bytes: u64,
     pub format_name: &'static str,
     pub color_space: String,
@@ -651,7 +655,290 @@ fn intermediate_to_bgrx8(inter: Intermediate) -> (u32, u32, Vec<u8>) {
     }
 }
 
+fn merge_exif_summaries(primary: ExifSummary, secondary: ExifSummary) -> ExifSummary {
+    ExifSummary {
+        orientation: if primary.orientation > 1 {
+            primary.orientation
+        } else {
+            secondary.orientation
+        },
+        date_taken: secondary.date_taken.or(primary.date_taken),
+        exif_color_space: primary.exif_color_space.or(secondary.exif_color_space),
+        details: ExifDetails {
+            camera: primary.details.camera.or(secondary.details.camera),
+            lens: secondary.details.lens.or(primary.details.lens),
+            focal_length: secondary.details.focal_length.or(primary.details.focal_length),
+            aperture: secondary.details.aperture.or(primary.details.aperture),
+            shutter: secondary.details.shutter.or(primary.details.shutter),
+            iso: secondary.details.iso.or(primary.details.iso),
+            exposure_bias: secondary.details.exposure_bias.or(primary.details.exposure_bias),
+        },
+    }
+}
+
+/// Canon CR3's `CMT2` box is a standalone TIFF whose root IFD directly contains ExifIFD tags
+/// (ExposureTime, FNumber, ISO, FocalLength, LensModel, DateTimeOriginal). Appends a tiny 1-entry
+/// wrapper IFD0 pointing `0x8769` (ExifIFDPointer) at the original root IFD without shifting any
+/// offsets so `kamadak-exif` parses every ExifIFD tag natively.
+fn parse_exif_from_cmt2_tiff(cmt2: &[u8]) -> ExifSummary {
+    if cmt2.len() < 8 {
+        return ExifSummary {
+            orientation: 1,
+            ..Default::default()
+        };
+    }
+    let le = match &cmt2[0..4] {
+        [b'I', b'I', 0x2A, 0x00] => true,
+        [b'M', b'M', 0x00, 0x2A] => false,
+        _ => {
+            return ExifSummary {
+                orientation: 1,
+                ..Default::default()
+            };
+        }
+    };
+    let old_ifd0 = if le {
+        u32::from_le_bytes([cmt2[4], cmt2[5], cmt2[6], cmt2[7]])
+    } else {
+        u32::from_be_bytes([cmt2[4], cmt2[5], cmt2[6], cmt2[7]])
+    };
+    let mut wrapped = Vec::with_capacity(cmt2.len() + 20);
+    wrapped.extend_from_slice(cmt2);
+    if wrapped.len() % 2 != 0 {
+        wrapped.push(0);
+    }
+    let new_ifd0 = wrapped.len() as u32;
+    let put16 = |dst: &mut Vec<u8>, v: u16| {
+        if le {
+            dst.extend_from_slice(&v.to_le_bytes());
+        } else {
+            dst.extend_from_slice(&v.to_be_bytes());
+        }
+    };
+    let put32 = |dst: &mut Vec<u8>, v: u32| {
+        if le {
+            dst.extend_from_slice(&v.to_le_bytes());
+        } else {
+            dst.extend_from_slice(&v.to_be_bytes());
+        }
+    };
+    // Patch header IFD0 pointer -> new wrapper IFD0
+    let new_off_bytes = if le {
+        new_ifd0.to_le_bytes()
+    } else {
+        new_ifd0.to_be_bytes()
+    };
+    wrapped[4..8].copy_from_slice(&new_off_bytes);
+    // Emit 1-entry IFD0: tag 0x8769 (ExifIFDPointer), type 4 (LONG), count 1, value = old_ifd0
+    put16(&mut wrapped, 1);
+    put16(&mut wrapped, 0x8769);
+    put16(&mut wrapped, 4);
+    put32(&mut wrapped, 1);
+    put32(&mut wrapped, old_ifd0);
+    put32(&mut wrapped, 0);
+    parse_exif_from_raw_tiff(&wrapped)
+}
+
+fn parse_cr3_exif_summary(idx: &crate::core::cr3::Cr3HeaderIndex, path: &Path) -> (ExifSummary, Option<String>) {
+    let s1 = idx
+        .cmt1
+        .as_deref()
+        .map(parse_exif_from_raw_tiff)
+        .unwrap_or(ExifSummary {
+            orientation: 1,
+            ..Default::default()
+        });
+    let s2 = idx
+        .cmt2
+        .as_deref()
+        .map(parse_exif_from_cmt2_tiff)
+        .unwrap_or(ExifSummary {
+            orientation: 1,
+            ..Default::default()
+        });
+    let summary = merge_exif_summaries(s1, s2);
+    let date_label = summary
+        .date_taken
+        .clone()
+        .or_else(|| format_file_mtime(path));
+    (summary, date_label)
+}
+
+fn decode_cr3_jpeg_payload(
+    jpeg_bytes: &[u8],
+    file_size_bytes: u64,
+    natural_override: Option<(u32, u32)>,
+    is_progressive_preview: bool,
+    exif_summary: &ExifSummary,
+    date_label: Option<String>,
+) -> Option<DecodedImage> {
+    if !is_jpeg_magic(jpeg_bytes) {
+        return None;
+    }
+    let (w, h, mut bgra, icc) = decode_jpeg_direct_bgra(jpeg_bytes).ok()?;
+    let color_space = if let Some(ref icc_bytes) = icc {
+        let label = friendly_icc_label(icc_bytes);
+        apply_icc_to_bgra8_in_place(&mut bgra, icc_bytes);
+        format!("{label} (RAW Preview)")
+    } else {
+        let base = exif_summary
+            .exif_color_space
+            .as_deref()
+            .unwrap_or("sRGB");
+        format!("{base} (RAW Preview)")
+    };
+    let (tw, th, bgra) = downscale_bgra_if_oversized(w, h, bgra);
+    let (nw, nh) = natural_override
+        .filter(|&(ow, oh)| ow > 0 && oh > 0)
+        .unwrap_or((w, h));
+    Some(DecodedImage {
+        meta: ImageMeta {
+            texture_width: tw,
+            texture_height: th,
+            natural_width: nw,
+            natural_height: nh,
+            base_orientation: ViewTransform::from_exif(exif_summary.orientation),
+            has_alpha: false,
+            is_raw: true,
+            is_raw_demosaiced: false,
+            is_progressive_preview,
+            file_size_bytes,
+            format_name: "RAW Preview",
+            color_space,
+            date_label,
+            exif_details: exif_summary.details.clone(),
+        },
+        bgra,
+    })
+}
+
+pub fn is_cr3_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("cr3"))
+}
+
+/// Decodes ONLY the compact ~1620×1080 `PRVW` JPEG (~7 MB BGRA8 vs ~129 MB full PreviewBig)
+/// for low-memory neighbor prefetching and rapid scrubbing on Canon CR3 files.
+/// Returns `None` if the file is not a CR3 or has no aspect-matched `PRVW`.
+pub fn try_decode_cr3_compact_preview(path: &Path) -> Option<DecodedImage> {
+    if !is_cr3_extension(path) {
+        return None;
+    }
+    let idx = crate::core::cr3::parse_cr3_header(path, true)?;
+    if !idx.has_matching_progressive_prvw() {
+        return None;
+    }
+    let (prvw, big) = (idx.prvw?, idx.preview_big?);
+    let (exif_summary, date_label) = parse_cr3_exif_summary(&idx, path);
+    let prvw_bytes = crate::core::cr3::read_file_range(path, prvw.range)?;
+    decode_cr3_jpeg_payload(
+        &prvw_bytes,
+        idx.file_size,
+        Some((big.width, big.height)),
+        true,
+        &exif_summary,
+        date_label,
+    )
+}
+
+/// Fast-path Canon CR3 preview decoder: parses only `ftyp`+`moov` (~50 KB), reads the embedded
+/// full-resolution JPEG directly from `mdat`, and decodes straight to BGRA8 via SIMD `zune-jpeg`
+/// (bypassing `rawler` mmap/MakerNotes/CTMD/LensDB and the intermediate RGB8 copy).
+fn try_decode_cr3_fast_preview(path: &Path) -> Option<DecodedImage> {
+    let idx = crate::core::cr3::parse_cr3_header(path, true)?;
+    let (exif_summary, date_label) = parse_cr3_exif_summary(&idx, path);
+    if let Some(big) = idx.preview_big
+        && let Some(jpeg_bytes) = crate::core::cr3::read_file_range(path, big.range)
+        && let Some(img) = decode_cr3_jpeg_payload(
+            &jpeg_bytes,
+            idx.file_size,
+            None,
+            false,
+            &exif_summary,
+            date_label.clone(),
+        )
+    {
+        return Some(img);
+    }
+    if let Some(prvw) = idx.prvw
+        && let Some(jpeg_bytes) = crate::core::cr3::read_file_range(path, prvw.range)
+        && let Some(img) = decode_cr3_jpeg_payload(
+            &jpeg_bytes,
+            idx.file_size,
+            None,
+            false,
+            &exif_summary,
+            date_label,
+        )
+    {
+        return Some(img);
+    }
+    None
+}
+
+/// Interactive two-stage decode for rapid scrubbing:
+/// For large Canon CR3 files in `FastPreview` mode, emits the 1620×1080 embedded `PRVW` (~6 ms)
+/// immediately via `on_progressive`, then checks `should_continue_full()` before decoding the full
+/// resolution `PreviewBig` (~75 ms). If the user has already scrubbed past this frame, skips the
+/// expensive full-res decode completely and returns `None`!
+pub fn decode_file_progressive(
+    path: &Path,
+    mode: DecodeMode,
+    on_progressive: impl FnOnce(DecodedImage),
+    should_continue_full: impl Fn() -> bool,
+) -> Option<Result<DecodedImage, String>> {
+    if mode == DecodeMode::FastPreview
+        && is_cr3_extension(path)
+        && let Some(idx) = crate::core::cr3::parse_cr3_header(path, true)
+    {
+        let (exif_summary, date_label) = parse_cr3_exif_summary(&idx, path);
+        let mut emitted_progressive = false;
+        if idx.has_matching_progressive_prvw()
+            && let (Some(prvw), Some(big)) = (idx.prvw, idx.preview_big)
+            && let Some(prvw_bytes) = crate::core::cr3::read_file_range(path, prvw.range)
+            && let Some(prvw_img) = decode_cr3_jpeg_payload(
+                &prvw_bytes,
+                idx.file_size,
+                Some((big.width, big.height)),
+                true,
+                &exif_summary,
+                date_label.clone(),
+            )
+        {
+            on_progressive(prvw_img);
+            emitted_progressive = true;
+            if !should_continue_full() {
+                return None;
+            }
+        }
+        if let Some(big) = idx.preview_big
+            && let Some(big_bytes) = crate::core::cr3::read_file_range(path, big.range)
+            && let Some(full_img) = decode_cr3_jpeg_payload(
+                &big_bytes,
+                idx.file_size,
+                None,
+                false,
+                &exif_summary,
+                date_label,
+            )
+        {
+            return Some(Ok(full_img));
+        }
+        if emitted_progressive && !should_continue_full() {
+            return None;
+        }
+    }
+    Some(decode_file_with_mode(path, mode))
+}
+
 fn decode_raw_file(path: &Path, mode: DecodeMode) -> Result<DecodedImage, String> {
+    if mode == DecodeMode::FastPreview
+        && is_cr3_extension(path)
+        && let Some(fast) = try_decode_cr3_fast_preview(path)
+    {
+        return Ok(fast);
+    }
     let file_size_bytes = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     let rawfile = RawSource::new(path)
         .map_err(|e| format!("Failed to open RAW {}: {e}", path.display()))?;
@@ -738,6 +1025,7 @@ fn decode_raw_file(path: &Path, mode: DecodeMode) -> Result<DecodedImage, String
                     has_alpha,
                     is_raw: true,
                     is_raw_demosaiced: false,
+                    is_progressive_preview: false,
                     file_size_bytes,
                     format_name: "RAW Preview",
                     color_space: "sRGB (RAW Preview)".to_string(),
@@ -777,6 +1065,7 @@ fn decode_raw_file(path: &Path, mode: DecodeMode) -> Result<DecodedImage, String
             has_alpha: false,
             is_raw: true,
             is_raw_demosaiced: true,
+            is_progressive_preview: false,
             file_size_bytes,
             format_name: "RAW",
             color_space: "sRGB (RAW)".to_string(),
@@ -940,6 +1229,7 @@ fn decode_via_wic(path: &Path, file_size_bytes: u64) -> Result<DecodedImage, Str
             has_alpha: wic.has_alpha,
             is_raw: false,
             is_raw_demosaiced: false,
+            is_progressive_preview: false,
             file_size_bytes,
             format_name: wic_format_label(path),
             color_space: "sRGB".to_string(),
@@ -1264,6 +1554,7 @@ pub fn decode_bytes(
             has_alpha,
             is_raw: false,
             is_raw_demosaiced: false,
+            is_progressive_preview: false,
             file_size_bytes,
             format_name,
             color_space,
@@ -1463,5 +1754,43 @@ mod tests {
                 assert!(demosaiced.meta.natural_width > 1000 && demosaiced.meta.natural_height > 1000);
             }
         }
+    }
+
+    #[test]
+    fn cr3_progressive_scrub_emits_fast_prvw_and_cancels_cleanly() {
+        let p = Path::new("test_assets/1L3A0076.CR3");
+        if !p.exists() {
+            return;
+        }
+        let t0 = Instant::now();
+        let mut saw_prog = None;
+        let full = decode_file_progressive(
+            p,
+            DecodeMode::FastPreview,
+            |img| {
+                println!(
+                    "[CR3 Progressive PRVW] tex={}x{} nat={}x{} in {:?}",
+                    img.meta.texture_width,
+                    img.meta.texture_height,
+                    img.meta.natural_width,
+                    img.meta.natural_height,
+                    t0.elapsed()
+                );
+                saw_prog = Some(img);
+            },
+            || false, // Simulate rapid scrub cancelling the full decode!
+        );
+        assert!(full.is_none(), "should skip full PreviewBig decode when scrubbed past");
+        let prvw = saw_prog.expect("should emit progressive 1620x1080 PRVW");
+        assert!(prvw.meta.is_progressive_preview);
+        assert_eq!((prvw.meta.texture_width, prvw.meta.texture_height), (1620, 1080));
+        assert_eq!((prvw.meta.natural_width, prvw.meta.natural_height), (6960, 4640));
+        println!("[CR3 Fast EXIF] {:?}", prvw.meta.exif_details);
+        assert!(prvw.meta.exif_details.camera.is_some(), "CMT1 camera expected");
+        assert!(prvw.meta.exif_details.shutter.is_some(), "CMT2 shutter expected");
+        assert!(prvw.meta.exif_details.aperture.is_some(), "CMT2 aperture expected");
+        assert!(prvw.meta.exif_details.iso.is_some(), "CMT2 ISO expected");
+        assert!(prvw.meta.exif_details.focal_length.is_some(), "CMT2 focal length expected");
+        assert!(prvw.meta.date_label.is_some(), "CR3 date expected");
     }
 }

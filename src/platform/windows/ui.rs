@@ -462,6 +462,7 @@ pub fn settings_tooltip(hit: &SettingsHit) -> Option<&'static str> {
         SettingsHit::ToggleAutoAdvance => Some("Automatically step to the next image after rating or flagging"),
         SettingsHit::SetDoubleClick(DoubleClickAction::ToggleFullscreen) => Some("Double-clicking the image toggles borderless fullscreen"),
         SettingsHit::SetDoubleClick(DoubleClickAction::ToggleZoomFit100) => Some("Double-clicking the image toggles Fit ↔ 100%"),
+        SettingsHit::SetDoubleClick(DoubleClickAction::None) => Some("Disable double-click action on the image"),
         SettingsHit::SetWheelBehavior(WheelBehavior::Zoom) => Some("Scroll wheel zooms the image"),
         SettingsHit::SetWheelBehavior(WheelBehavior::Navigate) => Some("Scroll wheel steps Prev/Next (Ctrl+Wheel always zooms)"),
         SettingsHit::SetSlideshowInterval(_) => Some("Interval between slideshow images (press S to start/stop)"),
@@ -686,10 +687,11 @@ pub fn compute_settings_layout(
             }
             y += 10.0;
             // Double-click canvas selector
-            let dbl_w = 148.0;
+            let dbl_w = 128.0;
             for (i, action) in [
                 DoubleClickAction::ToggleFullscreen,
                 DoubleClickAction::ToggleZoomFit100,
+                DoubleClickAction::None,
             ]
             .into_iter()
             .enumerate()

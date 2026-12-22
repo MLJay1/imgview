@@ -1,11 +1,12 @@
 use crate::core::cache::{
-    CacheKey, DecodeEvent, DecodeScheduler, DecodedRamCache, DEFAULT_RAM_CACHE_BYTES,
+    CacheKey, DecodeEvent, DecodeScheduler, DecodedRamCache, PrefetchRequest,
+    DEFAULT_RAM_CACHE_BYTES,
 };
 use crate::core::canvas::{CanvasCamera, ViewTransform, ViewportRect};
 use crate::core::config::{Action, AppConfig, DoubleClickAction, KeyChord, TitlebarField, WheelBehavior};
 use crate::core::decode::{
-    decode_animation, decode_file, is_raw_extension, DecodedAnimation, DecodeMode, DecodedImage,
-    ImageMeta,
+    decode_animation, decode_file, is_cr3_extension, is_raw_extension, DecodedAnimation, DecodeMode,
+    DecodedImage, ImageMeta,
 };
 use crate::core::folder::{FolderIndex, GalleryFilter};
 use crate::core::histogram::{compute_histogram, HistogramData};
@@ -46,7 +47,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
+use windows::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMWINDOWATTRIBUTE, DWMWA_USE_IMMERSIVE_DARK_MODE,
+};
 use windows::Win32::Graphics::Gdi::{
     ClientToScreen, GetMonitorInfoW, InvalidateRect, MonitorFromRect, MonitorFromWindow,
     ScreenToClient, ValidateRect, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL,
@@ -87,11 +90,14 @@ const TIMER_TOAST_EXPIRE: usize = 2;
 const TIMER_TOOLTIP_SHOW: usize = 3;
 const TIMER_ANIM_FRAME: usize = 4;
 const TIMER_SLIDESHOW: usize = 5;
+const TIMER_PREFETCH_PROMOTE: usize = 6;
 const SETTLE_HQ_DELAY_MS: u32 = 80;
+const PREFETCH_PROMOTE_DELAY_MS: u32 = 100;
+const RAPID_SCRUB_WINDOW_MS: u64 = 180;
 const TOAST_DURATION_MS: u32 = 2450;
 const TOOLTIP_DELAY_MS: u32 = 450;
 const TITLEBAR_THROTTLE_MS: u64 = 50;
-const PREFETCH_RADIUS: usize = 2;
+const PREFETCH_AHEAD: usize = 3;
 const MAX_UNDO_PER_IMAGE: usize = 64;
 
 struct FolderScanMsg {
@@ -141,6 +147,7 @@ pub fn start_early_decode(path: PathBuf) -> EarlyDecodeHandle {
                         key: CacheKey::new(path_bg, DecodeMode::FastPreview),
                         generation: gen_id,
                         is_target: true,
+                        is_progressive: false,
                         result,
                     },
                 );
@@ -331,6 +338,10 @@ struct WindowState {
     raw_demosaic_toggled: HashSet<PathBuf>,
     /// True while an async `D` RAW demosaic is actively running for the current image.
     demosaicing_current: bool,
+    /// Last folder navigation direction (`+1` forward, `-1` backward) for directional prefetching.
+    last_nav_dir: i8,
+    /// Timestamp of the last `open_path` switch (used to detect rapid arrow-key scrubbing).
+    last_open_time: Instant,
     decode_generation: u64,
     loading_initial: bool,
     status_hint: Option<String>,
@@ -691,32 +702,71 @@ impl WindowState {
         );
     }
 
-    fn schedule_neighbor_prefetch(&mut self) {
-        let neighbors = self
-            .folder_index
-            .prefetch_neighbors(PREFETCH_RADIUS, self.config.gallery_overflow);
+    fn schedule_neighbor_prefetch(&mut self, promote_next_to_vram: bool, rapid_scrub: bool) {
+        let neighbors = self.folder_index.prefetch_neighbors_directional(
+            PREFETCH_AHEAD,
+            self.last_nav_dir,
+            self.config.gallery_overflow,
+        );
         let mut to_decode = Vec::new();
+        let mut promoted = false;
         for (idx, path) in neighbors.into_iter().enumerate() {
             let mode = self.decode_mode_for(&path);
-            let key = CacheKey::new(path, mode);
-            if idx < 2 && !self.renderer.has_vram_cached(&key) {
+            let key = CacheKey::new(path.clone(), mode);
+            let want_compact_cr3 = mode == DecodeMode::FastPreview
+                && is_cr3_extension(&path)
+                && (rapid_scrub || idx > 0);
+
+            if promote_next_to_vram
+                && !promoted
+                && idx == 0
+                && !self.renderer.has_vram_cached(&key)
+                && self.ram_cache.contains_full(&key)
+            {
                 if let Some(decoded) = self.ram_cache.take(&key) {
-                    let _ = self.renderer.upload_and_cache(
-                        key.clone(),
-                        decoded.meta.clone(),
-                        &decoded.bgra,
-                        false,
-                    );
+                    let cached_in_vram = self
+                        .renderer
+                        .upload_and_cache(
+                            key.clone(),
+                            decoded.meta.clone(),
+                            &decoded.bgra,
+                            false,
+                        )
+                        .unwrap_or(false);
+                    if cached_in_vram {
+                        promoted = true;
+                    } else {
+                        let pinned = self.current_cache_key();
+                        self.ram_cache.insert(key, decoded, pinned.as_ref());
+                    }
                     continue;
                 }
             }
-            if !self.renderer.has_vram_cached(&key) && !self.ram_cache.contains(&key) {
-                to_decode.push(key);
+
+            if self.renderer.has_vram_cached(&key) || self.ram_cache.contains_full(&key) {
+                continue;
             }
+            if want_compact_cr3 && self.ram_cache.contains(&key) {
+                continue;
+            }
+            to_decode.push(PrefetchRequest {
+                key,
+                compact_cr3: want_compact_cr3,
+            });
         }
         if !to_decode.is_empty() {
             self.scheduler
                 .schedule_prefetch(to_decode, self.decode_generation);
+        }
+        if !promote_next_to_vram {
+            unsafe {
+                let _ = SetTimer(
+                    Some(self.hwnd),
+                    TIMER_PREFETCH_PROMOTE,
+                    PREFETCH_PROMOTE_DELAY_MS,
+                    None,
+                );
+            }
         }
     }
 
@@ -728,9 +778,15 @@ impl WindowState {
 
     /// Switches to `path` using the fastest available tier:
     /// 1. **VRAM GPU Cache HIT** (`< 0.5 ms` — zero decode, zero upload!)
-    /// 2. **RAM Decoded Cache HIT** (`~3–10 ms` — zero disk/decode, direct GPU upload!)
-    /// 3. **Dedicated Priority-0 Worker** (async decode, never blocked behind prefetches!)
+    /// 2. **RAM Decoded Cache HIT** (`< 0.5 ms` for compact CR3 `PRVW`, `~3–10 ms` for full!)
+    /// 3. **Dedicated Interactive Worker** (Lane 0a fast / Lane 0b demosaic, never blocked behind prefetches!)
     fn open_path(&mut self, path: PathBuf, preserve_camera_for_same_path: bool) -> String {
+        let now = Instant::now();
+        let rapid_scrub = !preserve_camera_for_same_path
+            && now.duration_since(self.last_open_time)
+                < Duration::from_millis(RAPID_SCRUB_WINDOW_MS);
+        self.last_open_time = now;
+
         self.decode_generation = self.decode_generation.wrapping_add(1);
         let generation = self.decode_generation;
         self.scheduler.set_generation(generation);
@@ -763,24 +819,47 @@ impl WindowState {
             if is_anim_candidate(&path) {
                 spawn_anim_decode(self.hwnd, Arc::clone(&self.alive), path, generation);
             }
-            self.schedule_neighbor_prefetch();
+            // Do not synchronously upload neighbor textures inside open_path (avoids stalling WM_PAINT).
+            self.schedule_neighbor_prefetch(false, rapid_scrub);
             self.invalidate();
             self.last_titlebar_update = Instant::now();
             self.titlebar_dirty = false;
             return self.format_current_title();
         }
 
-        // Tier 2: RAM cache hit -> promote to VRAM and drop from RAM (no double-caching!).
+        // Tier 2: RAM cache hit (either full-res or compact 7 MB CR3 `PRVW`!)
         if let Some(decoded) = self.ram_cache.take(&key) {
             self.demosaicing_current = false;
+            if decoded.meta.is_progressive_preview {
+                // Instant <0.5 ms display from compact 1620×1080 PRVW without touching VRAM cache.
+                let title = self.finish_progressive_preview(key.clone(), decoded, prev_effective_w);
+                if !rapid_scrub {
+                    self.scheduler.request_target_full(key, generation);
+                }
+                self.schedule_neighbor_prefetch(false, rapid_scrub);
+                return title;
+            }
             let title = self.finish_target_decoded(key, Ok(decoded), prev_effective_w);
-            self.schedule_neighbor_prefetch();
+            self.schedule_neighbor_prefetch(false, rapid_scrub);
             return title;
         }
 
-        // Tier 3: Async Priority-0 decode on dedicated interactive lane
-        if preserve_camera_for_same_path && mode == DecodeMode::RawDemosaic {
+        // Tier 3: Async interactive decode. Pause new background prefetch work until the active
+        // target arrives so interactive scrubbing gets 100% of disk and CPU bandwidth!
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_PREFETCH_PROMOTE);
+        }
+        self.scheduler.clear_prefetch();
+        if mode == DecodeMode::RawDemosaic {
             self.demosaicing_current = true;
+            if !preserve_camera_for_same_path {
+                self.status_hint = Some(format!(
+                    "Demosaicing {}...",
+                    path.file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| path.display().to_string())
+                ));
+            }
         } else {
             self.demosaicing_current = false;
             self.status_hint = Some(format!(
@@ -791,7 +870,6 @@ impl WindowState {
             ));
         }
         self.scheduler.request_target(key, generation);
-        self.schedule_neighbor_prefetch();
         self.invalidate();
         self.format_current_title()
     }
@@ -816,6 +894,53 @@ impl WindowState {
         }
     }
 
+    fn finish_progressive_preview(
+        &mut self,
+        key: CacheKey,
+        decoded: Arc<DecodedImage>,
+        prev_effective_w: Option<u32>,
+    ) -> String {
+        self.loading_initial = false;
+        self.demosaicing_current = false;
+        if self
+            .renderer
+            .upload_progressive_frame(
+                decoded.meta.texture_width,
+                decoded.meta.texture_height,
+                &decoded.bgra,
+                decoded.meta.has_alpha,
+            )
+            .is_ok()
+        {
+            if !self.renderer.has_thumbnail(&key.path) {
+                let thumb = thumbnail_from_decoded(
+                    &key.path,
+                    &decoded,
+                    self.thumb_scheduler.max_dim(),
+                );
+                let _ = self.renderer.upload_thumbnail(&thumb);
+            }
+            self.current_path = Some(key.path.clone());
+            self.current_meta = Some(decoded.meta.clone());
+            self.status_hint = None;
+            if self.info_hud_visible {
+                self.cached_histogram = Some((
+                    key.path,
+                    compute_histogram(
+                        &decoded.bgra,
+                        decoded.meta.texture_width,
+                        decoded.meta.texture_height,
+                    ),
+                ));
+            }
+            self.apply_camera_after_switch(prev_effective_w);
+        }
+        self.last_titlebar_update = Instant::now();
+        self.titlebar_dirty = false;
+        self.invalidate();
+        self.format_current_title()
+    }
+
     fn finish_target_decoded(
         &mut self,
         key: CacheKey,
@@ -833,7 +958,7 @@ impl WindowState {
                     true,
                 );
                 match upload_res {
-                    Ok(()) => {
+                    Ok(_) => {
                         if !self.renderer.has_thumbnail(&key.path) {
                             let thumb = thumbnail_from_decoded(
                                 &key.path,
@@ -845,10 +970,6 @@ impl WindowState {
                         self.current_path = Some(key.path.clone());
                         self.current_meta = Some(decoded.meta.clone());
                         self.status_hint = None;
-                        if decoded.meta.is_raw_demosaiced {
-                            let pinned = self.current_cache_key();
-                            self.ram_cache.insert(key.clone(), decoded.clone(), pinned.as_ref());
-                        }
                         if self.info_hud_visible {
                             self.cached_histogram = Some((
                                 key.path.clone(),
@@ -891,53 +1012,128 @@ impl WindowState {
     }
 
     fn handle_decode_event(&mut self, event: DecodeEvent) -> Option<String> {
-        if event.is_target {
-            if event.generation != self.decode_generation {
+        let wanted_key = self.current_cache_key();
+        let is_currently_displayed = self.renderer.current_key() == Some(&event.key);
+        let is_current_wanted = wanted_key.as_ref() == Some(&event.key) && !is_currently_displayed;
+
+        // Progressive / compact CR3 PRVW frame (either from Lane 0a or Lane 1 compact prefetch).
+        if event.is_progressive {
+            if let Ok(decoded) = event.result {
+                if is_current_wanted
+                    && (event.is_target && event.generation == self.decode_generation
+                        || (!event.is_target
+                            && !self
+                                .current_meta
+                                .as_ref()
+                                .is_some_and(|m| m.is_progressive_preview)))
+                {
+                    let key_clone = event.key.clone();
+                    let title = self.finish_progressive_preview(event.key, decoded, None);
+                    let rapid = self.last_open_time.elapsed()
+                        < Duration::from_millis(RAPID_SCRUB_WINDOW_MS);
+                    if !event.is_target && !rapid {
+                        self.scheduler
+                            .request_target_full(key_clone, self.decode_generation);
+                    }
+                    // Keep lightweight 7 MB CR3 PRVW prefetch flowing ahead during rapid scrubbing!
+                    self.schedule_neighbor_prefetch(false, true);
+                    return Some(title);
+                }
+                // Background compact PRVW prefetch: keep in lightweight RAM cache (~7 MB each),
+                // NEVER upload compact previews to VRAM cache.
+                let neighbors = self.folder_index.prefetch_neighbors_directional(
+                    PREFETCH_AHEAD,
+                    self.last_nav_dir,
+                    self.config.gallery_overflow,
+                );
+                if neighbors.contains(&event.key.path) && !self.renderer.has_vram_cached(&event.key) {
+                    if !self.renderer.has_thumbnail(&event.key.path) {
+                        let thumb = thumbnail_from_decoded(
+                            &event.key.path,
+                            &decoded,
+                            self.thumb_scheduler.max_dim(),
+                        );
+                        let _ = self.renderer.upload_thumbnail(&thumb);
+                    }
+                    let pinned = self.current_cache_key();
+                    self.ram_cache.insert(event.key, decoded, pinned.as_ref());
+                }
+            }
+            return None;
+        }
+
+        // If this completed decode matches the exact (path, mode) the user is currently waiting
+        // for, display it IMMEDIATELY — whether it came from Lane 0a, Lane 0b (even an earlier
+        // generation when rapidly swapping A <-> B!), or a Lane 1 prefetch worker!
+        if is_current_wanted {
+            if !event.is_target && event.result.is_err() {
                 return None;
             }
-            let same_path_toggle = self.current_path.as_ref() == Some(&event.key.path)
-                && self.current_meta.is_some();
-            let prev_w = if same_path_toggle {
+            let same_displayed_path = self
+                .renderer
+                .current_key()
+                .is_some_and(|k| k.path == event.key.path)
+                || (self.current_path.as_ref() == Some(&event.key.path)
+                    && self
+                        .current_meta
+                        .as_ref()
+                        .is_some_and(|m| m.is_progressive_preview));
+            let prev_w = if same_displayed_path {
                 self.effective_texture_size().map(|(w, _)| w)
             } else {
                 None
             };
             let title = self.finish_target_decoded(event.key, event.result, prev_w);
-            self.schedule_neighbor_prefetch();
-            Some(title)
-        } else {
-            if let Ok(decoded) = event.result {
-                if !self.renderer.has_thumbnail(&event.key.path) {
-                    let thumb = thumbnail_from_decoded(
-                        &event.key.path,
-                        &decoded,
-                        self.thumb_scheduler.max_dim(),
-                    );
-                    let _ = self.renderer.upload_thumbnail(&thumb);
-                }
-                let immediate_neighbors = self
-                    .folder_index
-                    .prefetch_neighbors(1, self.config.gallery_overflow);
-                let is_immediate = immediate_neighbors.contains(&event.key.path);
-                let mut uploaded_to_vram = false;
-                if is_immediate && !self.renderer.has_vram_cached(&event.key) {
-                    uploaded_to_vram = self
-                        .renderer
-                        .upload_and_cache(
-                            event.key.clone(),
-                            decoded.meta.clone(),
-                            &decoded.bgra,
-                            false,
-                        )
-                        .is_ok();
-                }
-                if !uploaded_to_vram {
-                    let pinned = self.current_cache_key();
-                    self.ram_cache.insert(event.key, decoded, pinned.as_ref());
-                }
-            }
-            None
+            let rapid =
+                self.last_open_time.elapsed() < Duration::from_millis(RAPID_SCRUB_WINDOW_MS);
+            self.schedule_neighbor_prefetch(false, rapid);
+            return Some(title);
         }
+
+        // Background prefetch or completed earlier-generation full decode: cache without disturbing screen.
+        if let Ok(decoded) = event.result {
+            if !self.renderer.has_thumbnail(&event.key.path) {
+                let thumb = thumbnail_from_decoded(
+                    &event.key.path,
+                    &decoded,
+                    self.thumb_scheduler.max_dim(),
+                );
+                let _ = self.renderer.upload_thumbnail(&thumb);
+            }
+            let neighbors = self.folder_index.prefetch_neighbors_directional(
+                PREFETCH_AHEAD,
+                self.last_nav_dir,
+                self.config.gallery_overflow,
+            );
+            let is_companion_of_current = self.current_path.as_ref() == Some(&event.key.path);
+            let is_next_in_direction = neighbors.first() == Some(&event.key.path);
+            let is_neighbor = is_next_in_direction || neighbors.contains(&event.key.path);
+            let is_expensive_demosaic = event.key.mode == DecodeMode::RawDemosaic;
+
+            if !is_companion_of_current && !is_neighbor && !is_expensive_demosaic {
+                return None;
+            }
+
+            let mut uploaded_to_vram = false;
+            if (is_next_in_direction || is_companion_of_current || is_expensive_demosaic)
+                && !self.renderer.has_vram_cached(&event.key)
+            {
+                uploaded_to_vram = self
+                    .renderer
+                    .upload_and_cache(
+                        event.key.clone(),
+                        decoded.meta.clone(),
+                        &decoded.bgra,
+                        false,
+                    )
+                    .unwrap_or(false);
+            }
+            if !uploaded_to_vram {
+                let pinned = self.current_cache_key();
+                self.ram_cache.insert(event.key, decoded, pinned.as_ref());
+            }
+        }
+        None
     }
 
     fn apply_metadata_edit(
@@ -977,6 +1173,7 @@ impl WindowState {
         if self.config.auto_advance_on_rate
             && let Some(next_path) = self.folder_index.step(1, self.config.gallery_overflow)
         {
+            self.last_nav_dir = 1;
             return DeferredOp::SetTitle(self.open_path(next_path, false));
         }
         self.invalidate();
@@ -1148,7 +1345,7 @@ impl WindowState {
             SettingsHit::ToggleGalleryOverflow => {
                 self.config.gallery_overflow = !self.config.gallery_overflow;
                 self.save_config();
-                self.schedule_neighbor_prefetch();
+                self.schedule_neighbor_prefetch(false, false);
                 self.invalidate();
                 DeferredOp::None
             }
@@ -1303,6 +1500,7 @@ impl WindowState {
         match action {
             Action::NextImage => {
                 if let Some(next_path) = self.folder_index.step(1, self.config.gallery_overflow) {
+                    self.last_nav_dir = 1;
                     let title = self.open_path(next_path, false);
                     return DeferredOp::SetTitle(title);
                 }
@@ -1310,6 +1508,7 @@ impl WindowState {
             }
             Action::PrevImage => {
                 if let Some(prev_path) = self.folder_index.step(-1, self.config.gallery_overflow) {
+                    self.last_nav_dir = -1;
                     let title = self.open_path(prev_path, false);
                     return DeferredOp::SetTitle(title);
                 }
@@ -1317,6 +1516,7 @@ impl WindowState {
             }
             Action::FirstImage => {
                 if let Some(p) = self.folder_index.jump_to(0) {
+                    self.last_nav_dir = 1;
                     return DeferredOp::SetTitle(self.open_path(p, false));
                 }
                 DeferredOp::None
@@ -1324,18 +1524,21 @@ impl WindowState {
             Action::LastImage => {
                 let last = self.folder_index.items.len().saturating_sub(1);
                 if let Some(p) = self.folder_index.jump_to(last) {
+                    self.last_nav_dir = -1;
                     return DeferredOp::SetTitle(self.open_path(p, false));
                 }
                 DeferredOp::None
             }
             Action::StepBackBatch => {
                 if let Some(p) = self.folder_index.step(-10, self.config.gallery_overflow) {
+                    self.last_nav_dir = -1;
                     return DeferredOp::SetTitle(self.open_path(p, false));
                 }
                 DeferredOp::None
             }
             Action::StepForwardBatch => {
                 if let Some(p) = self.folder_index.step(10, self.config.gallery_overflow) {
+                    self.last_nav_dir = 1;
                     return DeferredOp::SetTitle(self.open_path(p, false));
                 }
                 DeferredOp::None
@@ -1687,12 +1890,22 @@ pub fn run(config: AppConfig, early_decode: Option<EarlyDecodeHandle>) -> window
         )?;
 
         let dark_mode: i32 = 1;
-        let _ = DwmSetWindowAttribute(
+        if DwmSetWindowAttribute(
             hwnd,
             DWMWA_USE_IMMERSIVE_DARK_MODE,
             &dark_mode as *const i32 as *const _,
             std::mem::size_of::<i32>() as u32,
-        );
+        )
+        .is_err()
+        {
+            // Fallback attribute ID for Windows 10 1809–1909 (builds 17763–18363).
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWINDOWATTRIBUTE(19),
+                &dark_mode as *const i32 as *const _,
+                std::mem::size_of::<i32>() as u32,
+            );
+        }
         DragAcceptFiles(hwnd, true);
 
         let dpi = GetDpiForWindow(hwnd).max(96) as f32;
@@ -1754,6 +1967,8 @@ pub fn run(config: AppConfig, early_decode: Option<EarlyDecodeHandle>) -> window
             user_transforms: HashMap::new(),
             raw_demosaic_toggled: HashSet::new(),
             demosaicing_current: false,
+            last_nav_dir: 1,
+            last_open_time: Instant::now() - Duration::from_secs(10),
             decode_generation: 1,
             loading_initial: early_decode.is_some(),
             status_hint: None,
@@ -2066,7 +2281,7 @@ unsafe extern "system" fn wnd_proc(
                     state.refit_if_needed();
                 }
                 state.sync_gallery_to_active();
-                state.schedule_neighbor_prefetch();
+                state.schedule_neighbor_prefetch(false, false);
                 state.invalidate();
                 DeferredOp::SetTitle(state.format_current_title())
             } else {
@@ -2155,6 +2370,7 @@ unsafe extern "system" fn wnd_proc(
             } else if wparam.0 == TIMER_SLIDESHOW {
                 if state.slideshow_active && !unsafe { IsIconic(hwnd).as_bool() } {
                     if let Some(next_path) = state.folder_index.step(1, true) {
+                        state.last_nav_dir = 1;
                         let title = state.open_path(next_path, false);
                         (Some(LRESULT(0)), DeferredOp::SetTitle(title))
                     } else {
@@ -2163,6 +2379,29 @@ unsafe extern "system" fn wnd_proc(
                 } else {
                     (Some(LRESULT(0)), DeferredOp::None)
                 }
+            } else if wparam.0 == TIMER_PREFETCH_PROMOTE {
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), TIMER_PREFETCH_PROMOTE);
+                }
+                if !unsafe { IsIconic(hwnd).as_bool() } {
+                    // If rapid scrubbing landed on a compact 1620×1080 CR3 PRVW, upgrade it to
+                    // full 6960×4640 now that the user paused!
+                    if state
+                        .current_meta
+                        .as_ref()
+                        .is_some_and(|m| m.is_progressive_preview)
+                        && let Some(key) = state.current_cache_key()
+                    {
+                        state
+                            .scheduler
+                            .request_target_full(key, state.decode_generation);
+                    }
+                    state.schedule_neighbor_prefetch(true, false);
+                    if state.renderer.needs_gpu_trim() {
+                        state.renderer.trim_gpu_memory();
+                    }
+                }
+                (Some(LRESULT(0)), DeferredOp::None)
             } else {
                 (None, DeferredOp::None)
             }
@@ -2263,6 +2502,7 @@ unsafe extern "system" fn wnd_proc(
                             state.handle_action(Action::ZoomFit)
                         }
                     }
+                    DoubleClickAction::None => DeferredOp::None,
                 };
                 (Some(LRESULT(0)), op)
             } else {
@@ -2502,6 +2742,9 @@ unsafe extern "system" fn wnd_proc(
                         ..
                     } => {
                         if let Some(path) = state.folder_index.items.get(idx).cloned() {
+                            if let Some(prev) = state.folder_index.current_index {
+                                state.last_nav_dir = if idx < prev { -1 } else { 1 };
+                            }
                             DeferredOp::ReleaseMouseAndSetTitle(state.open_path(path, false))
                         } else {
                             DeferredOp::ReleaseMouse
@@ -2795,18 +3038,34 @@ unsafe extern "system" fn wnd_proc(
             let rc = wp.rcNormalPosition;
             let w = (rc.right - rc.left).max(320) as u32;
             let h = (rc.bottom - rc.top).max(240) as u32;
+            let maximized = wp.showCmd == SW_SHOWMAXIMIZED.0 as u32;
             state.config.window_x = Some(rc.left);
             state.config.window_y = Some(rc.top);
             state.config.window_width = w;
             state.config.window_height = h;
-            state.config.window_maximized = wp.showCmd == SW_SHOWMAXIMIZED.0 as u32;
-            state.save_config();
+            state.config.window_maximized = maximized;
+            if let Some(path) = AppConfig::default_config_path() {
+                // Reload latest on-disk config before updating geometry so closing an older
+                // window never clobbers settings changed in another instance.
+                let mut latest = if path.is_file() {
+                    AppConfig::load_or_default(&path)
+                } else {
+                    state.config.clone()
+                };
+                latest.window_x = Some(rc.left);
+                latest.window_y = Some(rc.top);
+                latest.window_width = w;
+                latest.window_height = h;
+                latest.window_maximized = maximized;
+                let _ = latest.save_to_path(&path);
+            }
             unsafe {
                 let _ = KillTimer(Some(hwnd), TIMER_SETTLE_HQ);
                 let _ = KillTimer(Some(hwnd), TIMER_TOAST_EXPIRE);
                 let _ = KillTimer(Some(hwnd), TIMER_TOOLTIP_SHOW);
                 let _ = KillTimer(Some(hwnd), TIMER_ANIM_FRAME);
                 let _ = KillTimer(Some(hwnd), TIMER_SLIDESHOW);
+                let _ = KillTimer(Some(hwnd), TIMER_PREFETCH_PROMOTE);
                 PostQuitMessage(0);
             }
             (Some(LRESULT(0)), DeferredOp::None)
@@ -3148,7 +3407,14 @@ pub fn format_titlebar(
                 .and_then(|p| p.file_name())
                 .map(|n| n.to_string_lossy().into_owned()),
             TitlebarField::Index => folder_pos.map(|(i, n)| format!("{i}/{n} file(s)")),
-            TitlebarField::Zoom => meta.map(|_| format!("{:.2}%", zoom * 100.0)),
+            TitlebarField::Zoom => meta.map(|m| {
+                let scale = if m.natural_width > 0 && m.texture_width > 0 && m.texture_width != m.natural_width {
+                    f64::from(m.texture_width) / f64::from(m.natural_width)
+                } else {
+                    1.0
+                };
+                format!("{:.2}%", zoom * scale * 100.0)
+            }),
             TitlebarField::Dimensions => meta.map(|m| {
                 let (w, h) = transform.effective_dimensions(m.natural_width, m.natural_height);
                 format!("{}×{}", format_thousands(w), format_thousands(h))

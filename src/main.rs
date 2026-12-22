@@ -17,6 +17,15 @@ fn main() {
             let _ = platform::windows::register::unregister_default_app();
             return;
         }
+        if arg == "--migrate-config" {
+            if let Some(path) = AppConfig::default_config_path()
+                && let Err(err) = AppConfig::migrate_config_file(&path)
+            {
+                eprintln!("imgview config migration failed: {err}");
+                std::process::exit(1);
+            }
+            return;
+        }
     }
 
     let initial_path = first_arg.map(PathBuf::from);

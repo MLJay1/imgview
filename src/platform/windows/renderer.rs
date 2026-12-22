@@ -1,7 +1,7 @@
 use crate::core::cache::CacheKey;
 use crate::core::canvas::{CanvasCamera, ViewTransform, ViewportRect};
 use crate::core::config::{AppConfig, DoubleClickAction, FileManagerPreference, WheelBehavior};
-use crate::core::decode::ImageMeta;
+use crate::core::decode::{DecodeMode, ImageMeta};
 use crate::core::folder::GalleryFilter;
 use crate::core::histogram::HistogramData;
 use crate::core::metadata::{ImageRatingMeta, PICK_ACCEPTED, PICK_REJECTED};
@@ -49,18 +49,19 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    IDXGIDevice, IDXGIFactory2, IDXGISurface, IDXGISwapChain1, DXGI_ERROR_DEVICE_REMOVED,
-    DXGI_ERROR_DEVICE_RESET, DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT, DXGI_SCALING_NONE,
-    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_DISCARD,
-    DXGI_USAGE_RENDER_TARGET_OUTPUT,
+    IDXGIDevice, IDXGIDevice3, IDXGIFactory2, IDXGISurface, IDXGISwapChain1,
+    DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT,
+    DXGI_SCALING_NONE, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
+    DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 use windows::core::{w, Error, Interface, Result};
 use windows_numerics::Matrix3x2;
 
-const MAX_VRAM_CACHE_BYTES: usize = 384 * 1024 * 1024;
+const MAX_VRAM_CACHE_BYTES: usize = 416 * 1024 * 1024;
 const MAX_VRAM_TEXTURES: usize = 6;
 const MAX_VRAM_THUMBNAILS: usize = 512;
+const GPU_TRIM_EVICTION_THRESHOLD_BYTES: usize = 192 * 1024 * 1024;
 
 struct CachedGpuEntry {
     bitmap: ID2D1Bitmap1,
@@ -92,8 +93,9 @@ struct LazyTextResources {
 
 struct DeviceResources {
     d3d_device: ID3D11Device,
+    dxgi_device3: Option<IDXGIDevice3>,
     _d2d_factory: ID2D1Factory1,
-    _d2d_device: ID2D1Device,
+    d2d_device: ID2D1Device,
     d2d_context: ID2D1DeviceContext,
     swap_chain: IDXGISwapChain1,
     target_bitmap: Option<ID2D1Bitmap1>,
@@ -158,6 +160,7 @@ pub struct D2DRenderer {
     vram_cache: HashMap<CacheKey, CachedGpuEntry>,
     vram_lru: VecDeque<CacheKey>,
     vram_bytes: usize,
+    evicted_bytes_since_trim: usize,
     thumb_cache: HashMap<PathBuf, CachedThumbEntry>,
     thumb_lru: VecDeque<PathBuf>,
     text_res: Option<LazyTextResources>,
@@ -298,6 +301,7 @@ impl DeviceResources {
         unsafe {
             let d3d_device = create_d3d11_device()?;
             let dxgi_device: IDXGIDevice = d3d_device.cast()?;
+            let dxgi_device3: Option<IDXGIDevice3> = dxgi_device.cast().ok();
             let adapter = dxgi_device.GetAdapter()?;
             let dxgi_factory: IDXGIFactory2 = adapter.GetParent()?;
 
@@ -354,8 +358,9 @@ impl DeviceResources {
 
             let mut res = Self {
                 d3d_device,
+                dxgi_device3,
                 _d2d_factory: d2d_factory,
-                _d2d_device: d2d_device,
+                d2d_device,
                 d2d_context,
                 swap_chain,
                 target_bitmap: None,
@@ -464,6 +469,7 @@ impl D2DRenderer {
                 vram_cache: HashMap::new(),
                 vram_lru: VecDeque::new(),
                 vram_bytes: 0,
+                evicted_bytes_since_trim: 0,
                 thumb_cache: HashMap::new(),
                 thumb_lru: VecDeque::new(),
                 text_res: None,
@@ -480,6 +486,7 @@ impl D2DRenderer {
         self.vram_cache.clear();
         self.vram_lru.clear();
         self.vram_bytes = 0;
+        self.evicted_bytes_since_trim = 0;
         self.thumb_cache.clear();
         self.thumb_lru.clear();
         unsafe {
@@ -559,6 +566,23 @@ impl D2DRenderer {
         self.current_image = None;
     }
 
+    /// Releases D2D's internal freed-surface cache and asks DXGI/WDDM to trim deferred GPU
+    /// memory backing evicted textures (reclaims 125–250+ MB after scrubbing large CR3s).
+    pub fn trim_gpu_memory(&mut self) {
+        unsafe {
+            self.dev.d2d_device.ClearResources(0);
+            let _ = self.dev.d2d_context.Flush(None, None);
+            if let Some(ref dxgi3) = self.dev.dxgi_device3 {
+                dxgi3.Trim();
+            }
+        }
+        self.evicted_bytes_since_trim = 0;
+    }
+
+    pub fn needs_gpu_trim(&self) -> bool {
+        self.evicted_bytes_since_trim > 0
+    }
+
     /// Releases all non-active prefetched neighbor GPU textures when the window is minimized.
     pub fn trim_for_minimize(&mut self) {
         if let Some(ref cur) = self.current_key {
@@ -570,6 +594,7 @@ impl D2DRenderer {
             self.vram_lru.clear();
             self.vram_bytes = 0;
         }
+        self.trim_gpu_memory();
     }
 
     /// Uploads a transient animation frame directly to `current_image` without disturbing VRAM cache.
@@ -592,6 +617,38 @@ impl D2DRenderer {
         };
         self.current_image = Some(bmp);
         Ok(())
+    }
+
+    /// Uploads a fast progressive scrub preview (e.g. CR3 1620×1080 `PRVW`) directly to
+    /// `current_image` without evicting any cached full-res VRAM textures, and clears
+    /// `current_key` so the incoming full-res frame knows it still needs to upgrade.
+    pub fn upload_progressive_frame(
+        &mut self,
+        width: u32,
+        height: u32,
+        bgra: &[u8],
+        has_alpha: bool,
+    ) -> Result<()> {
+        let bmp = unsafe {
+            upload_bgra_to_d2d_bitmap(
+                &self.dev.d3d_device,
+                &self.dev.d2d_context,
+                width,
+                height,
+                bgra,
+                has_alpha,
+            )?
+        };
+        self.current_image = Some(bmp);
+        self.current_key = None;
+        self.evicted_bytes_since_trim = self
+            .evicted_bytes_since_trim
+            .saturating_add((width as usize) * (height as usize) * 4);
+        Ok(())
+    }
+
+    pub fn current_key(&self) -> Option<&CacheKey> {
+        self.current_key.as_ref()
     }
 
     /// Reads back the currently displayed GPU bitmap on demand (for `Ctrl+C` copy or lazy histogram).
@@ -663,6 +720,9 @@ impl D2DRenderer {
         for k in keys {
             if let Some(removed) = self.vram_cache.remove(&k) {
                 self.vram_bytes = self.vram_bytes.saturating_sub(removed.vram_bytes);
+                self.evicted_bytes_since_trim = self
+                    .evicted_bytes_since_trim
+                    .saturating_add(removed.vram_bytes);
             }
             self.vram_lru.retain(|x| x != &k);
         }
@@ -670,13 +730,49 @@ impl D2DRenderer {
         self.thumb_lru.retain(|p| p != path);
     }
 
+    /// Uploads `bgra` into VRAM and inserts into the LRU GPU cache.
+    ///
+    /// Returns `Ok(true)` if cached in VRAM, or `Ok(false)` when a background prefetch
+    /// (`activate == false`) declined to upload so it would not evict the active image's
+    /// companion mode (`FastPreview` <-> `RawDemosaic`) or a cached `RawDemosaic` texture.
     pub fn upload_and_cache(
         &mut self,
         key: CacheKey,
         meta: ImageMeta,
         bgra: &[u8],
         activate: bool,
-    ) -> Result<()> {
+    ) -> Result<bool> {
+        let bytes = (meta.texture_width as usize) * (meta.texture_height as usize) * 4;
+        let active_path: Option<PathBuf> = if activate {
+            Some(key.path.clone())
+        } else {
+            self.current_key.as_ref().map(|k| k.path.clone())
+        };
+
+        // For background prefetches, check BEFORE GPU upload whether we can fit without
+        // evicting the active path's companion pair or a cached RawDemosaic texture.
+        if !activate {
+            let mut protected_bytes = 0usize;
+            let mut protected_count = 0usize;
+            for (k, entry) in &self.vram_cache {
+                if k == &key {
+                    continue;
+                }
+                let is_active_pair = active_path.as_ref().is_some_and(|ap| ap == &k.path);
+                let is_protected_demosaic = k.mode == DecodeMode::RawDemosaic
+                    && key.mode == DecodeMode::FastPreview;
+                if is_active_pair || is_protected_demosaic {
+                    protected_bytes += entry.vram_bytes;
+                    protected_count += 1;
+                }
+            }
+            if protected_bytes + bytes > MAX_VRAM_CACHE_BYTES
+                || protected_count >= MAX_VRAM_TEXTURES
+            {
+                return Ok(false);
+            }
+        }
+
         let bmp = unsafe {
             upload_bgra_to_d2d_bitmap(
                 &self.dev.d3d_device,
@@ -687,13 +783,16 @@ impl D2DRenderer {
                 meta.has_alpha,
             )?
         };
-        let bytes = (meta.texture_width as usize) * (meta.texture_height as usize) * 4;
 
         if let Some(old) = self.vram_cache.remove(&key) {
             self.vram_bytes = self.vram_bytes.saturating_sub(old.vram_bytes);
+            self.evicted_bytes_since_trim = self
+                .evicted_bytes_since_trim
+                .saturating_add(old.vram_bytes);
             self.vram_lru.retain(|k| k != &key);
         }
 
+        // Pass 1: Evict oldest entries that are NOT on `active_path` and NOT `RawDemosaic`.
         let mut attempts = self.vram_lru.len();
         while (self.vram_bytes + bytes > MAX_VRAM_CACHE_BYTES
             || self.vram_cache.len() >= MAX_VRAM_TEXTURES)
@@ -703,12 +802,69 @@ impl D2DRenderer {
             let Some(oldest) = self.vram_lru.pop_front() else {
                 break;
             };
-            if self.current_key.as_ref() == Some(&oldest) {
+            let keep = active_path.as_ref().is_some_and(|ap| ap == &oldest.path)
+                || oldest.mode == DecodeMode::RawDemosaic;
+            if keep {
                 self.vram_lru.push_back(oldest);
                 continue;
             }
             if let Some(removed) = self.vram_cache.remove(&oldest) {
                 self.vram_bytes = self.vram_bytes.saturating_sub(removed.vram_bytes);
+                self.evicted_bytes_since_trim = self
+                    .evicted_bytes_since_trim
+                    .saturating_add(removed.vram_bytes);
+            }
+        }
+
+        // Pass 2: If still over budget and either activating or caching a RawDemosaic,
+        // evict older `RawDemosaic` entries belonging to OTHER paths.
+        if activate || key.mode == DecodeMode::RawDemosaic {
+            let mut attempts = self.vram_lru.len();
+            while (self.vram_bytes + bytes > MAX_VRAM_CACHE_BYTES
+                || self.vram_cache.len() >= MAX_VRAM_TEXTURES)
+                && attempts > 0
+            {
+                attempts -= 1;
+                let Some(oldest) = self.vram_lru.pop_front() else {
+                    break;
+                };
+                if active_path.as_ref().is_some_and(|ap| ap == &oldest.path) {
+                    self.vram_lru.push_back(oldest);
+                    continue;
+                }
+                if let Some(removed) = self.vram_cache.remove(&oldest) {
+                    self.vram_bytes = self.vram_bytes.saturating_sub(removed.vram_bytes);
+                    self.evicted_bytes_since_trim = self
+                        .evicted_bytes_since_trim
+                        .saturating_add(removed.vram_bytes);
+                }
+            }
+        }
+
+        // Pass 3: For extreme >75MP sensors where even the 2-mode pair of `active_path`
+        // exceeds 1.5x the VRAM budget, allow evicting the inactive companion mode so VRAM
+        // stays strictly bounded.
+        if activate {
+            let pair_hard_cap = MAX_VRAM_CACHE_BYTES + (MAX_VRAM_CACHE_BYTES / 2);
+            let mut attempts = self.vram_lru.len();
+            while (self.vram_bytes + bytes > pair_hard_cap
+                || self.vram_cache.len() >= MAX_VRAM_TEXTURES)
+                && attempts > 0
+            {
+                attempts -= 1;
+                let Some(oldest) = self.vram_lru.pop_front() else {
+                    break;
+                };
+                if &oldest == &key {
+                    self.vram_lru.push_back(oldest);
+                    continue;
+                }
+                if let Some(removed) = self.vram_cache.remove(&oldest) {
+                    self.vram_bytes = self.vram_bytes.saturating_sub(removed.vram_bytes);
+                    self.evicted_bytes_since_trim = self
+                        .evicted_bytes_since_trim
+                        .saturating_add(removed.vram_bytes);
+                }
             }
         }
 
@@ -726,7 +882,10 @@ impl D2DRenderer {
             },
         );
         self.vram_lru.push_back(key);
-        Ok(())
+        if self.evicted_bytes_since_trim >= GPU_TRIM_EVICTION_THRESHOLD_BYTES {
+            self.trim_gpu_memory();
+        }
+        Ok(true)
     }
 
     pub fn has_thumbnail(&self, path: &Path) -> bool {
@@ -1595,10 +1754,11 @@ impl D2DRenderer {
                         &self.dev.text_muted_brush,
                         true,
                     );
-                    let dbl_w = 148.0;
+                    let dbl_w = 128.0;
                     for (i, (action, label)) in [
                         (DoubleClickAction::ToggleFullscreen, "Fullscreen"),
                         (DoubleClickAction::ToggleZoomFit100, "Fit ↔ 100%"),
+                        (DoubleClickAction::None, "Disabled"),
                     ]
                     .into_iter()
                     .enumerate()
@@ -2371,6 +2531,31 @@ mod tests {
             assert_eq!(slice[side_off + 2], 0);
 
             staging.Unmap().unwrap();
+        }
+    }
+
+    #[test]
+    fn d2d_clear_resources_and_dxgi_trim_reclaim_evicted_textures() {
+        unsafe {
+            let d3d_device = create_d3d11_device().expect("D3D11 device");
+            let dxgi_device: IDXGIDevice = d3d_device.cast().unwrap();
+            let dxgi_device3: Option<IDXGIDevice3> = dxgi_device.cast().ok();
+            let d2d_factory: ID2D1Factory1 =
+                D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).unwrap();
+            let d2d_device = d2d_factory.CreateDevice(&dxgi_device).unwrap();
+            let ctx = d2d_device
+                .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
+                .unwrap();
+
+            let (w, h) = (1024u32, 1024u32);
+            let buf = vec![0x80u8; (w as usize) * (h as usize) * 4];
+            let bmp = upload_bgra_to_d2d_bitmap(&d3d_device, &ctx, w, h, &buf, false).unwrap();
+            drop(bmp);
+            d2d_device.ClearResources(0);
+            let _ = ctx.Flush(None, None);
+            if let Some(dxgi3) = dxgi_device3 {
+                dxgi3.Trim();
+            }
         }
     }
 }

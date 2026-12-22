@@ -1,6 +1,7 @@
 pub mod cache;
 pub mod canvas;
 pub mod config;
+pub mod cr3;
 pub mod decode;
 pub mod folder;
 pub mod histogram;

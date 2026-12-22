@@ -2,8 +2,28 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 
-/// Compiles `assets/imgview.ico` into a standard Win32 `.res` object (RT_ICON + RT_GROUP_ICON,
-/// resource ID 1) in pure Rust—zero external crates and zero dependency on `rc.exe` being on PATH.
+/// Compiles `assets/imgview.ico` (RT_ICON + RT_GROUP_ICON, resource ID 1) and the Windows 10/11
+/// application manifest (RT_MANIFEST, resource ID 1) into a standard Win32 `.res` object in pure
+/// Rust—zero external crates and zero dependency on `rc.exe` being on PATH.
+const APP_MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity version="1.0.0.0" processorArchitecture="*" name="imgview" type="win32"/>
+  <description>imgview image viewer</description>
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+    <application>
+      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
+    </application>
+  </compatibility>
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2, PerMonitor</dpiAwareness>
+      <longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>
+    </windowsSettings>
+  </application>
+</assembly>
+"#;
+
 fn main() {
     println!("cargo:rerun-if-changed=assets/imgview.ico");
 
@@ -11,19 +31,7 @@ fn main() {
         return;
     }
 
-    let ico_path = PathBuf::from("assets").join("imgview.ico");
-    let Ok(ico) = fs::read(&ico_path) else {
-        return;
-    };
-    if ico.len() < 6 {
-        return;
-    }
-    let count = u16::from_le_bytes([ico[4], ico[5]]) as usize;
-    if count == 0 || ico.len() < 6 + count * 16 {
-        return;
-    }
-
-    let mut res = Vec::with_capacity(ico.len() + 256);
+    let mut res = Vec::with_capacity(4096);
     // Standard 32-byte empty Win32 .res header record
     res.extend_from_slice(&[
         0x00, 0x00, 0x00, 0x00, // DataSize = 0
@@ -37,30 +45,47 @@ fn main() {
         0x00, 0x00, 0x00, 0x00, // Characteristics
     ]);
 
-    let mut grp = Vec::with_capacity(6 + count * 14);
-    grp.extend_from_slice(&0u16.to_le_bytes()); // reserved
-    grp.extend_from_slice(&1u16.to_le_bytes()); // type = icon
-    grp.extend_from_slice(&(count as u16).to_le_bytes());
+    // RT_MANIFEST = 24, CREATEPROCESS_MANIFEST_RESOURCE_ID = 1
+    push_res_record(&mut res, 24, 1, APP_MANIFEST.as_bytes());
 
-    for i in 0..count {
-        let entry = &ico[6 + i * 16..6 + (i + 1) * 16];
-        let bytes_in_res = u32::from_le_bytes([entry[8], entry[9], entry[10], entry[11]]) as usize;
-        let image_offset = u32::from_le_bytes([entry[12], entry[13], entry[14], entry[15]]) as usize;
-        if image_offset + bytes_in_res > ico.len() {
-            return;
+    let ico_path = PathBuf::from("assets").join("imgview.ico");
+    if let Ok(ico) = fs::read(&ico_path)
+        && ico.len() >= 6
+    {
+        let count = u16::from_le_bytes([ico[4], ico[5]]) as usize;
+        if count > 0 && ico.len() >= 6 + count * 16 {
+            let mut grp = Vec::with_capacity(6 + count * 14);
+            grp.extend_from_slice(&0u16.to_le_bytes()); // reserved
+            grp.extend_from_slice(&1u16.to_le_bytes()); // type = icon
+            grp.extend_from_slice(&(count as u16).to_le_bytes());
+
+            let mut valid = true;
+            for i in 0..count {
+                let entry = &ico[6 + i * 16..6 + (i + 1) * 16];
+                let bytes_in_res =
+                    u32::from_le_bytes([entry[8], entry[9], entry[10], entry[11]]) as usize;
+                let image_offset =
+                    u32::from_le_bytes([entry[12], entry[13], entry[14], entry[15]]) as usize;
+                if image_offset + bytes_in_res > ico.len() {
+                    valid = false;
+                    break;
+                }
+                let icon_id = (i + 1) as u16;
+                let data = &ico[image_offset..image_offset + bytes_in_res];
+                // RT_ICON = 3
+                push_res_record(&mut res, 3, icon_id, data);
+
+                // GRPICONDIRENTRY (14 bytes): first 12 bytes match ICONDIRENTRY + 2-byte resource ID
+                grp.extend_from_slice(&entry[0..12]);
+                grp.extend_from_slice(&icon_id.to_le_bytes());
+            }
+
+            if valid {
+                // RT_GROUP_ICON = 14, resource ID = 1 (primary application icon)
+                push_res_record(&mut res, 14, 1, &grp);
+            }
         }
-        let icon_id = (i + 1) as u16;
-        let data = &ico[image_offset..image_offset + bytes_in_res];
-        // RT_ICON = 3
-        push_res_record(&mut res, 3, icon_id, data);
-
-        // GRPICONDIRENTRY (14 bytes): first 12 bytes match ICONDIRENTRY + 2-byte resource ID
-        grp.extend_from_slice(&entry[0..12]);
-        grp.extend_from_slice(&icon_id.to_le_bytes());
     }
-
-    // RT_GROUP_ICON = 14, resource ID = 1 (primary application icon)
-    push_res_record(&mut res, 14, 1, &grp);
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR set"));
     let res_path = out_dir.join("imgview.res");

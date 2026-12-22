@@ -1,11 +1,16 @@
-use crate::core::decode::{decode_file_with_mode, DecodeMode, DecodedImage};
+use crate::core::decode::{
+    decode_file_progressive, decode_file_with_mode, try_decode_cr3_compact_preview, DecodeMode,
+    DecodedImage,
+};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
-/// Default RAM budget for decoded neighbor images (`256 MB`).
-pub const DEFAULT_RAM_CACHE_BYTES: usize = 256 * 1024 * 1024;
+/// Default RAM budget for decoded neighbor images (`160 MB` — holds 20+ compact 7 MB CR3
+/// `PRVW` scrub previews or 1–2 full 24–32 MP JPEGs without bloating process memory;
+/// cleared immediately on window minimize).
+pub const DEFAULT_RAM_CACHE_BYTES: usize = 160 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {
@@ -19,7 +24,15 @@ impl CacheKey {
     }
 }
 
-/// Bounded LRU RAM cache for decoded images.
+/// A neighbor prefetch job specifying whether Canon CR3 files should decode only their
+/// compact `1620×1080` `PRVW` (~7 MB, ~6 ms) instead of full `6960×4640` (~129 MB, ~85 ms).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrefetchRequest {
+    pub key: CacheKey,
+    pub compact_cr3: bool,
+}
+
+/// Bounded cost-aware LRU RAM cache for decoded images.
 pub struct DecodedRamCache {
     max_bytes: usize,
     total_bytes: usize,
@@ -63,20 +76,39 @@ impl DecodedRamCache {
         self.entries.contains_key(key)
     }
 
+    /// Returns true if `key` is cached at full resolution (not a compact progressive preview).
+    pub fn contains_full(&self, key: &CacheKey) -> bool {
+        self.entries
+            .get(key)
+            .is_some_and(|img| !img.meta.is_progressive_preview)
+    }
+
+    /// Inserts `img` while evicting least-recently-used entries to stay within budget.
+    /// Protects `pinned` (and its same-path companion mode) and prefers evicting cheap
+    /// `FastPreview` entries before expensive `RawDemosaic` entries. Never downgrades an
+    /// existing full-resolution entry to a compact progressive preview.
     pub fn insert(&mut self, key: CacheKey, img: Arc<DecodedImage>, pinned: Option<&CacheKey>) {
+        if img.meta.is_progressive_preview && self.contains_full(&key) {
+            return;
+        }
         let size = img.bgra.len();
         if let Some(old) = self.entries.remove(&key) {
             self.total_bytes = self.total_bytes.saturating_sub(old.bgra.len());
             self.lru.retain(|k| k != &key);
         }
-        // Evict least-recently-used entries until we fit within budget (skipping pinned key).
+
+        let is_protected = |k: &CacheKey| -> bool {
+            pinned.is_some_and(|p| p == k || p.path == k.path)
+        };
+
+        // Pass 1: Evict oldest unprotected `FastPreview` entries first (cheap to re-decode).
         let mut attempts = self.lru.len();
         while self.total_bytes + size > self.max_bytes && attempts > 0 {
             attempts -= 1;
             let Some(oldest) = self.lru.pop_front() else {
                 break;
             };
-            if pinned.is_some_and(|p| p == &oldest) {
+            if is_protected(&oldest) || oldest.mode == DecodeMode::RawDemosaic {
                 self.lru.push_back(oldest);
                 continue;
             }
@@ -84,6 +116,23 @@ impl DecodedRamCache {
                 self.total_bytes = self.total_bytes.saturating_sub(removed.bgra.len());
             }
         }
+
+        // Pass 2: If still over budget, evict oldest unprotected entries (including older `RawDemosaic`).
+        let mut attempts = self.lru.len();
+        while self.total_bytes + size > self.max_bytes && attempts > 0 {
+            attempts -= 1;
+            let Some(oldest) = self.lru.pop_front() else {
+                break;
+            };
+            if is_protected(&oldest) {
+                self.lru.push_back(oldest);
+                continue;
+            }
+            if let Some(removed) = self.entries.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.bgra.len());
+            }
+        }
+
         self.total_bytes += size;
         self.entries.insert(key.clone(), img);
         self.lru.push_back(key);
@@ -116,33 +165,60 @@ pub struct DecodeEvent {
     pub key: CacheKey,
     pub generation: u64,
     pub is_target: bool,
+    /// True for fast ephemeral progressive frames (e.g. CR3 1620×1080 `PRVW`) sent before
+    /// the full-resolution preview finishes decoding.
+    pub is_progressive: bool,
     pub result: Result<Arc<DecodedImage>, String>,
 }
 
 struct TargetJob {
     key: CacheKey,
     generation: u64,
+    /// When true, skips emitting a progressive `PRVW` first (e.g. upgrading a `PRVW` that
+    /// was already displayed from `ram_cache`).
+    skip_progressive: bool,
 }
 
 struct PrefetchJob {
     key: CacheKey,
+    compact_cr3: bool,
     generation: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct InFlightKey {
+    key: CacheKey,
+    compact: bool,
+}
+
 struct SchedulerInner {
-    pending_target: Option<TargetJob>,
+    pending_target_fast: Option<TargetJob>,
+    pending_target_demosaic: Option<TargetJob>,
     prefetch_queue: VecDeque<PrefetchJob>,
-    in_flight: HashSet<CacheKey>,
+    in_flight: HashSet<InFlightKey>,
+    demosaic_target_active: bool,
+    demosaic_prefetch_active: bool,
     shutdown: bool,
 }
 
-/// Two-lane priority decode scheduler:
-/// - **Lane 0 (1 dedicated interactive thread)**: exclusively decodes `Target` requests so pressing
-///   `Left`/`Right`/`D` NEVER waits behind background prefetch work!
-/// - **Lane 1 (2 bounded prefetch threads)**: asynchronously pre-decodes `N+1, N-1, N+2, N-2`,
-///   immediately dropping stale jobs when the user rapidly scrubs (`generation` check).
+struct SchedulerSync {
+    lock: Mutex<SchedulerInner>,
+    fast_cv: Condvar,
+    demosaic_cv: Condvar,
+    prefetch_cv: Condvar,
+}
+
+/// Three-lane priority decode scheduler with cross-lane `in_flight` deduplication:
+/// - **Lane 0a (1 dedicated fast interactive thread)**: decodes `FastPreview` targets with
+///   two-stage CR3 progressive scrub support — NEVER blocked behind a 1-second RAW demosaic!
+/// - **Lane 0b (1 dedicated demosaic interactive thread)**: decodes `RawDemosaic` targets
+///   without stalling fast preview scrubbing, and delivers completed decodes even across
+///   generation bumps so rapid A<->B swapping never wastes or restarts a finished demosaic!
+/// - **Lane 1 (2–3 bounded prefetch threads)**: asynchronously pre-decodes directional neighbors
+///   (compact 7 MB `PRVW` for deep/rapid-scrub CR3 neighbors, full for immediate next),
+///   while serializing background `RawDemosaic` prefetches so `rayon` is never oversubscribed.
 pub struct DecodeScheduler {
-    inner: Arc<(Mutex<SchedulerInner>, Condvar, Condvar)>,
+    sync: Arc<SchedulerSync>,
     current_generation: Arc<AtomicU64>,
     alive: Arc<AtomicBool>,
 }
@@ -152,69 +228,187 @@ impl DecodeScheduler {
     where
         F: Fn(DecodeEvent) + Send + Sync + 'static,
     {
-        let inner = Arc::new((
-            Mutex::new(SchedulerInner {
-                pending_target: None,
+        let sync = Arc::new(SchedulerSync {
+            lock: Mutex::new(SchedulerInner {
+                pending_target_fast: None,
+                pending_target_demosaic: None,
                 prefetch_queue: VecDeque::new(),
                 in_flight: HashSet::new(),
+                demosaic_target_active: false,
+                demosaic_prefetch_active: false,
                 shutdown: false,
             }),
-            Condvar::new(), // target_cv
-            Condvar::new(), // prefetch_cv
-        ));
+            fast_cv: Condvar::new(),
+            demosaic_cv: Condvar::new(),
+            prefetch_cv: Condvar::new(),
+        });
         let current_generation = Arc::new(AtomicU64::new(0));
         let alive = Arc::new(AtomicBool::new(true));
         let callback = Arc::new(on_complete);
 
-        // Lane 0: Dedicated Priority-0 Interactive Target Worker
+        // Lane 0a: Dedicated Interactive FastPreview Target Worker
         {
-            let inner_t = Arc::clone(&inner);
-            let gen_t = Arc::clone(&current_generation);
-            let alive_t = Arc::clone(&alive);
-            let cb_t = Arc::clone(&callback);
+            let sync_f = Arc::clone(&sync);
+            let gen_f = Arc::clone(&current_generation);
+            let alive_f = Arc::clone(&alive);
+            let cb_f = Arc::clone(&callback);
             std::thread::Builder::new()
-                .name("imgview-decode-target".into())
+                .name("imgview-decode-fast".into())
                 .spawn(move || {
                     loop {
                         let job = {
-                            let (lock, target_cv, _) = &*inner_t;
-                            let mut guard = lock.lock().unwrap();
+                            let mut guard = sync_f.lock.lock().unwrap();
                             loop {
                                 if guard.shutdown {
                                     return;
                                 }
-                                if let Some(j) = guard.pending_target.take() {
-                                    guard.in_flight.insert(j.key.clone());
+                                if let Some(j) = guard.pending_target_fast.take() {
+                                    let ifk = InFlightKey {
+                                        key: j.key.clone(),
+                                        compact: false,
+                                    };
+                                    if !guard.in_flight.insert(ifk) {
+                                        continue;
+                                    }
                                     break j;
                                 }
-                                guard = target_cv.wait(guard).unwrap();
+                                guard = sync_f.fast_cv.wait(guard).unwrap();
                             }
                         };
 
-                        let result = decode_file_with_mode(&job.key.path, job.key.mode).map(Arc::new);
+                        let full_opt = if job.skip_progressive {
+                            if job.generation != gen_f.load(Ordering::Acquire) {
+                                None
+                            } else {
+                                Some(decode_file_with_mode(&job.key.path, job.key.mode))
+                            }
+                        } else {
+                            let key_for_prog = job.key.clone();
+                            let gen_for_prog = job.generation;
+                            let alive_for_prog = Arc::clone(&alive_f);
+                            let gen_atomic_prog = Arc::clone(&gen_f);
+                            let cb_for_prog = Arc::clone(&cb_f);
+
+                            decode_file_progressive(
+                                &job.key.path,
+                                job.key.mode,
+                                move |prvw| {
+                                    if alive_for_prog.load(Ordering::Acquire)
+                                        && gen_for_prog == gen_atomic_prog.load(Ordering::Acquire)
+                                    {
+                                        cb_for_prog(DecodeEvent {
+                                            key: key_for_prog,
+                                            generation: gen_for_prog,
+                                            is_target: true,
+                                            is_progressive: true,
+                                            result: Ok(Arc::new(prvw)),
+                                        });
+                                    }
+                                },
+                                || {
+                                    alive_f.load(Ordering::Acquire)
+                                        && job.generation == gen_f.load(Ordering::Acquire)
+                                },
+                            )
+                        };
+
                         {
-                            let (lock, _, _) = &*inner_t;
-                            lock.lock().unwrap().in_flight.remove(&job.key);
-                        }
-                        if alive_t.load(Ordering::Acquire)
-                            && job.generation == gen_t.load(Ordering::Acquire)
-                        {
-                            cb_t(DecodeEvent {
-                                key: job.key,
-                                generation: job.generation,
-                                is_target: true,
-                                result,
+                            let mut guard = sync_f.lock.lock().unwrap();
+                            guard.in_flight.remove(&InFlightKey {
+                                key: job.key.clone(),
+                                compact: false,
                             });
+                        }
+
+                        if let Some(res) = full_opt
+                            && alive_f.load(Ordering::Acquire)
+                        {
+                            let result = res.map(Arc::new);
+                            let still_current = job.generation == gen_f.load(Ordering::Acquire);
+                            if still_current || result.is_ok() {
+                                cb_f(DecodeEvent {
+                                    key: job.key,
+                                    generation: job.generation,
+                                    is_target: still_current,
+                                    is_progressive: false,
+                                    result,
+                                });
+                            }
                         }
                     }
                 })
                 .ok();
         }
 
-        // Lane 1: Bounded Prefetch Workers (2 threads prevents oversubscribing jxl/rayon!)
-        let prefetch_threads = 2usize;
+        // Lane 0b: Dedicated Interactive RawDemosaic Target Worker
+        {
+            let sync_d = Arc::clone(&sync);
+            let gen_d = Arc::clone(&current_generation);
+            let alive_d = Arc::clone(&alive);
+            let cb_d = Arc::clone(&callback);
+            std::thread::Builder::new()
+                .name("imgview-decode-demosaic".into())
+                .spawn(move || {
+                    loop {
+                        let job = {
+                            let mut guard = sync_d.lock.lock().unwrap();
+                            loop {
+                                if guard.shutdown {
+                                    return;
+                                }
+                                if let Some(j) = guard.pending_target_demosaic.take() {
+                                    let ifk = InFlightKey {
+                                        key: j.key.clone(),
+                                        compact: false,
+                                    };
+                                    if !guard.in_flight.insert(ifk) {
+                                        continue;
+                                    }
+                                    guard.demosaic_target_active = true;
+                                    break j;
+                                }
+                                guard = sync_d.demosaic_cv.wait(guard).unwrap();
+                            }
+                        };
+
+                        let result = decode_file_with_mode(&job.key.path, job.key.mode).map(Arc::new);
+                        {
+                            let mut guard = sync_d.lock.lock().unwrap();
+                            guard.in_flight.remove(&InFlightKey {
+                                key: job.key.clone(),
+                                compact: false,
+                            });
+                            guard.demosaic_target_active = false;
+                            sync_d.prefetch_cv.notify_all();
+                        }
+
+                        if alive_d.load(Ordering::Acquire) {
+                            let still_current = job.generation == gen_d.load(Ordering::Acquire);
+                            // Always deliver successful demosaics even if generation bumped so
+                            // swapping A -> B -> A -> B never discards 1s of finished work!
+                            if still_current || result.is_ok() {
+                                cb_d(DecodeEvent {
+                                    key: job.key,
+                                    generation: job.generation,
+                                    is_target: still_current,
+                                    is_progressive: false,
+                                    result,
+                                });
+                            }
+                        }
+                    }
+                })
+                .ok();
+        }
+
+        // Lane 1: Bounded Prefetch Workers (3 threads on 6+ cores for parallel single-threaded
+        // JPEG/CR3 previews; background RawDemosaic jobs are serialized to <= 1 so rayon never
+        // oversubscribes).
+        let prefetch_threads = std::thread::available_parallelism()
+            .map(|n| if n.get() >= 6 { 3 } else { 2 })
+            .unwrap_or(2);
         for idx in 0..prefetch_threads {
-            let inner_p = Arc::clone(&inner);
+            let sync_p = Arc::clone(&sync);
             let gen_p = Arc::clone(&current_generation);
             let alive_p = Arc::clone(&alive);
             let cb_p = Arc::clone(&callback);
@@ -223,42 +417,97 @@ impl DecodeScheduler {
                 .spawn(move || {
                     loop {
                         let job = {
-                            let (lock, _, prefetch_cv) = &*inner_p;
-                            let mut guard = lock.lock().unwrap();
+                            let mut guard = sync_p.lock.lock().unwrap();
                             loop {
                                 if guard.shutdown {
                                     return;
                                 }
-                                if let Some(j) = guard.prefetch_queue.pop_front() {
-                                    if j.generation != gen_p.load(Ordering::Acquire) {
-                                        continue;
-                                    }
-                                    if !guard.in_flight.insert(j.key.clone()) {
-                                        continue;
+                                let cur_gen = gen_p.load(Ordering::Acquire);
+                                while guard
+                                    .prefetch_queue
+                                    .front()
+                                    .is_some_and(|j| j.generation != cur_gen)
+                                {
+                                    guard.prefetch_queue.pop_front();
+                                }
+
+                                let demosaic_busy =
+                                    guard.demosaic_target_active || guard.demosaic_prefetch_active;
+                                let picked_idx = guard.prefetch_queue.iter().position(|j| {
+                                    let full_ifk = InFlightKey {
+                                        key: j.key.clone(),
+                                        compact: false,
+                                    };
+                                    let self_ifk = InFlightKey {
+                                        key: j.key.clone(),
+                                        compact: j.compact_cr3,
+                                    };
+                                    j.generation == cur_gen
+                                        && !guard.in_flight.contains(&full_ifk)
+                                        && !guard.in_flight.contains(&self_ifk)
+                                        && (j.key.mode != DecodeMode::RawDemosaic || !demosaic_busy)
+                                });
+
+                                if let Some(pos) = picked_idx {
+                                    let j = guard.prefetch_queue.remove(pos).unwrap();
+                                    guard.in_flight.insert(InFlightKey {
+                                        key: j.key.clone(),
+                                        compact: j.compact_cr3,
+                                    });
+                                    if j.key.mode == DecodeMode::RawDemosaic {
+                                        guard.demosaic_prefetch_active = true;
                                     }
                                     break j;
                                 }
-                                guard = prefetch_cv.wait(guard).unwrap();
+                                guard = sync_p.prefetch_cv.wait(guard).unwrap();
                             }
                         };
 
                         if job.generation != gen_p.load(Ordering::Acquire) {
-                            let (lock, _, _) = &*inner_p;
-                            lock.lock().unwrap().in_flight.remove(&job.key);
+                            let mut guard = sync_p.lock.lock().unwrap();
+                            guard.in_flight.remove(&InFlightKey {
+                                key: job.key.clone(),
+                                compact: job.compact_cr3,
+                            });
+                            if job.key.mode == DecodeMode::RawDemosaic {
+                                guard.demosaic_prefetch_active = false;
+                                sync_p.prefetch_cv.notify_all();
+                            }
                             continue;
                         }
 
-                        let result = decode_file_with_mode(&job.key.path, job.key.mode).map(Arc::new);
+                        let decoded_res = if job.compact_cr3 && job.key.mode == DecodeMode::FastPreview
                         {
-                            let (lock, _, _) = &*inner_p;
-                            lock.lock().unwrap().in_flight.remove(&job.key);
+                            match try_decode_cr3_compact_preview(&job.key.path) {
+                                Some(compact) => Ok(Arc::new(compact)),
+                                None => decode_file_with_mode(&job.key.path, job.key.mode)
+                                    .map(Arc::new),
+                            }
+                        } else {
+                            decode_file_with_mode(&job.key.path, job.key.mode).map(Arc::new)
+                        };
+
+                        {
+                            let mut guard = sync_p.lock.lock().unwrap();
+                            guard.in_flight.remove(&InFlightKey {
+                                key: job.key.clone(),
+                                compact: job.compact_cr3,
+                            });
+                            if job.key.mode == DecodeMode::RawDemosaic {
+                                guard.demosaic_prefetch_active = false;
+                                sync_p.prefetch_cv.notify_all();
+                            }
                         }
-                        if alive_p.load(Ordering::Acquire) {
+                        if alive_p.load(Ordering::Acquire) && decoded_res.is_ok() {
+                            let is_prog = decoded_res
+                                .as_ref()
+                                .is_ok_and(|d| d.meta.is_progressive_preview);
                             cb_p(DecodeEvent {
                                 key: job.key,
                                 generation: job.generation,
                                 is_target: false,
-                                result,
+                                is_progressive: is_prog,
+                                result: decoded_res,
                             });
                         }
                     }
@@ -267,7 +516,7 @@ impl DecodeScheduler {
         }
 
         Self {
-            inner,
+            sync,
             current_generation,
             alive,
         }
@@ -278,37 +527,89 @@ impl DecodeScheduler {
     }
 
     pub fn request_target(&self, key: CacheKey, generation: u64) {
-        self.current_generation.store(generation, Ordering::Release);
-        let (lock, target_cv, _) = &*self.inner;
-        let mut guard = lock.lock().unwrap();
-        // Replace any stale pending target job immediately (rapid-scrub cancellation!).
-        guard.pending_target = Some(TargetJob { key, generation });
-        target_cv.notify_one();
+        self.request_target_inner(key, generation, false);
     }
 
-    pub fn schedule_prefetch(&self, keys: Vec<CacheKey>, generation: u64) {
-        let (lock, _, prefetch_cv) = &*self.inner;
-        let mut guard = lock.lock().unwrap();
-        guard.prefetch_queue.clear();
-        for key in keys {
-            if !guard.in_flight.contains(&key) {
-                guard.prefetch_queue.push_back(PrefetchJob { key, generation });
+    /// Requests a full-resolution upgrade for `key` without emitting a duplicate progressive
+    /// `PRVW` frame (used when `PRVW` was already displayed instantaneously from `ram_cache`).
+    pub fn request_target_full(&self, key: CacheKey, generation: u64) {
+        self.request_target_inner(key, generation, true);
+    }
+
+    fn request_target_inner(&self, key: CacheKey, generation: u64, skip_progressive: bool) {
+        self.current_generation.store(generation, Ordering::Release);
+        let mut guard = self.sync.lock.lock().unwrap();
+        // Replace any stale queued targets immediately (rapid-scrub cancellation!).
+        guard.pending_target_fast = None;
+        guard.pending_target_demosaic = None;
+        // If a FULL decode of this exact (path, mode) is already running on any lane,
+        // do NOT launch a duplicate decode — the running worker will deliver it!
+        if guard.in_flight.contains(&InFlightKey {
+            key: key.clone(),
+            compact: false,
+        }) {
+            return;
+        }
+        match key.mode {
+            DecodeMode::FastPreview => {
+                guard.pending_target_fast = Some(TargetJob {
+                    key,
+                    generation,
+                    skip_progressive,
+                });
+                self.sync.fast_cv.notify_one();
+            }
+            DecodeMode::RawDemosaic => {
+                guard.pending_target_demosaic = Some(TargetJob {
+                    key,
+                    generation,
+                    skip_progressive: true,
+                });
+                self.sync.demosaic_cv.notify_one();
             }
         }
-        prefetch_cv.notify_all();
+    }
+
+    pub fn clear_prefetch(&self) {
+        let mut guard = self.sync.lock.lock().unwrap();
+        guard.prefetch_queue.clear();
+    }
+
+    pub fn schedule_prefetch(&self, requests: Vec<PrefetchRequest>, generation: u64) {
+        let mut guard = self.sync.lock.lock().unwrap();
+        guard.prefetch_queue.clear();
+        for req in requests {
+            let full_ifk = InFlightKey {
+                key: req.key.clone(),
+                compact: false,
+            };
+            let self_ifk = InFlightKey {
+                key: req.key.clone(),
+                compact: req.compact_cr3,
+            };
+            if !guard.in_flight.contains(&full_ifk) && !guard.in_flight.contains(&self_ifk) {
+                guard.prefetch_queue.push_back(PrefetchJob {
+                    key: req.key,
+                    compact_cr3: req.compact_cr3,
+                    generation,
+                });
+            }
+        }
+        self.sync.prefetch_cv.notify_all();
     }
 }
 
 impl Drop for DecodeScheduler {
     fn drop(&mut self) {
         self.alive.store(false, Ordering::Release);
-        let (lock, target_cv, prefetch_cv) = &*self.inner;
-        let mut guard = lock.lock().unwrap();
+        let mut guard = self.sync.lock.lock().unwrap();
         guard.shutdown = true;
-        guard.pending_target = None;
+        guard.pending_target_fast = None;
+        guard.pending_target_demosaic = None;
         guard.prefetch_queue.clear();
-        target_cv.notify_all();
-        prefetch_cv.notify_all();
+        self.sync.fast_cv.notify_all();
+        self.sync.demosaic_cv.notify_all();
+        self.sync.prefetch_cv.notify_all();
     }
 }
 
@@ -318,7 +619,7 @@ mod tests {
     use crate::core::canvas::ViewTransform;
     use crate::core::decode::ImageMeta;
 
-    fn dummy_img(bytes: usize) -> Arc<DecodedImage> {
+    fn dummy_img(bytes: usize, is_raw_demosaiced: bool, is_progressive: bool) -> Arc<DecodedImage> {
         Arc::new(DecodedImage {
             meta: ImageMeta {
                 texture_width: 1,
@@ -327,8 +628,9 @@ mod tests {
                 natural_height: 1,
                 base_orientation: ViewTransform::IDENTITY,
                 has_alpha: false,
-                is_raw: false,
-                is_raw_demosaiced: false,
+                is_raw: is_raw_demosaiced || is_progressive,
+                is_raw_demosaiced,
+                is_progressive_preview: is_progressive,
                 file_size_bytes: bytes as u64,
                 format_name: "Test",
                 color_space: "sRGB".into(),
@@ -346,16 +648,45 @@ mod tests {
         let k2 = CacheKey::new("b.jpg".into(), DecodeMode::FastPreview);
         let k3 = CacheKey::new("c.jpg".into(), DecodeMode::FastPreview);
 
-        cache.insert(k1.clone(), dummy_img(40), Some(&k1));
-        cache.insert(k2.clone(), dummy_img(40), Some(&k1));
+        cache.insert(k1.clone(), dummy_img(40, false, false), Some(&k1));
+        cache.insert(k2.clone(), dummy_img(40, false, false), Some(&k1));
         assert_eq!(cache.total_bytes, 80);
 
         // Inserting 40 more exceeds 100; k1 is pinned, so k2 must be evicted instead of k1!
-        cache.insert(k3.clone(), dummy_img(40), Some(&k1));
+        cache.insert(k3.clone(), dummy_img(40, false, false), Some(&k1));
         assert!(cache.contains(&k1));
         assert!(!cache.contains(&k2));
         assert!(cache.contains(&k3));
         assert_eq!(cache.total_bytes, 80);
+    }
+
+    #[test]
+    fn ram_cache_prefers_evicting_fast_preview_over_demosaic() {
+        let mut cache = DecodedRamCache::new(100);
+        let k_demosaic = CacheKey::new("b.cr3".into(), DecodeMode::RawDemosaic);
+        let k_fast_old = CacheKey::new("a.cr3".into(), DecodeMode::FastPreview);
+        let k_fast_new = CacheKey::new("c.cr3".into(), DecodeMode::FastPreview);
+
+        // Insert demosaic FIRST (oldest), then fast_old, then fast_new -> should evict fast_old, NOT demosaic!
+        cache.insert(k_demosaic.clone(), dummy_img(45, true, false), None);
+        cache.insert(k_fast_old.clone(), dummy_img(45, false, false), None);
+        cache.insert(k_fast_new.clone(), dummy_img(45, false, false), None);
+
+        assert!(cache.contains(&k_demosaic), "expensive RawDemosaic should survive FastPreview churn");
+        assert!(!cache.contains(&k_fast_old), "cheap FastPreview should be evicted first");
+        assert!(cache.contains(&k_fast_new));
+    }
+
+    #[test]
+    fn ram_cache_does_not_downgrade_full_res_with_compact_preview() {
+        let mut cache = DecodedRamCache::new(200);
+        let k = CacheKey::new("a.cr3".into(), DecodeMode::FastPreview);
+        cache.insert(k.clone(), dummy_img(100, false, false), None);
+        assert!(cache.contains_full(&k));
+        // Compact preview insert should be ignored when full-res is already present.
+        cache.insert(k.clone(), dummy_img(10, false, true), None);
+        assert!(cache.contains_full(&k));
+        assert_eq!(cache.total_bytes, 100);
     }
 
     #[test]
@@ -364,8 +695,8 @@ mod tests {
         let k1 = CacheKey::new("a.jpg".into(), DecodeMode::FastPreview);
         let k2 = CacheKey::new("b.jpg".into(), DecodeMode::FastPreview);
 
-        cache.insert(k1.clone(), dummy_img(60), None);
-        cache.insert(k2.clone(), dummy_img(40), None);
+        cache.insert(k1.clone(), dummy_img(60, false, false), None);
+        cache.insert(k2.clone(), dummy_img(40, false, false), None);
         assert_eq!(cache.total_bytes, 100);
 
         let taken = cache.take(&k1).expect("k1 should be present");

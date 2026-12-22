@@ -222,8 +222,59 @@ impl FolderIndex {
         self.items.get(next).cloned()
     }
 
+    /// Returns neighbor paths ordered by directional prefetch priority:
+    /// `[N+dir, N-dir, N+2*dir, N+3*dir, ...]` (deduplicated, excluding `N`).
+    /// Keeps both immediate neighbors ready for quick A<->B swapping while biasing deeper
+    /// prefetch slots ahead in the direction of sustained scrubbing!
+    pub fn prefetch_neighbors_directional(
+        &self,
+        ahead: usize,
+        dir: i8,
+        overflow: bool,
+    ) -> Vec<PathBuf> {
+        let len = self.items.len();
+        let Some(cur) = self.current_index else {
+            return Vec::new();
+        };
+        if len <= 1 || ahead == 0 {
+            return Vec::new();
+        }
+        let step_dir: isize = if dir < 0 { -1 } else { 1 };
+        let resolve = |delta: isize| -> Option<usize> {
+            if overflow {
+                Some((cur as isize + delta).rem_euclid(len as isize) as usize)
+            } else {
+                let t = cur as isize + delta;
+                (t >= 0 && t < len as isize).then_some(t as usize)
+            }
+        };
+
+        let mut out = Vec::with_capacity(ahead + 1);
+        let mut seen = Vec::with_capacity(ahead + 2);
+        seen.push(cur);
+
+        let mut push_delta = |delta: isize| {
+            if let Some(idx) = resolve(delta)
+                && !seen.contains(&idx)
+            {
+                seen.push(idx);
+                out.push(self.items[idx].clone());
+            }
+        };
+
+        // Always prioritize immediate forward and immediate backward first (for instant A<->B swap).
+        push_delta(step_dir);
+        push_delta(-step_dir);
+        // Then look ahead in the user's travel direction.
+        for offset in 2..=ahead {
+            push_delta(step_dir * (offset as isize));
+        }
+        out
+    }
+
     /// Returns neighbor paths ordered strictly by prefetch priority:
     /// `[N+1, N-1, N+2, N-2, ...]` (deduplicated, excluding `N`).
+    #[allow(dead_code)]
     pub fn prefetch_neighbors(&self, radius: usize, overflow: bool) -> Vec<PathBuf> {
         let len = self.items.len();
         let Some(cur) = self.current_index else {
@@ -343,6 +394,34 @@ mod tests {
         assert_eq!(idx.step(-1, true), Some(PathBuf::from("img5.jpg")));
         assert_eq!(idx.display_position(), Some((5, 5)));
         assert_eq!(idx.step(1, true), Some(PathBuf::from("img1.jpg")));
+    }
+
+    #[test]
+    fn directional_prefetch_biases_travel_direction_while_keeping_reverse_neighbor() {
+        let mut idx = FolderIndex::default();
+        let items: Vec<PathBuf> = (1..=8).map(|i| PathBuf::from(format!("img{i}.cr3"))).collect();
+        idx.set_items(PathBuf::from("."), items, Some(Path::new("img4.cr3")));
+
+        // Moving forward: +1, -1, +2, +3
+        assert_eq!(
+            idx.prefetch_neighbors_directional(3, 1, false),
+            vec![
+                PathBuf::from("img5.cr3"),
+                PathBuf::from("img3.cr3"),
+                PathBuf::from("img6.cr3"),
+                PathBuf::from("img7.cr3"),
+            ]
+        );
+        // Moving backward: -1, +1, -2, -3
+        assert_eq!(
+            idx.prefetch_neighbors_directional(3, -1, false),
+            vec![
+                PathBuf::from("img3.cr3"),
+                PathBuf::from("img5.cr3"),
+                PathBuf::from("img2.cr3"),
+                PathBuf::from("img1.cr3"),
+            ]
+        );
     }
 
     #[test]
