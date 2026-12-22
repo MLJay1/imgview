@@ -4,9 +4,8 @@ use jxl_oxide::{AuxBoxData, EnumColourEncoding, JxlImage, RenderingIntent};
 use qcms::{DataType, Intent, Profile, Transform};
 use rawler::decoders::RawDecodeParams;
 use rawler::imgop::chromatic_adaption::adapt_bradford;
-use rawler::imgop::develop::{Intermediate, RawDevelop};
+use rawler::imgop::develop::{Intermediate, ProcessingStep, RawDevelop};
 use rawler::imgop::matrix::{multiply, normalize, pseudo_inverse, transform_1d, IDENTITY_MATRIX_3};
-use rawler::imgop::raw::clip_euclidean_norm_avg;
 use rawler::imgop::sensor::bayer::ppg::PPGDemosaic;
 use rawler::imgop::sensor::{Demosaic, SensorType};
 use rawler::imgop::srgb::srgb_apply_gamma;
@@ -663,8 +662,91 @@ fn downscale_bgra_if_oversized(width: u32, height: u32, bgra: Vec<u8>) -> (u32, 
     (new_w, new_h, out)
 }
 
-/// Fast single-pass f32 -> opaque BGRX8 for developed RAW images (no intermediate u16 DynamicImage!).
-fn intermediate_to_bgrx8(inter: Intermediate) -> (u32, u32, Vec<u8>) {
+fn normalize_wb_coeffs(wb: [f32; 4], channels: usize) -> [f32; 4] {
+    let ch = channels.min(4);
+    if ch == 0 || wb[..ch].iter().any(|&v| !v.is_finite() || v <= 0.0) {
+        return [1.0; 4];
+    }
+    let min_wb = wb[..ch].iter().copied().fold(f32::INFINITY, f32::min);
+    if !min_wb.is_finite() || min_wb <= 0.0 {
+        return [1.0; 4];
+    }
+    let mut out = [1.0f32; 4];
+    for i in 0..ch {
+        out[i] = wb[i] / min_wb;
+    }
+    out
+}
+
+fn compute_cam2rgb_matrix(raw_image: &RawImage) -> Option<[[f32; 4]; 3]> {
+    let (illu, matrix) = raw_image
+        .color_matrix_find_first([
+            Illuminant::D65,
+            Illuminant::A,
+            Illuminant::B,
+            Illuminant::C,
+            Illuminant::D50,
+            Illuminant::D55,
+            Illuminant::D75,
+            Illuminant::Daylight,
+            Illuminant::Flash,
+        ])
+        .unwrap_or_else(|| (Illuminant::D65, IDENTITY_MATRIX_3.as_flattened().to_vec()));
+    let d65_matrix = if illu == Illuminant::D65 {
+        matrix
+    } else if matrix.len() == 9 {
+        let m3 = transform_1d::<3, 3>(&matrix)?;
+        adapt_bradford(&illu, &Illuminant::D65, &m3)
+            .as_flattened()
+            .to_vec()
+    } else {
+        return None;
+    };
+
+    let mut xyz2cam: [[f32; 3]; 4] = [[0.0; 3]; 4];
+    let components = (d65_matrix.len() / 3).min(4);
+    for i in 0..components {
+        for j in 0..3 {
+            xyz2cam[i][j] = d65_matrix[i * 3 + j];
+        }
+    }
+    let rgb2cam = normalize(multiply(&xyz2cam, &SRGB_TO_XYZ_D65));
+    Some(pseudo_inverse(rgb2cam))
+}
+
+#[inline]
+fn camera_rgb_to_srgb_u8(cam: [f32; 3], cam2rgb: &[[f32; 3]; 3]) -> [u8; 3] {
+    let r = cam[0].clamp(0.0, 1.0);
+    let g = cam[1].clamp(0.0, 1.0);
+    let b = cam[2].clamp(0.0, 1.0);
+    let sr = (cam2rgb[0][0] * r + cam2rgb[0][1] * g + cam2rgb[0][2] * b).clamp(0.0, 1.0);
+    let sg = (cam2rgb[1][0] * r + cam2rgb[1][1] * g + cam2rgb[1][2] * b).clamp(0.0, 1.0);
+    let sb = (cam2rgb[2][0] * r + cam2rgb[2][1] * g + cam2rgb[2][2] * b).clamp(0.0, 1.0);
+    [
+        (srgb_apply_gamma(sr).clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+        (srgb_apply_gamma(sg).clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+        (srgb_apply_gamma(sb).clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+    ]
+}
+
+fn develop_raw_fallback(raw_image: &RawImage) -> Result<(u32, u32, Vec<u8>), String> {
+    let inter = RawDevelop::new_with(&[
+        ProcessingStep::Rescale,
+        ProcessingStep::Demosaic,
+        ProcessingStep::FujiRotate,
+        ProcessingStep::CropActiveArea,
+        ProcessingStep::CropDefault,
+    ])
+    .develop_intermediate(raw_image)
+    .map_err(|e| format!("RAW demosaic failed: {e}"))?;
+
+    let identity: [[f32; 4]; 3] = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+    ];
+    let cam2rgb = compute_cam2rgb_matrix(raw_image).unwrap_or(identity);
+
     match inter {
         Intermediate::Monochrome(pix) => {
             let dim = pix.dim();
@@ -672,7 +754,7 @@ fn intermediate_to_bgrx8(inter: Intermediate) -> (u32, u32, Vec<u8>) {
             let mut bgra: Vec<u8> = Vec::with_capacity(byte_len);
             let out = bgra.spare_capacity_mut();
             for (&l, dst) in pix.data.iter().zip(out.chunks_exact_mut(4)) {
-                let v = (l.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                let v = (srgb_apply_gamma(l.clamp(0.0, 1.0)).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
                 dst[0].write(v);
                 dst[1].write(v);
                 dst[2].write(v);
@@ -681,39 +763,67 @@ fn intermediate_to_bgrx8(inter: Intermediate) -> (u32, u32, Vec<u8>) {
             unsafe {
                 bgra.set_len(byte_len);
             }
-            (dim.w as u32, dim.h as u32, bgra)
+            Ok((dim.w as u32, dim.h as u32, bgra))
         }
         Intermediate::ThreeColor(pix) => {
+            let wb = normalize_wb_coeffs(raw_image.wb_coeffs, 3);
+            let m3 = [
+                [cam2rgb[0][0], cam2rgb[0][1], cam2rgb[0][2]],
+                [cam2rgb[1][0], cam2rgb[1][1], cam2rgb[1][2]],
+                [cam2rgb[2][0], cam2rgb[2][1], cam2rgb[2][2]],
+            ];
             let dim = pix.dim();
             let byte_len = dim.w * dim.h * 4;
             let mut bgra: Vec<u8> = Vec::with_capacity(byte_len);
             let out = bgra.spare_capacity_mut();
             for (rgb, dst) in pix.data.iter().zip(out.chunks_exact_mut(4)) {
-                dst[0].write((rgb[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
-                dst[1].write((rgb[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
-                dst[2].write((rgb[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
+                let cam = [rgb[0] * wb[0], rgb[1] * wb[1], rgb[2] * wb[2]];
+                let srgb = camera_rgb_to_srgb_u8(cam, &m3);
+                dst[0].write(srgb[2]);
+                dst[1].write(srgb[1]);
+                dst[2].write(srgb[0]);
                 dst[3].write(255);
             }
             unsafe {
                 bgra.set_len(byte_len);
             }
-            (dim.w as u32, dim.h as u32, bgra)
+            Ok((dim.w as u32, dim.h as u32, bgra))
         }
         Intermediate::FourColor(pix) => {
+            let wb = normalize_wb_coeffs(raw_image.wb_coeffs, 4);
             let dim = pix.dim();
             let byte_len = dim.w * dim.h * 4;
             let mut bgra: Vec<u8> = Vec::with_capacity(byte_len);
             let out = bgra.spare_capacity_mut();
-            for (rgba, dst) in pix.data.iter().zip(out.chunks_exact_mut(4)) {
-                dst[0].write((rgba[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
-                dst[1].write((rgba[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
-                dst[2].write((rgba[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
+            for (c4, dst) in pix.data.iter().zip(out.chunks_exact_mut(4)) {
+                let v0 = (c4[0] * wb[0]).clamp(0.0, 1.0);
+                let v1 = (c4[1] * wb[1]).clamp(0.0, 1.0);
+                let v2 = (c4[2] * wb[2]).clamp(0.0, 1.0);
+                let v3 = (c4[3] * wb[3]).clamp(0.0, 1.0);
+                let sr = (cam2rgb[0][0] * v0
+                    + cam2rgb[0][1] * v1
+                    + cam2rgb[0][2] * v2
+                    + cam2rgb[0][3] * v3)
+                    .clamp(0.0, 1.0);
+                let sg = (cam2rgb[1][0] * v0
+                    + cam2rgb[1][1] * v1
+                    + cam2rgb[1][2] * v2
+                    + cam2rgb[1][3] * v3)
+                    .clamp(0.0, 1.0);
+                let sb = (cam2rgb[2][0] * v0
+                    + cam2rgb[2][1] * v1
+                    + cam2rgb[2][2] * v2
+                    + cam2rgb[2][3] * v3)
+                    .clamp(0.0, 1.0);
+                dst[0].write((srgb_apply_gamma(sb).clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
+                dst[1].write((srgb_apply_gamma(sg).clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
+                dst[2].write((srgb_apply_gamma(sr).clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
                 dst[3].write(255);
             }
             unsafe {
                 bgra.set_len(byte_len);
             }
-            (dim.w as u32, dim.h as u32, bgra)
+            Ok((dim.w as u32, dim.h as u32, bgra))
         }
     }
 }
@@ -1000,23 +1110,30 @@ pub fn decode_file_progressive(
 /// `rawler`'s stock `RawDevelop::develop_intermediate()` clones `RawImage`, copies the full `f32`
 /// sensor buffer again, allocates a full 404 MB `RgbF32` for PPG, allocates a *second* 404 MB
 /// `RgbF32` for color calibration, and allocates a *third* 387 MB `RgbF32` for cropping (~1.0+ GB
-/// peak RAM on a 32 MP CR3!).
+/// peak RAM on a 32 MP CR3!). It also applies white balance *after* PPG and uses the discontinuous
+/// `clip_euclidean_norm_avg` highlight clipper, which creates dark-salmon rings and grey branch
+/// outlines near clipped highlights.
 ///
 /// Instead, this function:
 /// 1. Scales `raw_image` in place and moves `Vec<f32>` out with zero copies.
-/// 2. Runs `PPGDemosaic` in 320-row horizontal strips (~28 MB each instead of ~404 MB) with a
+/// 2. Applies min-normalized white balance and camera-space `[0.0, 1.0]` highlight clipping
+///    *before* demosaicing so PPG's color-difference interpolation stays balanced and saturated
+///    highlights clip cleanly to neutral white without magenta casts.
+/// 3. Runs `PPGDemosaic` in 320-row horizontal strips (~28 MB each instead of ~404 MB) with a
 ///    6-row overlap border so every PPG stencil is bit-for-bit identical to full-frame PPG.
-/// 3. Fuses crop + white balance + color matrix + Euclidean highlight clipping + sRGB gamma +
-///    BGRX8 quantization directly into the final `Vec<u8>` in parallel per strip.
+/// 4. Fuses crop + camera-space clamp + D65 `cam2rgb` matrix + sRGB `[0.0, 1.0]` clamp +
+///    sRGB gamma + BGRX8 quantization directly into the final `Vec<u8>` in parallel per strip.
 ///
-/// Falls back cleanly to `RawDevelop::default()` for non-Bayer / X-Trans / monochrome / Fuji-rotated RAWs.
+/// Falls back cleanly to `develop_raw_fallback()` for non-Bayer / X-Trans / monochrome / Fuji-rotated RAWs.
 fn develop_raw_to_bgrx8_low_mem(mut raw_image: RawImage) -> Result<(u32, u32, Vec<u8>), String> {
     let bayer_cfa = match &raw_image.photometric {
         RawPhotometricInterpretation::Cfa(cfg)
             if raw_image.cpp == 1
                 && raw_image.fuji_rotation_width.is_none()
                 && cfg.cfa.is_rgb()
-                && cfg.sensor == SensorType::Bayer =>
+                && cfg.sensor == SensorType::Bayer
+                && cfg.cfa.width == 2
+                && cfg.cfa.height == 2 =>
         {
             Some((cfg.cfa.clone(), cfg.colors.clone()))
         }
@@ -1024,10 +1141,7 @@ fn develop_raw_to_bgrx8_low_mem(mut raw_image: RawImage) -> Result<(u32, u32, Ve
     };
 
     let Some((cfa, colors)) = bayer_cfa else {
-        let developed = RawDevelop::default()
-            .develop_intermediate(&raw_image)
-            .map_err(|e| format!("RAW demosaic failed: {e}"))?;
-        return Ok(intermediate_to_bgrx8(developed));
+        return develop_raw_fallback(&raw_image);
     };
 
     let active_area = raw_image
@@ -1047,76 +1161,18 @@ fn develop_raw_to_bgrx8_low_mem(mut raw_image: RawImage) -> Result<(u32, u32, Ve
         || crop.x() + out_w > active_area.width()
         || crop.y() + out_h > active_area.height()
     {
-        let developed = RawDevelop::default()
-            .develop_intermediate(&raw_image)
-            .map_err(|e| format!("RAW demosaic failed: {e}"))?;
-        return Ok(intermediate_to_bgrx8(developed));
+        return develop_raw_fallback(&raw_image);
     }
 
-    // Compute exact D65 camera->sRGB calibration matrix + white balance (identical to RawDevelop).
-    let (illu, matrix) = raw_image
-        .color_matrix_find_first([
-            Illuminant::D65,
-            Illuminant::A,
-            Illuminant::B,
-            Illuminant::C,
-            Illuminant::D50,
-            Illuminant::D55,
-            Illuminant::D75,
-            Illuminant::Daylight,
-            Illuminant::Flash,
-        ])
-        .unwrap_or_else(|| (Illuminant::D65, IDENTITY_MATRIX_3.as_flattened().to_vec()));
-    let d65_matrix = if illu == Illuminant::D65 {
-        matrix
-    } else if matrix.len() == 9 {
-        let Some(m3) = transform_1d::<3, 3>(&matrix) else {
-            let developed = RawDevelop::default()
-                .develop_intermediate(&raw_image)
-                .map_err(|e| format!("RAW demosaic failed: {e}"))?;
-            return Ok(intermediate_to_bgrx8(developed));
-        };
-        adapt_bradford(&illu, &Illuminant::D65, &m3)
-            .as_flattened()
-            .to_vec()
-    } else {
-        let developed = RawDevelop::default()
-            .develop_intermediate(&raw_image)
-            .map_err(|e| format!("RAW demosaic failed: {e}"))?;
-        return Ok(intermediate_to_bgrx8(developed));
+    let Some(cam2rgb4) = compute_cam2rgb_matrix(&raw_image) else {
+        return develop_raw_fallback(&raw_image);
     };
-
-    let mut xyz2cam: [[f32; 3]; 4] = [[0.0; 3]; 4];
-    let components = (d65_matrix.len() / 3).min(4);
-    for i in 0..components {
-        for j in 0..3 {
-            xyz2cam[i][j] = d65_matrix[i * 3 + j];
-        }
-    }
-    let rgb2cam = normalize(multiply(&xyz2cam, &SRGB_TO_XYZ_D65));
-    let cam2rgb = pseudo_inverse(rgb2cam);
-    let wb = if raw_image.wb_coeffs[0].is_nan() {
-        [1.0f32; 4]
-    } else {
-        raw_image.wb_coeffs
-    };
-    let cam2rgb_wb: [[f32; 3]; 3] = [
-        [
-            cam2rgb[0][0] * wb[0],
-            cam2rgb[0][1] * wb[1],
-            cam2rgb[0][2] * wb[2],
-        ],
-        [
-            cam2rgb[1][0] * wb[0],
-            cam2rgb[1][1] * wb[1],
-            cam2rgb[1][2] * wb[2],
-        ],
-        [
-            cam2rgb[2][0] * wb[0],
-            cam2rgb[2][1] * wb[1],
-            cam2rgb[2][2] * wb[2],
-        ],
+    let cam2rgb: [[f32; 3]; 3] = [
+        [cam2rgb4[0][0], cam2rgb4[0][1], cam2rgb4[0][2]],
+        [cam2rgb4[1][0], cam2rgb4[1][1], cam2rgb4[1][2]],
+        [cam2rgb4[2][0], cam2rgb4[2][1], cam2rgb4[2][2]],
     ];
+    let wb = normalize_wb_coeffs(raw_image.wb_coeffs, 3);
 
     // In-place rescale and zero-copy move of the f32 sensor data out of `raw_image`.
     raw_image
@@ -1124,19 +1180,51 @@ fn develop_raw_to_bgrx8_low_mem(mut raw_image: RawImage) -> Result<(u32, u32, Ve
         .map_err(|e| format!("RAW scaling failed: {e}"))?;
     let raw_w = raw_image.width;
     let raw_h = raw_image.height;
-    let f32_data = match std::mem::replace(&mut raw_image.data, RawImageData::Integer(Vec::new())) {
-        RawImageData::Float(v) => v,
-        RawImageData::Integer(v) => v.into_iter().map(f32::from).collect(),
-    };
+    let mut f32_data =
+        match std::mem::replace(&mut raw_image.data, RawImageData::Integer(Vec::new())) {
+            RawImageData::Float(v) => v,
+            RawImageData::Integer(v) => v.into_iter().map(f32::from).collect(),
+        };
     drop(raw_image);
+
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(1, 8))
+        .unwrap_or(4);
+
+    // Apply min-normalized white balance and camera-space highlight clipping BEFORE PPG demosaicing.
+    let wb_chunk_rows = (raw_h / threads).max(64);
+    std::thread::scope(|s| {
+        let mut rem = f32_data.as_mut_slice();
+        let mut row_base = 0usize;
+        while row_base < raw_h {
+            let take = (raw_h - row_base).min(wb_chunk_rows);
+            let (chunk, rest) = rem.split_at_mut(take * raw_w);
+            rem = rest;
+            let cfa_ref = &cfa;
+            s.spawn(move || {
+                for (local_r, row) in chunk.chunks_exact_mut(raw_w).enumerate() {
+                    let row_idx = row_base + local_r;
+                    let wb_even = wb[cfa_ref.color_at(row_idx, 0)];
+                    let wb_odd = wb[cfa_ref.color_at(row_idx, 1)];
+                    let mut pairs = row.chunks_exact_mut(2);
+                    for pair in &mut pairs {
+                        pair[0] = (pair[0] * wb_even).clamp(0.0, 1.0);
+                        pair[1] = (pair[1] * wb_odd).clamp(0.0, 1.0);
+                    }
+                    if let Some(last) = pairs.into_remainder().first_mut() {
+                        *last = (*last * wb_even).clamp(0.0, 1.0);
+                    }
+                }
+            });
+            row_base += take;
+        }
+    });
+
     let pixels = PixF32::new_with(f32_data, raw_w, raw_h);
 
     let byte_len = out_w * out_h * 4;
     let mut bgra = vec![0u8; byte_len];
     let ppg = PPGDemosaic::new();
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get().clamp(1, 8))
-        .unwrap_or(4);
 
     // 320-row strips (~28 MB each for 32 MP) with 6-row overlap so PPG's ±3 stencil is exact.
     const STRIP_ROWS: usize = 320;
@@ -1179,21 +1267,10 @@ fn develop_raw_to_bgrx8_low_mem(mut raw_image: RawImage) -> Result<(u32, u32, Ve
                             ..(src_row_start + r_idx) * strip_w + crop_x + out_w];
                         let dst_row = &mut dst_chunk[r_idx * out_w * 4..(r_idx + 1) * out_w * 4];
                         for (pix, dst) in src_row.iter().zip(dst_row.chunks_exact_mut(4)) {
-                            let srgb = [
-                                cam2rgb_wb[0][0] * pix[0]
-                                    + cam2rgb_wb[0][1] * pix[1]
-                                    + cam2rgb_wb[0][2] * pix[2],
-                                cam2rgb_wb[1][0] * pix[0]
-                                    + cam2rgb_wb[1][1] * pix[1]
-                                    + cam2rgb_wb[1][2] * pix[2],
-                                cam2rgb_wb[2][0] * pix[0]
-                                    + cam2rgb_wb[2][1] * pix[1]
-                                    + cam2rgb_wb[2][2] * pix[2],
-                            ];
-                            let c = clip_euclidean_norm_avg(&srgb);
-                            dst[0] = (srgb_apply_gamma(c[2]).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                            dst[1] = (srgb_apply_gamma(c[1]).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                            dst[2] = (srgb_apply_gamma(c[0]).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                            let srgb = camera_rgb_to_srgb_u8(*pix, &cam2rgb);
+                            dst[0] = srgb[2];
+                            dst[1] = srgb[1];
+                            dst[2] = srgb[0];
                             dst[3] = 255;
                         }
                     }
@@ -2176,7 +2253,7 @@ mod tests {
     }
 
     #[test]
-    fn strip_demosaic_matches_stock_rawler_pixel_for_pixel() {
+    fn strip_demosaic_matches_full_frame_reference() {
         for raw_file in ["test_assets/1L3A0076.CR3", "test_assets/DSC00910.ARW"] {
             let p = Path::new(raw_file);
             if !p.exists() {
@@ -2185,13 +2262,60 @@ mod tests {
             let rawfile = RawSource::new(p).unwrap();
             let decoder = rawler::get_decoder(&rawfile).unwrap();
             let params = RawDecodeParams::default();
-            let raw_img = decoder.raw_image(&rawfile, &params, false).unwrap();
+            let mut ref_raw = decoder.raw_image(&rawfile, &params, false).unwrap();
+            let low_raw = ref_raw.clone();
 
-            let ref_inter = RawDevelop::default().develop_intermediate(&raw_img).unwrap();
-            let (rw, rh, ref_bgra) = intermediate_to_bgrx8(ref_inter);
+            // Single-ROI full-frame PPG reference of the same pre-WB + camera-clip + cam2rgb + sRGB pipeline.
+            let (cfa, colors) = match &ref_raw.photometric {
+                RawPhotometricInterpretation::Cfa(cfg) => (cfg.cfa.clone(), cfg.colors.clone()),
+                other => panic!("expected CFA for {raw_file}, got {other:?}"),
+            };
+            let active_area = ref_raw.active_area.unwrap_or_else(|| {
+                Rect::new(Point::zero(), Dim2::new(ref_raw.width, ref_raw.height))
+            });
+            let mut crop = ref_raw.crop_area.or(ref_raw.active_area).unwrap_or(active_area);
+            if let Some(aa) = ref_raw.active_area {
+                crop = crop.adapt(&aa);
+            }
+            let cam2rgb4 = compute_cam2rgb_matrix(&ref_raw).expect("cam2rgb matrix");
+            let cam2rgb = [
+                [cam2rgb4[0][0], cam2rgb4[0][1], cam2rgb4[0][2]],
+                [cam2rgb4[1][0], cam2rgb4[1][1], cam2rgb4[1][2]],
+                [cam2rgb4[2][0], cam2rgb4[2][1], cam2rgb4[2][2]],
+            ];
+            let wb = normalize_wb_coeffs(ref_raw.wb_coeffs, 3);
+            ref_raw.apply_scaling().unwrap();
+            let rw_raw = ref_raw.width;
+            let rh_raw = ref_raw.height;
+            let mut ref_f32 = match ref_raw.data {
+                RawImageData::Float(v) => v,
+                RawImageData::Integer(v) => v.into_iter().map(f32::from).collect(),
+            };
+            for (r, row) in ref_f32.chunks_exact_mut(rw_raw).enumerate() {
+                for (c, v) in row.iter_mut().enumerate() {
+                    *v = (*v * wb[cfa.color_at(r, c)]).clamp(0.0, 1.0);
+                }
+            }
+            let ref_pixels = PixF32::new_with(ref_f32, rw_raw, rh_raw);
+            let ref_rgb = PPGDemosaic::new().demosaic(&ref_pixels, &cfa, &colors, active_area);
+            let rw = crop.width();
+            let rh = crop.height();
+            let mut ref_bgra = vec![0u8; rw * rh * 4];
+            for ry in 0..rh {
+                let src_row = &ref_rgb.data
+                    [(crop.y() + ry) * ref_rgb.width + crop.x()..(crop.y() + ry) * ref_rgb.width + crop.x() + rw];
+                let dst_row = &mut ref_bgra[ry * rw * 4..(ry + 1) * rw * 4];
+                for (pix, dst) in src_row.iter().zip(dst_row.chunks_exact_mut(4)) {
+                    let srgb = camera_rgb_to_srgb_u8(*pix, &cam2rgb);
+                    dst[0] = srgb[2];
+                    dst[1] = srgb[1];
+                    dst[2] = srgb[0];
+                    dst[3] = 255;
+                }
+            }
 
             let t0 = Instant::now();
-            let (lw, lh, low_bgra) = develop_raw_to_bgrx8_low_mem(raw_img).unwrap();
+            let (lw, lh, low_bgra) = develop_raw_to_bgrx8_low_mem(low_raw).unwrap();
             println!(
                 "[StripDemosaic] {:24} {}x{} in {:?}",
                 raw_file,
@@ -2200,7 +2324,7 @@ mod tests {
                 t0.elapsed()
             );
 
-            assert_eq!((lw, lh), (rw, rh));
+            assert_eq!((lw, lh), (rw as u32, rh as u32));
             assert_eq!(low_bgra.len(), ref_bgra.len());
             let max_diff = low_bgra
                 .iter()
@@ -2208,11 +2332,120 @@ mod tests {
                 .map(|(&a, &b)| a.abs_diff(b))
                 .max()
                 .unwrap_or(0);
-            assert!(
-                max_diff <= 1,
-                "strip demosaic differed from stock RawDevelop by {max_diff} on {raw_file}"
+            assert_eq!(
+                max_diff, 0,
+                "strip demosaic differed from full-frame reference by {max_diff} on {raw_file}"
             );
         }
+    }
+
+    #[test]
+    fn raw_highlight_clipping_is_monotonic_and_neutral_white() {
+        let approx = |a: f32, b: f32| (a - b).abs() < 1e-4;
+
+        // 1. normalize_wb_coeffs cases
+        let daylight = normalize_wb_coeffs([1.47, 1.0, 1.85, f32::NAN], 3);
+        assert!(approx(daylight[0], 1.47) && approx(daylight[1], 1.0) && approx(daylight[2], 1.85));
+
+        let warm = normalize_wb_coeffs([0.85, 1.0, 2.2, f32::NAN], 3);
+        assert!(approx(warm[0], 1.0) && approx(warm[1], 1.0 / 0.85) && approx(warm[2], 2.2 / 0.85));
+
+        let unnorm = normalize_wb_coeffs([2048.0, 1024.0, 1536.0, 1024.0], 3);
+        assert!(approx(unnorm[0], 2.0) && approx(unnorm[1], 1.0) && approx(unnorm[2], 1.5));
+
+        let nan_fb = normalize_wb_coeffs([f32::NAN, 1.0, 1.5, 1.0], 3);
+        assert_eq!(nan_fb, [1.0, 1.0, 1.0, 1.0]);
+
+        // Canon EOS R7 D65 cam2rgb matrix (computed from D65 color matrix * SRGB_TO_XYZ_D65)
+        let mut xyz2cam: [[f32; 3]; 4] = [[0.0; 3]; 4];
+        let r7_d65 = [
+            1.0424f32, -0.3138, -0.1300, -0.4221, 1.1938, 0.2584, -0.0547, 0.1658, 0.6183,
+        ];
+        for i in 0..3 {
+            for j in 0..3 {
+                xyz2cam[i][j] = r7_d65[i * 3 + j];
+            }
+        }
+        let cam2rgb4 = pseudo_inverse(normalize(multiply(&xyz2cam, &SRGB_TO_XYZ_D65)));
+        let cam2rgb = [
+            [cam2rgb4[0][0], cam2rgb4[0][1], cam2rgb4[0][2]],
+            [cam2rgb4[1][0], cam2rgb4[1][1], cam2rgb4[1][2]],
+            [cam2rgb4[2][0], cam2rgb4[2][1], cam2rgb4[2][2]],
+        ];
+
+        // 2. Warm highlight ramp must be monotonically non-decreasing with no discontinuity step.
+        let mut prev = [0u8; 3];
+        for step in 0..=120 {
+            let t = 0.4 + (step as f32) * 0.01;
+            let cam = [t * 1.6, t * 0.6, t * 0.1];
+            let srgb = camera_rgb_to_srgb_u8(cam, &cam2rgb);
+            if step > 0 {
+                for ch in 0..3 {
+                    assert!(
+                        srgb[ch] >= prev[ch],
+                        "channel {ch} dropped from {} to {} at t={t:.2} (prev={prev:?}, cur={srgb:?})",
+                        prev[ch],
+                        srgb[ch]
+                    );
+                    assert!(
+                        srgb[ch].abs_diff(prev[ch]) <= 12,
+                        "channel {ch} jumped discontinuously from {} to {} at t={t:.2}",
+                        prev[ch],
+                        srgb[ch]
+                    );
+                }
+            }
+            prev = srgb;
+        }
+
+        // 3. Saturated sensor pixel [1.0, 1.0, 1.0] must clip to pure neutral white [255, 255, 255].
+        for raw_wb in [[1.4717f32, 1.0, 1.8516, f32::NAN], [0.85, 1.0, 2.2, f32::NAN]] {
+            let wb = normalize_wb_coeffs(raw_wb, 3);
+            let cam = [1.0 * wb[0], 1.0 * wb[1], 1.0 * wb[2]];
+            assert_eq!(camera_rgb_to_srgb_u8(cam, &cam2rgb), [255, 255, 255]);
+        }
+    }
+
+    #[test]
+    fn demosaics_sunset_cr3_without_highlight_ring_artifacts() {
+        let p = Path::new("test_assets/1L3A0550.CR3");
+        if !p.exists() {
+            return;
+        }
+        let preview = decode_file_with_mode(p, DecodeMode::FastPreview).unwrap();
+        let demosaiced = decode_file_with_mode(p, DecodeMode::RawDemosaic).unwrap();
+        assert_eq!(
+            (demosaiced.meta.natural_width, demosaiced.meta.natural_height),
+            (preview.meta.natural_width, preview.meta.natural_height)
+        );
+        assert_eq!((demosaiced.meta.natural_width, demosaiced.meta.natural_height), (6960, 4640));
+
+        // Sample unoccluded sun core (around x=49.5%, y=58.5% of the full frame) — verify it is pure neutral white.
+        let w = demosaiced.meta.texture_width as usize;
+        let h = demosaiced.meta.texture_height as usize;
+        let cx = (w as f32 * 0.495) as usize;
+        let cy = (h as f32 * 0.585) as usize;
+        let mut sr = 0u64;
+        let mut sg = 0u64;
+        let mut sb = 0u64;
+        let mut n = 0u64;
+        for dy in -5i32..=5 {
+            for dx in -5i32..=5 {
+                let x = (cx as i32 + dx) as usize;
+                let y = (cy as i32 + dy) as usize;
+                let idx = (y * w + x) * 4;
+                sb += u64::from(demosaiced.bgra[idx]);
+                sg += u64::from(demosaiced.bgra[idx + 1]);
+                sr += u64::from(demosaiced.bgra[idx + 2]);
+                n += 1;
+            }
+        }
+        let (mr, mg, mb) = (sr / n, sg / n, sb / n);
+        assert_eq!(
+            (mr, mg, mb),
+            (255, 255, 255),
+            "sun core should be neutral white (255,255,255), got ({mr},{mg},{mb})"
+        );
     }
 
     #[test]
