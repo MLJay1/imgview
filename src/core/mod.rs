@@ -1,3 +1,4 @@
+pub mod avif;
 pub mod cache;
 pub mod canvas;
 pub mod config;
@@ -7,3 +8,4 @@ pub mod folder;
 pub mod histogram;
 pub mod metadata;
 pub mod thumbnails;
+pub mod ui;

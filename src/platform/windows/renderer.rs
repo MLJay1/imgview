@@ -6,10 +6,11 @@ use crate::core::folder::GalleryFilter;
 use crate::core::histogram::HistogramData;
 use crate::core::metadata::{ImageRatingMeta, PICK_ACCEPTED, PICK_REJECTED};
 use crate::core::thumbnails::DecodedThumbnail;
-use crate::platform::windows::ui::{
-    compute_settings_layout, ordered_titlebar_fields, DipRect, GalleryState, SettingsState,
-    SettingsTab, ToolbarIcon, ToolbarLayout, TooltipState, GALLERY_HEIGHT_DIP, SEPARATORS,
-    TITLEBAR_ROW_H_DIP, TITLEBAR_ROW_PITCH_DIP, TOOLBAR_HEIGHT_DIP,
+use crate::core::ui::{
+    compute_settings_layout, fit_rect_inside, ordered_titlebar_fields, truncate_middle, DipRect,
+    GalleryState, SettingsState, SettingsTab, ToolbarIcon, ToolbarLayout, TooltipState,
+    GALLERY_HEIGHT_DIP, SEPARATORS, TITLEBAR_ROW_H_DIP, TITLEBAR_ROW_PITCH_DIP,
+    TOOLBAR_HEIGHT_DIP,
 };
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -2360,33 +2361,6 @@ unsafe fn draw_toolbar_icon(
             }
         }
     }
-}
-
-fn fit_rect_inside(bounds: DipRect, w: u32, h: u32) -> DipRect {
-    if w == 0 || h == 0 {
-        return bounds;
-    }
-    let scale = (bounds.width() / w as f32).min(bounds.height() / h as f32);
-    let dw = w as f32 * scale;
-    let dh = h as f32 * scale;
-    DipRect::new(
-        bounds.left + (bounds.width() - dw) * 0.5,
-        bounds.top + (bounds.height() - dh) * 0.5,
-        dw,
-        dh,
-    )
-}
-
-fn truncate_middle(s: &str, max_chars: usize) -> String {
-    let chars: Vec<char> = s.chars().collect();
-    if chars.len() <= max_chars || max_chars < 5 {
-        return s.to_string();
-    }
-    let keep_left = (max_chars - 1) / 2;
-    let keep_right = max_chars - 1 - keep_left;
-    let left: String = chars[..keep_left].iter().collect();
-    let right: String = chars[chars.len() - keep_right..].iter().collect();
-    format!("{left}…{right}")
 }
 
 /// Composes centered local texture coordinates -> exact D4 orientation/flip -> camera pan/zoom -> viewport.

@@ -213,16 +213,23 @@ pub enum WheelBehavior {
 }
 
 pub fn default_rustyfiles_path() -> String {
-    std::env::var_os("LOCALAPPDATA")
-        .map(|base| {
-            PathBuf::from(base)
-                .join("rustyfiles")
-                .join("current")
-                .join("rustyfiles.exe")
-                .to_string_lossy()
-                .into_owned()
-        })
-        .unwrap_or_default()
+    #[cfg(windows)]
+    {
+        std::env::var_os("LOCALAPPDATA")
+            .map(|base| {
+                PathBuf::from(base)
+                    .join("rustyfiles")
+                    .join("current")
+                    .join("rustyfiles.exe")
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .unwrap_or_default()
+    }
+    #[cfg(not(windows))]
+    {
+        String::new()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -436,7 +443,21 @@ impl AppConfig {
     }
 
     pub fn default_config_path() -> Option<PathBuf> {
-        std::env::var_os("APPDATA").map(|dir| PathBuf::from(dir).join("imgview").join("config.json"))
+        #[cfg(windows)]
+        {
+            std::env::var_os("APPDATA")
+                .map(|dir| PathBuf::from(dir).join("imgview").join("config.json"))
+        }
+        #[cfg(not(windows))]
+        {
+            if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
+                && !xdg.is_empty()
+            {
+                return Some(PathBuf::from(xdg).join("imgview").join("config.json"));
+            }
+            std::env::var_os("HOME")
+                .map(|home| PathBuf::from(home).join(".config").join("imgview").join("config.json"))
+        }
     }
 
     fn apply_post_load_fixups(&mut self) {

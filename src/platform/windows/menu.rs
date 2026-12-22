@@ -1,4 +1,5 @@
 use crate::core::config::{Action, AppConfig};
+pub use crate::core::ui::{ContextMenuFlags, MenuCommand};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::{HANDLE, HWND};
@@ -21,15 +22,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{w, PCWSTR};
 
 const CF_UNICODETEXT_ID: u32 = 13;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MenuCommand {
-    Action(Action),
-    ToggleToolbar,
-    CopyPath,
-    ExportConfig,
-    ImportConfig,
-}
 
 const ID_NEXT: usize = 1001;
 const ID_PREV: usize = 1002;
@@ -69,25 +61,6 @@ fn fmt_menu_label(config: &AppConfig, text: &str, action: Option<Action>) -> Vec
         None => text.to_string(),
     };
     full.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-pub struct ContextMenuFlags {
-    pub has_image: bool,
-    pub can_prev: bool,
-    pub can_next: bool,
-    pub is_raw: bool,
-    pub raw_demosaiced: bool,
-    pub fit_mode: bool,
-    pub fullscreen: bool,
-    pub always_on_top: bool,
-    pub info_hud_visible: bool,
-    pub slideshow_active: bool,
-    pub gallery_visible: bool,
-    pub toolbar_visible: bool,
-    pub checkerboard: bool,
-    pub rating: u8,
-    pub pick_label: u8,
-    pub can_undo_meta: bool,
 }
 
 /// Displays the native Windows 11 RMB context menu at screen coordinates `(screen_x, screen_y)`.

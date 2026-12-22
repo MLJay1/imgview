@@ -1,4 +1,4 @@
-use crate::core::canvas::ViewTransform;
+use crate::core::canvas::{bake_transform_and_unpremultiply, ViewTransform};
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use windows::Win32::Foundation::{HANDLE, HWND};
@@ -98,59 +98,6 @@ pub fn show_file_properties(hwnd: HWND, path: &Path) -> Result<(), String> {
     }
 }
 
-/// Pure-Rust helper that bakes a D4 orientation/flip transform into a BGRA8 buffer
-/// and un-premultiplies straight alpha when `has_alpha` is true.
-pub fn bake_transform_and_unpremultiply(
-    width: u32,
-    height: u32,
-    bgra: &[u8],
-    has_alpha: bool,
-    transform: ViewTransform,
-) -> (u32, u32, Vec<u8>) {
-    if width == 0 || height == 0 {
-        return (0, 0, Vec::new());
-    }
-    let (out_w, out_h) = transform.effective_dimensions(width, height);
-    let mut out = if transform.is_identity() {
-        bgra.to_vec()
-    } else {
-        let mut rotated = vec![0u8; (out_w as usize) * (out_h as usize) * 4];
-        let cx_in = (width as f32 - 1.0) * 0.5;
-        let cy_in = (height as f32 - 1.0) * 0.5;
-        let cx_out = (out_w as f32 - 1.0) * 0.5;
-        let cy_out = (out_h as f32 - 1.0) * 0.5;
-        let w = width as usize;
-        let ow = out_w as usize;
-        for sy in 0..height {
-            let ry = sy as f32 - cy_in;
-            for sx in 0..width {
-                let rx = sx as f32 - cx_in;
-                let nx = rx * f32::from(transform.m11) + ry * f32::from(transform.m21) + cx_out;
-                let ny = rx * f32::from(transform.m12) + ry * f32::from(transform.m22) + cy_out;
-                let dx = (nx.round() as i32).clamp(0, out_w as i32 - 1) as usize;
-                let dy = (ny.round() as i32).clamp(0, out_h as i32 - 1) as usize;
-                let src_off = ((sy as usize) * w + (sx as usize)) * 4;
-                let dst_off = (dy * ow + dx) * 4;
-                rotated[dst_off..dst_off + 4].copy_from_slice(&bgra[src_off..src_off + 4]);
-            }
-        }
-        rotated
-    };
-
-    if has_alpha {
-        for px in out.chunks_exact_mut(4) {
-            let a = px[3] as u32;
-            if a > 0 && a < 255 {
-                px[0] = ((px[0] as u32 * 255 + a / 2) / a).min(255) as u8;
-                px[1] = ((px[1] as u32 * 255 + a / 2) / a).min(255) as u8;
-                px[2] = ((px[2] as u32 * 255 + a / 2) / a).min(255) as u8;
-            }
-        }
-    }
-
-    (out_w, out_h, out)
-}
-
 /// Copies the currently displayed upright image as a standard 32-bit bottom-up `CF_DIB`
 /// to the Windows clipboard for maximum compatibility across apps.
 pub fn copy_image_to_clipboard(
@@ -214,27 +161,5 @@ pub fn copy_image_to_clipboard(
         let ok = SetClipboardData(CF_DIB_ID, Some(HANDLE(hmem.0))).is_ok();
         let _ = CloseClipboard();
         ok
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn bake_transform_rotates_cw_and_unpremultiplies_alpha() {
-        // 2x1 image: left = semi-transparent red (premul R=100, A=128), right = opaque blue
-        let bgra = vec![
-            0, 0, 100, 128, // (0,0)
-            255, 0, 0, 255, // (1,0)
-        ];
-        let (ow, oh, out) =
-            bake_transform_and_unpremultiply(2, 1, &bgra, true, ViewTransform::ROTATE_CW);
-        assert_eq!((ow, oh), (1, 2));
-        // (0,0) rotated 90° CW -> (0,0) top; unpremul R ≈ 199..200
-        assert!(out[2] >= 198 && out[2] <= 201, "expected unpremul R~199, got {}", out[2]);
-        assert_eq!(out[3], 128);
-        // (1,0) rotated 90° CW -> (0,1) bottom; opaque blue
-        assert_eq!(&out[4..8], &[255, 0, 0, 255]);
     }
 }

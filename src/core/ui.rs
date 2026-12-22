@@ -1,6 +1,10 @@
+use crate::core::canvas::ViewTransform;
 use crate::core::config::{
     Action, AppConfig, DoubleClickAction, FileManagerPreference, TitlebarField, WheelBehavior,
 };
+use crate::core::decode::ImageMeta;
+use crate::core::metadata::ImageRatingMeta;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 pub const TOOLBAR_HEIGHT_DIP: f32 = 40.0;
@@ -9,6 +13,170 @@ pub const GALLERY_ITEM_W_DIP: f32 = 76.0;
 pub const GALLERY_ITEM_H_DIP: f32 = 82.0;
 pub const GALLERY_GAP_DIP: f32 = 8.0;
 pub const GALLERY_PAD_X_DIP: f32 = 12.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuCommand {
+    Action(Action),
+    ToggleToolbar,
+    CopyPath,
+    ExportConfig,
+    ImportConfig,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ContextMenuFlags {
+    pub has_image: bool,
+    pub can_prev: bool,
+    pub can_next: bool,
+    pub is_raw: bool,
+    pub raw_demosaiced: bool,
+    pub fit_mode: bool,
+    pub fullscreen: bool,
+    pub always_on_top: bool,
+    pub info_hud_visible: bool,
+    pub slideshow_active: bool,
+    pub gallery_visible: bool,
+    pub toolbar_visible: bool,
+    pub checkerboard: bool,
+    pub rating: u8,
+    pub pick_label: u8,
+    pub can_undo_meta: bool,
+}
+
+pub enum GalleryDragState {
+    Scrollbar {
+        grab_offset_dip: f32,
+    },
+    Strip {
+        start_x_dip: f32,
+        start_scroll_x: f32,
+        clicked_idx: Option<usize>,
+        moved: bool,
+    },
+}
+
+pub fn is_anim_candidate(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("gif") || e.eq_ignore_ascii_case("webp"))
+}
+
+pub fn find_sidecar_if_exists(path: &Path) -> Option<PathBuf> {
+    let stem = path.with_extension("xmp");
+    if stem.is_file() {
+        return Some(stem);
+    }
+    let mut appended = path.as_os_str().to_os_string();
+    appended.push(".xmp");
+    let full = PathBuf::from(appended);
+    full.is_file().then_some(full)
+}
+
+pub fn fit_rect_inside(bounds: DipRect, w: u32, h: u32) -> DipRect {
+    if w == 0 || h == 0 {
+        return bounds;
+    }
+    let scale = (bounds.width() / w as f32).min(bounds.height() / h as f32);
+    let dw = w as f32 * scale;
+    let dh = h as f32 * scale;
+    DipRect::new(
+        bounds.left + (bounds.width() - dw) * 0.5,
+        bounds.top + (bounds.height() - dh) * 0.5,
+        dw,
+        dh,
+    )
+}
+
+pub fn truncate_middle(s: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= max_chars || max_chars < 5 {
+        return s.to_string();
+    }
+    let keep_left = (max_chars - 1) / 2;
+    let keep_right = max_chars - 1 - keep_left;
+    let left: String = chars[..keep_left].iter().collect();
+    let right: String = chars[chars.len() - keep_right..].iter().collect();
+    format!("{left}…{right}")
+}
+
+pub fn format_titlebar(
+    config: &AppConfig,
+    path: Option<&Path>,
+    folder_pos: Option<(usize, usize)>,
+    meta: Option<&ImageMeta>,
+    rating_meta: ImageRatingMeta,
+    transform: ViewTransform,
+    zoom: f64,
+) -> String {
+    let mut parts = Vec::new();
+    for field in &config.titlebar_fields {
+        let val: Option<String> = match field {
+            TitlebarField::Filename => path
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned()),
+            TitlebarField::Index => folder_pos.map(|(i, n)| format!("{i}/{n} file(s)")),
+            TitlebarField::Zoom => meta.map(|m| {
+                let scale = if m.natural_width > 0
+                    && m.texture_width > 0
+                    && m.texture_width != m.natural_width
+                {
+                    f64::from(m.texture_width) / f64::from(m.natural_width)
+                } else {
+                    1.0
+                };
+                format!("{:.2}%", zoom * scale * 100.0)
+            }),
+            TitlebarField::Dimensions => meta.map(|m| {
+                let (w, h) = transform.effective_dimensions(m.natural_width, m.natural_height);
+                format!("{}×{}", format_thousands(w), format_thousands(h))
+            }),
+            TitlebarField::FileSize => meta.map(|m| format_file_size(m.file_size_bytes)),
+            TitlebarField::ColorSpace => meta.map(|m| m.color_space.clone()),
+            TitlebarField::Date => meta.and_then(|m| m.date_label.clone()),
+            TitlebarField::Rating => rating_meta.format_stars(),
+            TitlebarField::Flag => rating_meta.format_flag().map(str::to_string),
+            TitlebarField::AppName => Some("imgview".to_string()),
+        };
+        if let Some(v) = val
+            && !v.is_empty()
+        {
+            parts.push(v);
+        }
+    }
+    if parts.is_empty() {
+        "imgview".to_string()
+    } else {
+        parts.join(&config.titlebar_separator)
+    }
+}
+
+pub fn format_thousands(n: u32) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (idx, ch) in s.chars().rev().enumerate() {
+        if idx > 0 && idx % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out.chars().rev().collect()
+}
+
+pub fn format_file_size(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.2} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.1} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DipRect {
@@ -73,7 +241,7 @@ pub struct ToolbarLayout {
     pub separators_x: Vec<f32>,
 }
 
-/// Computes the centered Windows 11 Fluent toolbar layout (matching the ImageGlass inspiration).
+/// Computes the centered dark Fluent toolbar layout.
 pub fn compute_toolbar_layout(
     client_w_dip: f32,
     can_prev: bool,
@@ -91,8 +259,6 @@ pub fn compute_toolbar_layout(
     const SEP_GAP: f32 = 12.0;
     let y = (TOOLBAR_HEIGHT_DIP - BTN_H) * 0.5;
 
-    // Centered button groups:
-    // [Prev, Next] | [RotCCW, RotCW, FlipH, FlipV] | [Fit, 100%, Checker] | [RAW, Gallery, Reveal]
     let groups: &[&[(ToolbarIcon, bool, bool)]] = &[
         &[
             (ToolbarIcon::Prev, false, can_prev),
@@ -258,7 +424,6 @@ impl GalleryState {
         let strip_top = (client_h_dip - GALLERY_HEIGHT_DIP).max(0.0);
         let card_top = strip_top + (GALLERY_HEIGHT_DIP - GALLERY_ITEM_H_DIP) * 0.5;
         let content_w = Self::content_width(item_count);
-        // Center items horizontally when they all fit (matching your ImageGlass screenshot!).
         let start_x = if content_w < client_w_dip {
             (client_w_dip - content_w) * 0.5 + GALLERY_PAD_X_DIP
         } else {
@@ -352,7 +517,7 @@ impl GalleryState {
 
 /// Computes focus-outward, forward-biased thumbnail request indices so jumping to e.g.
 /// image `210 / 300` loads `210, 211, 209, 212, 208, ...` first, followed by lookahead
-/// radiating outward around the visible strip (`~114..300`) instead of starting from index `0`.
+/// radiating outward around the visible strip instead of starting from index `0`.
 pub fn prioritize_thumbnail_indices(
     item_count: usize,
     first_visible: usize,
@@ -372,7 +537,6 @@ pub fn prioritize_thumbnail_indices(
     };
 
     let mut out = Vec::with_capacity((last_excl - first) + 192);
-    // Tier 1: visible cards radiating outward from anchor (forward-biased).
     if anchor >= first && anchor < last_excl {
         out.push(anchor);
     }
@@ -392,7 +556,6 @@ pub fn prioritize_thumbnail_indices(
         }
     }
 
-    // Tier 2 (immediate ±32 lookahead) & Tier 3 (extended ±96 neighborhood pre-warm).
     for d in 1..=96usize {
         if let Some(fwd) = last_vis.checked_add(d)
             && fwd < item_count
@@ -413,7 +576,6 @@ pub struct TooltipState {
     pub text: String,
     pub anchor_x_dip: f32,
     pub anchor_y_dip: f32,
-    /// If true, draws below `anchor_y_dip`; if false, draws above `anchor_y_dip`.
     pub below: bool,
 }
 
@@ -452,25 +614,56 @@ pub fn toolbar_tooltip(icon: ToolbarIcon, config: &AppConfig) -> String {
 pub fn settings_tooltip(hit: &SettingsHit) -> Option<&'static str> {
     match hit {
         SettingsHit::CloseButton => Some("Close Settings (Esc)"),
-        SettingsHit::ToggleSingleInstance => Some("Open new files in this window instead of spawning a new window"),
+        SettingsHit::ToggleSingleInstance => {
+            Some("Open new files in this window instead of spawning a new window")
+        }
         SettingsHit::ToggleGallery => Some("Show or hide the bottom thumbnail strip"),
-        SettingsHit::ToggleGalleryOverflow => Some("Wrap from last image to first (and vice versa) when navigating"),
+        SettingsHit::ToggleGalleryOverflow => {
+            Some("Wrap from last image to first (and vice versa) when navigating")
+        }
         SettingsHit::ToggleToolbar => Some("Show or hide the top control bar"),
         SettingsHit::ToggleCheckerboard => Some("Show checkerboard behind transparent images"),
         SettingsHit::ToggleSidecars => Some("Write .xmp sidecars for RAW and unsupported formats"),
-        SettingsHit::TogglePreserveMtime => Some("Keep original Date Modified when rating or flagging"),
-        SettingsHit::ToggleAutoAdvance => Some("Automatically step to the next image after rating or flagging"),
-        SettingsHit::SetDoubleClick(DoubleClickAction::ToggleFullscreen) => Some("Double-clicking the image toggles borderless fullscreen"),
-        SettingsHit::SetDoubleClick(DoubleClickAction::ToggleZoomFit100) => Some("Double-clicking the image toggles Fit ↔ 100%"),
-        SettingsHit::SetDoubleClick(DoubleClickAction::None) => Some("Disable double-click action on the image"),
+        SettingsHit::TogglePreserveMtime => {
+            Some("Keep original Date Modified when rating or flagging")
+        }
+        SettingsHit::ToggleAutoAdvance => {
+            Some("Automatically step to the next image after rating or flagging")
+        }
+        SettingsHit::SetDoubleClick(DoubleClickAction::ToggleFullscreen) => {
+            Some("Double-clicking the image toggles borderless fullscreen")
+        }
+        SettingsHit::SetDoubleClick(DoubleClickAction::ToggleZoomFit100) => {
+            Some("Double-clicking the image toggles Fit ↔ 100%")
+        }
+        SettingsHit::SetDoubleClick(DoubleClickAction::None) => {
+            Some("Disable double-click action on the image")
+        }
         SettingsHit::SetWheelBehavior(WheelBehavior::Zoom) => Some("Scroll wheel zooms the image"),
-        SettingsHit::SetWheelBehavior(WheelBehavior::Navigate) => Some("Scroll wheel steps Prev/Next (Ctrl+Wheel always zooms)"),
-        SettingsHit::SetSlideshowInterval(_) => Some("Interval between slideshow images (press S to start/stop)"),
-        SettingsHit::SetFileManager(FileManagerPreference::Auto) => Some("Use RustyFiles if installed, else Windows Explorer"),
-        SettingsHit::SetFileManager(FileManagerPreference::RustyFiles) => Some("Always reveal files in RustyFiles"),
-        SettingsHit::SetFileManager(FileManagerPreference::WindowsExplorer) => Some("Always reveal files in Windows Explorer"),
+        SettingsHit::SetWheelBehavior(WheelBehavior::Navigate) => {
+            Some("Scroll wheel steps Prev/Next (Ctrl+Wheel always zooms)")
+        }
+        SettingsHit::SetSlideshowInterval(_) => {
+            Some("Interval between slideshow images (press S to start/stop)")
+        }
+        SettingsHit::SetFileManager(FileManagerPreference::Auto) => {
+            Some("Use RustyFiles if installed, else Windows Explorer")
+        }
+        SettingsHit::SetFileManager(FileManagerPreference::RustyFiles) => {
+            Some("Always reveal files in RustyFiles")
+        }
+        SettingsHit::SetFileManager(FileManagerPreference::WindowsExplorer) => {
+            Some("Always reveal files in Windows Explorer")
+        }
         SettingsHit::PickRustyFilesPath => Some("Browse for rustyfiles.exe"),
-        SettingsHit::RegisterDefaultApp => Some("Register imgview in Windows 11 Default Apps & Open With"),
+        #[cfg(windows)]
+        SettingsHit::RegisterDefaultApp => {
+            Some("Register imgview in Windows 11 Default Apps & Open With")
+        }
+        #[cfg(not(windows))]
+        SettingsHit::RegisterDefaultApp => {
+            Some("Install imgview.desktop and register MIME associations for your user")
+        }
         SettingsHit::UnregisterDefaultApp => Some("Remove imgview file-association registration"),
         SettingsHit::TitlebarRow { .. } => Some("Click to toggle  •  Drag to reorder"),
         SettingsHit::CaptureKeybind(_) => Some("Click, then press a key combo (Esc cancels)"),
@@ -502,7 +695,7 @@ impl ToastState {
     }
 }
 
-/// Minimal structured Windows 11 Fluent Settings overlay.
+/// Minimal structured Settings overlay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
     General,
@@ -535,6 +728,7 @@ pub const TITLEBAR_ROW_PITCH_DIP: f32 = 35.0;
 #[derive(Debug, Clone, Copy)]
 pub struct TitlebarDragState {
     pub field: TitlebarField,
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub from_index: usize,
     pub start_y_dip: f32,
     pub current_y_dip: f32,
@@ -588,7 +782,9 @@ pub enum SettingsHit {
     SetDoubleClick(DoubleClickAction),
     SetWheelBehavior(WheelBehavior),
     SetSlideshowInterval(u32),
+    #[cfg_attr(not(windows), allow(dead_code))]
     SetFileManager(FileManagerPreference),
+    #[cfg_attr(not(windows), allow(dead_code))]
     PickRustyFilesPath,
     RegisterDefaultApp,
     UnregisterDefaultApp,
@@ -627,7 +823,7 @@ pub struct SettingsLayout {
     pub max_scroll: f32,
 }
 
-/// Computes the exact Fluent Settings modal layout & hitboxes in DIPs (shared between renderer & mouse click).
+/// Computes the exact Settings modal layout & hitboxes in DIPs (shared between renderer & mouse click).
 pub fn compute_settings_layout(
     client_w_dip: f32,
     client_h_dip: f32,
@@ -686,7 +882,6 @@ pub fn compute_settings_layout(
                 y += 40.0;
             }
             y += 10.0;
-            // Double-click canvas selector
             let dbl_w = 128.0;
             for (i, action) in [
                 DoubleClickAction::ToggleFullscreen,
@@ -702,7 +897,6 @@ pub fn compute_settings_layout(
                 });
             }
             y += 60.0;
-            // Mouse wheel behavior selector
             let wh_w = 148.0;
             for (i, mode) in [WheelBehavior::Zoom, WheelBehavior::Navigate]
                 .into_iter()
@@ -714,7 +908,6 @@ pub fn compute_settings_layout(
                 });
             }
             y += 60.0;
-            // Slideshow speed selector
             let sl_w = 72.0;
             for (i, ms) in [2000u32, 3000, 5000, 10000].into_iter().enumerate() {
                 hits.push(SettingsHitBox {
@@ -723,28 +916,29 @@ pub fn compute_settings_layout(
                 });
             }
             y += 60.0;
-            // File manager preference selector pills
-            let pill_w = 128.0;
-            let prefs = [
-                FileManagerPreference::Auto,
-                FileManagerPreference::RustyFiles,
-                FileManagerPreference::WindowsExplorer,
-            ];
-            for (i, pref) in prefs.into_iter().enumerate() {
-                let r = DipRect::new(inner_x + (i as f32) * (pill_w + 8.0), y + 22.0, pill_w, 28.0);
+            #[cfg(windows)]
+            {
+                let pill_w = 128.0;
+                let prefs = [
+                    FileManagerPreference::Auto,
+                    FileManagerPreference::RustyFiles,
+                    FileManagerPreference::WindowsExplorer,
+                ];
+                for (i, pref) in prefs.into_iter().enumerate() {
+                    let r = DipRect::new(inner_x + (i as f32) * (pill_w + 8.0), y + 22.0, pill_w, 28.0);
+                    hits.push(SettingsHitBox {
+                        rect: r,
+                        hit: SettingsHit::SetFileManager(pref),
+                    });
+                }
+                y += 62.0;
                 hits.push(SettingsHitBox {
-                    rect: r,
-                    hit: SettingsHit::SetFileManager(pref),
+                    rect: DipRect::new(inner_x, y + 22.0, 210.0, 30.0),
+                    hit: SettingsHit::PickRustyFilesPath,
                 });
+                y += 66.0;
             }
-            y += 62.0;
-            // Choose RustyFiles .exe button
-            hits.push(SettingsHitBox {
-                rect: DipRect::new(inner_x, y + 22.0, 210.0, 30.0),
-                hit: SettingsHit::PickRustyFilesPath,
-            });
-            y += 66.0;
-            // Windows 11 Default Apps Registration buttons
+            // Default Apps / desktop registration buttons
             hits.push(SettingsHitBox {
                 rect: DipRect::new(inner_x, y + 22.0, 224.0, 30.0),
                 hit: SettingsHit::RegisterDefaultApp,
@@ -756,7 +950,6 @@ pub fn compute_settings_layout(
             y += 64.0;
         }
         SettingsTab::Titlebar => {
-            // Separator presets
             let sep_w = 104.0;
             for (i, &(sep, _)) in SEPARATORS.iter().enumerate() {
                 hits.push(SettingsHitBox {
@@ -765,7 +958,6 @@ pub fn compute_settings_layout(
                 });
             }
             y += 60.0;
-            // Hint row ("Click to toggle • Drag to reorder")
             y += 22.0;
             titlebar_list_top_dip = y;
 
@@ -892,7 +1084,6 @@ mod tests {
         let visible = g.visible_items(300, 1280.0, 800.0);
         let first = visible.first().unwrap().index;
         let last_excl = visible.last().unwrap().index + 1;
-        // 210 should sit roughly in the middle of the visible slice.
         assert!(first < 206 && last_excl > 214, "got visible {first}..{last_excl}");
 
         let order = prioritize_thumbnail_indices(300, first, last_excl, Some(210));

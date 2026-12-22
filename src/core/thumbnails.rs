@@ -8,6 +8,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+#[cfg(windows)]
 use windows::Win32::System::Threading::{
     GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
 };
@@ -28,6 +29,7 @@ pub struct DecodedThumbnail {
     pub width: u32,
     pub height: u32,
     pub bgra: Vec<u8>,
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub has_alpha: bool,
 }
 
@@ -386,6 +388,7 @@ fn is_jpeg_extension(path: &Path) -> bool {
         })
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn is_jxl_extension(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
@@ -528,6 +531,7 @@ pub fn decode_thumbnail_with_max_dim(path: &Path, max_dim: u32) -> Option<Decode
         }
     }
 
+    #[cfg(windows)]
     if !is_raw_extension(path)
         && !is_jxl_extension(path)
         && let Some(thumb) = crate::platform::windows::wic::decode_wic_thumbnail(path, max_dim, None)
@@ -604,10 +608,17 @@ impl ThumbnailScheduler {
             std::thread::Builder::new()
                 .name(format!("imgview-thumb-worker-{idx}"))
                 .spawn(move || {
-                    unsafe {
-                        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                    #[cfg(windows)]
+                    {
+                        unsafe {
+                            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                        }
+                        crate::platform::windows::wic::ensure_com_initialized();
                     }
-                    crate::platform::windows::wic::ensure_com_initialized();
+                    #[cfg(target_os = "linux")]
+                    unsafe {
+                        let _ = libc::nice(5);
+                    }
 
                     loop {
                         let item = {

@@ -79,11 +79,13 @@ pub struct ImageMeta {
 pub struct AnimFrame {
     pub bgra: Vec<u8>,
     pub delay_ms: u32,
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub has_alpha: bool,
 }
 
 #[derive(Debug, Clone)]
 pub struct DecodedAnimation {
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub path: PathBuf,
     pub width: u32,
     pub height: u32,
@@ -103,16 +105,78 @@ pub const STANDARD_EXTENSIONS: &[&str] = &[
     "jxl", "heic", "heif", "hif", "avif", "jxr",
 ];
 
-fn is_wic_only_extension(path: &Path) -> bool {
-    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
-        return false;
-    };
-    matches!(
-        ext.to_ascii_lowercase().as_str(),
-        "heic" | "heif" | "hif" | "avif" | "jxr"
-    )
+fn is_jxl_magic(bytes: &[u8]) -> bool {
+    if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0x0A {
+        return true;
+    }
+    bytes.len() >= 12
+        && bytes[0..12]
+            == [
+                0x00, 0x00, 0x00, 0x0C, 0x4A, 0x58, 0x4C, 0x20, 0x0D, 0x0A, 0x87, 0x0A,
+            ]
 }
 
+fn ftyp_brand_matches(bytes: &[u8], brands: &[&[u8; 4]]) -> bool {
+    if bytes.len() < 12 || &bytes[4..8] != b"ftyp" {
+        return false;
+    }
+    let box_size = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+    let end = if box_size >= 16 {
+        box_size.min(bytes.len())
+    } else {
+        bytes.len().min(64)
+    };
+    let major = &bytes[8..12];
+    if brands.iter().any(|b| major == *b) {
+        return true;
+    }
+    let mut off = 16;
+    while off + 4 <= end {
+        let compat = &bytes[off..off + 4];
+        if brands.iter().any(|b| compat == *b) {
+            return true;
+        }
+        off += 4;
+    }
+    false
+}
+
+pub fn is_avif_magic(bytes: &[u8]) -> bool {
+    ftyp_brand_matches(bytes, &[b"avif", b"avis"])
+}
+
+pub fn is_heic_magic(bytes: &[u8]) -> bool {
+    ftyp_brand_matches(bytes, &[b"heic", b"heix", b"hevc", b"hevx", b"mif1", b"msf1"])
+}
+
+fn is_avif_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("avif"))
+}
+
+fn is_heic_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| {
+            e.eq_ignore_ascii_case("heic")
+                || e.eq_ignore_ascii_case("heif")
+                || e.eq_ignore_ascii_case("hif")
+        })
+}
+
+fn is_jxr_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("jxr"))
+}
+
+#[cfg(windows)]
+fn is_wic_only_extension(path: &Path) -> bool {
+    is_jxr_extension(path)
+}
+
+#[cfg(windows)]
 fn wic_format_label(path: &Path) -> &'static str {
     let ext = path
         .extension()
@@ -146,17 +210,6 @@ pub fn is_supported_extension(path: &Path) -> bool {
     };
     let lower = ext.to_ascii_lowercase();
     STANDARD_EXTENSIONS.contains(&lower.as_str()) || RAW_EXTENSIONS.contains(&lower.as_str())
-}
-
-fn is_jxl_magic(bytes: &[u8]) -> bool {
-    if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0x0A {
-        return true;
-    }
-    bytes.len() >= 12
-        && bytes[0..12]
-            == [
-                0x00, 0x00, 0x00, 0x0C, 0x4A, 0x58, 0x4C, 0x20, 0x0D, 0x0A, 0x87, 0x0A,
-            ]
 }
 
 #[derive(Debug, Default)]
@@ -1433,6 +1486,7 @@ fn format_system_time_utc_approx(t: SystemTime) -> Option<String> {
     ))
 }
 
+#[cfg(windows)]
 fn decode_via_wic(path: &Path, file_size_bytes: u64) -> Result<DecodedImage, String> {
     let wic = crate::platform::windows::wic::decode_wic_full(path)?;
     let mut bgra = wic.bgra_straight;
@@ -1461,20 +1515,71 @@ fn decode_via_wic(path: &Path, file_size_bytes: u64) -> Result<DecodedImage, Str
     })
 }
 
+struct HeicDecoded {
+    width: u32,
+    height: u32,
+    bgra_straight: Vec<u8>,
+    has_alpha: bool,
+    icc: Option<Vec<u8>>,
+    exif: ExifSummary,
+}
+
+fn decode_heic_bytes(bytes: &[u8]) -> Result<HeicDecoded, String> {
+    let (icc, exif) = if let Ok(ctx) = heic_rs::context::Context::open(bytes) {
+        let primary = ctx.images().into_iter().next();
+        let icc = primary
+            .and_then(|id| ctx.props(id).ok())
+            .and_then(|p| ctx.icc(&p).map(|b| b.to_vec()));
+        let exif = primary
+            .and_then(|id| ctx.exif(id).ok().flatten())
+            .and_then(|item| heic_rs::metadata::exif_tiff(item).ok())
+            .map(parse_exif_from_raw_tiff)
+            .unwrap_or_default();
+        (icc, exif)
+    } else {
+        (None, ExifSummary::default())
+    };
+
+    let options = heic_rs::DecodeOptions {
+        layout: heic_rs::PixelLayout::Bgra8,
+        apply_transforms: true,
+        decode_alpha: true,
+        ..heic_rs::DecodeOptions::default()
+    };
+    let image = heic_rs::decode(bytes, &options).map_err(|e| format!("HEIC decode failed: {e}"))?;
+    let has_alpha = image.data.chunks_exact(4).any(|px| px[3] != 255);
+    Ok(HeicDecoded {
+        width: image.width,
+        height: image.height,
+        bgra_straight: image.data,
+        has_alpha,
+        icc,
+        exif,
+    })
+}
+
 /// Decodes an image file with the requested mode (`FastPreview` or `RawDemosaic`).
 pub fn decode_file_with_mode(path: &Path, mode: DecodeMode) -> Result<DecodedImage, String> {
     if is_raw_extension(path) {
         return decode_raw_file(path, mode);
     }
+    #[cfg(windows)]
     if is_wic_only_extension(path) {
         let size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
         return decode_via_wic(path, size);
+    }
+    #[cfg(not(windows))]
+    if is_jxr_extension(path) {
+        return Err("JPEG XR (.jxr) is only supported on Windows".to_string());
     }
     let bytes = fs::read(path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
     let file_size_bytes = bytes.len() as u64;
     let mut decoded = match decode_bytes(&bytes, file_size_bytes, path) {
         Ok(d) => d,
+        #[cfg(windows)]
         Err(first_err) => decode_via_wic(path, file_size_bytes).map_err(|_| first_err)?,
+        #[cfg(not(windows))]
+        Err(first_err) => return Err(first_err),
     };
     if decoded.meta.date_label.is_none() {
         decoded.meta.date_label = format_file_mtime(path);
@@ -1591,6 +1696,26 @@ pub fn decode_for_thumbnail_fallback(path: &Path, max_dim: u32) -> Option<(u32, 
                 jxl.icc_to_apply,
                 ViewTransform::IDENTITY,
             )
+        } else if is_avif_extension(path) || is_avif_magic(&bytes) {
+            let avif = crate::core::avif::decode_avif_bytes(&bytes).ok()?;
+            (
+                avif.width,
+                avif.height,
+                avif.bgra_straight,
+                avif.has_alpha,
+                None,
+                ViewTransform::IDENTITY,
+            )
+        } else if is_heic_extension(path) || is_heic_magic(&bytes) {
+            let heic = decode_heic_bytes(&bytes).ok()?;
+            (
+                heic.width,
+                heic.height,
+                heic.bgra_straight,
+                heic.has_alpha,
+                heic.icc,
+                ViewTransform::IDENTITY,
+            )
         } else if is_jpeg_magic(&bytes) {
             let exif_summary = parse_exif_from_container(&bytes);
             let (w, h, bgra_straight, icc) = decode_jpeg_direct_bgra(&bytes).ok()?;
@@ -1693,6 +1818,41 @@ pub fn decode_bytes(
             ViewTransform::IDENTITY,
             jxl.exif.date_taken,
             jxl.exif.details,
+        )
+    } else if is_avif_extension(path) || is_avif_magic(bytes) {
+        let avif = crate::core::avif::decode_avif_bytes(bytes)?;
+        (
+            avif.width,
+            avif.height,
+            avif.bgra_straight,
+            avif.has_alpha,
+            None,
+            "sRGB".to_string(),
+            "AVIF",
+            ViewTransform::IDENTITY,
+            None,
+            ExifDetails::default(),
+        )
+    } else if is_heic_extension(path) || is_heic_magic(bytes) {
+        let heic = decode_heic_bytes(bytes)?;
+        let color_space = if let Some(ref icc_bytes) = heic.icc {
+            friendly_icc_label(icc_bytes)
+        } else {
+            heic.exif
+                .exif_color_space
+                .unwrap_or_else(|| "sRGB".to_string())
+        };
+        (
+            heic.width,
+            heic.height,
+            heic.bgra_straight,
+            heic.has_alpha,
+            heic.icc,
+            color_space,
+            "HEIC",
+            ViewTransform::IDENTITY,
+            heic.exif.date_taken,
+            heic.exif.details,
         )
     } else if is_jpeg_magic(bytes) {
         let exif_summary = parse_exif_from_container(bytes);
@@ -2053,5 +2213,34 @@ mod tests {
                 "strip demosaic differed from stock RawDevelop by {max_diff} on {raw_file}"
             );
         }
+    }
+
+    #[test]
+    fn avif_and_heic_magic_and_extensions_are_detected() {
+        let avif_hdr = b"\x00\x00\x00\x18ftypavif\x00\x00\x00\x00mif1avif";
+        let avis_hdr = b"\x00\x00\x00\x14ftypavis\x00\x00\x00\x00msf1";
+        let heic_hdr = b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00mif1heic";
+        let mif1_hdr = b"\x00\x00\x00\x18ftypmif1\x00\x00\x00\x00heix";
+
+        assert!(is_avif_magic(avif_hdr));
+        assert!(is_avif_magic(avis_hdr));
+        assert!(!is_avif_magic(heic_hdr));
+
+        assert!(is_heic_magic(heic_hdr));
+        assert!(is_heic_magic(mif1_hdr));
+        assert!(is_heic_extension(Path::new("photo.HEIC")));
+        assert!(is_heic_extension(Path::new("photo.heif")));
+        assert!(is_avif_extension(Path::new("photo.avif")));
+        assert!(is_supported_extension(Path::new("photo.avif")));
+        assert!(is_supported_extension(Path::new("photo.heic")));
+        assert!(is_jxr_extension(Path::new("photo.jxr")));
+    }
+
+    #[test]
+    fn invalid_avif_and_heic_payloads_return_errors_without_panicking() {
+        let bad_avif = b"\x00\x00\x00\x10ftypavif\x00\x00\x00\x00";
+        assert!(decode_bytes(bad_avif, bad_avif.len() as u64, Path::new("bad.avif")).is_err());
+        let bad_heic = b"\x00\x00\x00\x10ftypheic\x00\x00\x00\x00";
+        assert!(decode_bytes(bad_heic, bad_heic.len() as u64, Path::new("bad.heic")).is_err());
     }
 }

@@ -1,4 +1,4 @@
-#![cfg_attr(not(test), windows_subsystem = "windows")]
+#![cfg_attr(all(target_os = "windows", not(test)), windows_subsystem = "windows")]
 
 mod core;
 mod platform;
@@ -6,15 +6,27 @@ mod platform;
 use crate::core::config::AppConfig;
 use std::path::PathBuf;
 
+#[cfg(target_os = "windows")]
+use crate::platform::windows::{pipe, register, window};
+
+#[cfg(target_os = "linux")]
+use crate::platform::linux::{pipe, register, window};
+
 fn main() {
     let first_arg = std::env::args_os().nth(1);
     if let Some(ref arg) = first_arg {
         if arg == "--register" {
-            let _ = platform::windows::register::register_default_app();
+            if let Err(err) = register::register_default_app() {
+                eprintln!("imgview register failed: {err}");
+                std::process::exit(1);
+            }
             return;
         }
         if arg == "--unregister" {
-            let _ = platform::windows::register::unregister_default_app();
+            if let Err(err) = register::unregister_default_app() {
+                eprintln!("imgview unregister failed: {err}");
+                std::process::exit(1);
+            }
             return;
         }
         if arg == "--migrate-config" {
@@ -34,17 +46,15 @@ fn main() {
         .unwrap_or_default();
 
     // Only attempt single-instance IPC when the user explicitly opted in (default is false -> 0 ms cost).
-    if config.single_instance
-        && platform::windows::pipe::try_send_to_existing_instance(initial_path.as_deref())
-    {
+    if config.single_instance && pipe::try_send_to_existing_instance(initial_path.as_deref()) {
         return;
     }
 
     // Kick off Priority-0 image decode immediately on a background thread
-    // before DPI/COM/Win32/D3D11 startup runs on the main thread!
-    let early_decode = initial_path.map(platform::windows::window::start_early_decode);
+    // before DPI/COM/Win32/D3D11 or Wayland/X11/wgpu startup runs on the main thread!
+    let early_decode = initial_path.map(window::start_early_decode);
 
-    if let Err(err) = platform::windows::window::run(config, early_decode) {
+    if let Err(err) = window::run(config, early_decode) {
         eprintln!("imgview error: {err:?}");
     }
 }

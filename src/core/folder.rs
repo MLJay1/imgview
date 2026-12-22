@@ -139,13 +139,22 @@ impl FolderIndex {
     }
 
     pub fn find_index(&self, path: &Path) -> Option<usize> {
+        if let Some(exact) = self.items.iter().position(|p| p == path) {
+            return Some(exact);
+        }
         // Case-insensitive filename match on Windows to handle Explorer/RustyFiles casing variations.
-        let target_name = path.file_name().map(|n| n.to_string_lossy().to_lowercase())?;
-        self.items.iter().position(|p| {
-            p == path
-                || p.file_name()
+        #[cfg(windows)]
+        {
+            let target_name = path.file_name().map(|n| n.to_string_lossy().to_lowercase())?;
+            return self.items.iter().position(|p| {
+                p.file_name()
                     .is_some_and(|n| n.to_string_lossy().to_lowercase() == target_name)
-        })
+            });
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
     }
 
     #[allow(dead_code)]
@@ -315,9 +324,33 @@ impl FolderIndex {
     }
 }
 
-/// Pure-Rust fallback natural string comparator (used in portable unit tests;
+/// Scans `dir` for supported image/RAW files and sorts them with the pure-Rust natural comparator.
+#[cfg_attr(windows, allow(dead_code))]
+pub fn scan_folder_natural_portable(dir: &Path) -> Vec<PathBuf> {
+    let Ok(read_dir) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut entries: Vec<(PathBuf, String)> = Vec::new();
+    for entry in read_dir.flatten() {
+        let path = entry.path();
+        if !crate::core::decode::is_supported_extension(&path) {
+            continue;
+        }
+        if let Ok(ft) = entry.file_type()
+            && ft.is_dir()
+        {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        entries.push((path, name));
+    }
+    entries.sort_by(|a, b| natural_cmp_fallback(&a.1, &b.1));
+    entries.into_iter().map(|(p, _)| p).collect()
+}
+
+/// Pure-Rust natural string comparator (used on Linux and in portable unit tests;
 /// Windows runtime uses native `StrCmpLogicalW` for exact Explorer parity).
-#[allow(dead_code)]
+#[cfg_attr(all(windows, not(test)), allow(dead_code))]
 pub fn natural_cmp_fallback(a: &str, b: &str) -> std::cmp::Ordering {
     let mut ai = a.chars().peekable();
     let mut bi = b.chars().peekable();

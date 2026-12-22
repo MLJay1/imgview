@@ -3,7 +3,7 @@ use crate::core::cache::{
     DEFAULT_RAM_CACHE_BYTES,
 };
 use crate::core::canvas::{CanvasCamera, ViewTransform, ViewportRect};
-use crate::core::config::{Action, AppConfig, DoubleClickAction, KeyChord, TitlebarField, WheelBehavior};
+use crate::core::config::{Action, AppConfig, DoubleClickAction, KeyChord, WheelBehavior};
 use crate::core::decode::{
     decode_animation, decode_file, is_cr3_extension, is_raw_extension, DecodedAnimation, DecodeMode,
     DecodedImage, ImageMeta,
@@ -32,11 +32,12 @@ use crate::platform::windows::reveal::reveal_in_file_manager;
 use crate::platform::windows::shell_ops::{
     copy_image_to_clipboard, move_to_recycle_bin, show_file_properties,
 };
-use crate::platform::windows::ui::{
-    compute_settings_layout, compute_toolbar_layout, hit_test_settings, ordered_titlebar_fields,
-    prioritize_thumbnail_indices, settings_tooltip, titlebar_insert_index, toolbar_tooltip,
-    GalleryState, SettingsHit, SettingsState, TitlebarDragState, ToastState, ToolbarIcon,
-    ToolbarLayout, TooltipState, GALLERY_HEIGHT_DIP, TOOLBAR_HEIGHT_DIP,
+use crate::core::ui::{
+    compute_settings_layout, compute_toolbar_layout, find_sidecar_if_exists, format_titlebar,
+    hit_test_settings, is_anim_candidate, ordered_titlebar_fields, prioritize_thumbnail_indices,
+    settings_tooltip, titlebar_insert_index, toolbar_tooltip, GalleryDragState, GalleryState,
+    SettingsHit, SettingsState, TitlebarDragState, ToastState, ToolbarIcon, ToolbarLayout,
+    TooltipState, GALLERY_HEIGHT_DIP, TOOLBAR_HEIGHT_DIP,
 };
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -231,35 +232,6 @@ fn spawn_anim_decode(hwnd: HWND, alive: Arc<AtomicBool>, path: PathBuf, generati
             }
         })
         .ok();
-}
-
-enum GalleryDragState {
-    Scrollbar {
-        grab_offset_dip: f32,
-    },
-    Strip {
-        start_x_dip: f32,
-        start_scroll_x: f32,
-        clicked_idx: Option<usize>,
-        moved: bool,
-    },
-}
-
-fn is_anim_candidate(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("gif") || e.eq_ignore_ascii_case("webp"))
-}
-
-fn find_sidecar_if_exists(path: &Path) -> Option<PathBuf> {
-    let stem = path.with_extension("xmp");
-    if stem.is_file() {
-        return Some(stem);
-    }
-    let mut appended = path.as_os_str().to_os_string();
-    appended.push(".xmp");
-    let full = PathBuf::from(appended);
-    full.is_file().then_some(full)
 }
 
 /// Deferred Win32 side effects executed AFTER dropping `RefCell<WindowState>` borrow
@@ -3408,81 +3380,5 @@ fn with_modifiers(key: &str) -> KeyChord {
             alt: alt_down && !is_altgr,
             key: key.to_string(),
         }
-    }
-}
-
-pub fn format_titlebar(
-    config: &AppConfig,
-    path: Option<&Path>,
-    folder_pos: Option<(usize, usize)>,
-    meta: Option<&ImageMeta>,
-    rating_meta: ImageRatingMeta,
-    transform: ViewTransform,
-    zoom: f64,
-) -> String {
-    let mut parts = Vec::new();
-    for field in &config.titlebar_fields {
-        let val: Option<String> = match field {
-            TitlebarField::Filename => path
-                .and_then(|p| p.file_name())
-                .map(|n| n.to_string_lossy().into_owned()),
-            TitlebarField::Index => folder_pos.map(|(i, n)| format!("{i}/{n} file(s)")),
-            TitlebarField::Zoom => meta.map(|m| {
-                let scale = if m.natural_width > 0 && m.texture_width > 0 && m.texture_width != m.natural_width {
-                    f64::from(m.texture_width) / f64::from(m.natural_width)
-                } else {
-                    1.0
-                };
-                format!("{:.2}%", zoom * scale * 100.0)
-            }),
-            TitlebarField::Dimensions => meta.map(|m| {
-                let (w, h) = transform.effective_dimensions(m.natural_width, m.natural_height);
-                format!("{}×{}", format_thousands(w), format_thousands(h))
-            }),
-            TitlebarField::FileSize => meta.map(|m| format_file_size(m.file_size_bytes)),
-            TitlebarField::ColorSpace => meta.map(|m| m.color_space.clone()),
-            TitlebarField::Date => meta.and_then(|m| m.date_label.clone()),
-            TitlebarField::Rating => rating_meta.format_stars(),
-            TitlebarField::Flag => rating_meta.format_flag().map(str::to_string),
-            TitlebarField::AppName => Some("imgview".to_string()),
-        };
-        if let Some(v) = val
-            && !v.is_empty()
-        {
-            parts.push(v);
-        }
-    }
-    if parts.is_empty() {
-        "imgview".to_string()
-    } else {
-        parts.join(&config.titlebar_separator)
-    }
-}
-
-fn format_thousands(n: u32) -> String {
-    let s = n.to_string();
-    let mut out = String::with_capacity(s.len() + s.len() / 3);
-    for (idx, ch) in s.chars().rev().enumerate() {
-        if idx > 0 && idx % 3 == 0 {
-            out.push(',');
-        }
-        out.push(ch);
-    }
-    out.chars().rev().collect()
-}
-
-fn format_file_size(bytes: u64) -> String {
-    const KB: f64 = 1024.0;
-    const MB: f64 = KB * 1024.0;
-    const GB: f64 = MB * 1024.0;
-    let b = bytes as f64;
-    if b >= GB {
-        format!("{:.2} GB", b / GB)
-    } else if b >= MB {
-        format!("{:.2} MB", b / MB)
-    } else if b >= KB {
-        format!("{:.1} KB", b / KB)
-    } else {
-        format!("{bytes} B")
     }
 }

@@ -1,18 +1,23 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
+#[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
+#[cfg(windows)]
 use windows::Win32::Foundation::{CloseHandle, FILETIME, INVALID_HANDLE_VALUE};
+#[cfg(windows)]
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, GetFileTime, MoveFileExW, ReplaceFileW, SetFileTime, FILE_ATTRIBUTE_NORMAL,
     FILE_GENERIC_READ, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES,
     MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, OPEN_EXISTING, REPLACE_FILE_FLAGS,
 };
+#[cfg(windows)]
 use windows::Win32::UI::Shell::{SHChangeNotify, SHCNE_UPDATEITEM, SHCNF_PATHW};
+#[cfg(windows)]
 use windows::core::PCWSTR;
 
 /// PickLabel values following the digiKam / XMP-digiKam standard.
@@ -1389,6 +1394,7 @@ pub enum WriteOutcome {
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
+#[cfg(windows)]
 fn to_wide_null(path: &Path) -> Vec<u16> {
     path.as_os_str()
         .encode_wide()
@@ -1396,6 +1402,7 @@ fn to_wide_null(path: &Path) -> Vec<u16> {
         .collect()
 }
 
+#[cfg(windows)]
 fn read_file_times(path: &Path) -> Option<(FILETIME, FILETIME, FILETIME)> {
     let wide = to_wide_null(path);
     unsafe {
@@ -1421,6 +1428,7 @@ fn read_file_times(path: &Path) -> Option<(FILETIME, FILETIME, FILETIME)> {
     }
 }
 
+#[cfg(windows)]
 fn restore_file_times(path: &Path, times: (FILETIME, FILETIME, FILETIME)) {
     let wide = to_wide_null(path);
     unsafe {
@@ -1440,6 +1448,7 @@ fn restore_file_times(path: &Path, times: (FILETIME, FILETIME, FILETIME)) {
     }
 }
 
+#[cfg(windows)]
 fn notify_shell_item_updated(path: &Path) {
     let wide = to_wide_null(path);
     unsafe {
@@ -1458,6 +1467,7 @@ fn notify_shell_item_updated(path: &Path) {
 /// 3. `ReplaceFileW` (preserving ACLs/streams) or `MoveFileExW` for brand-new files, with retry
 /// 4. Optionally restore original `LastWriteTime` (`mtime`)
 /// 5. `SHChangeNotify(SHCNE_UPDATEITEM)` so Explorer immediately refreshes stars
+#[cfg(windows)]
 pub fn atomic_write_file(
     target: &Path,
     new_bytes: &[u8],
@@ -1537,6 +1547,67 @@ pub fn atomic_write_file(
         restore_file_times(target, times);
     }
     notify_shell_item_updated(target);
+    Ok(())
+}
+
+/// Crash-safe POSIX atomic file write:
+/// 1. Capture existing mtime & permissions (if target exists)
+/// 2. Write full bytes to a sibling temp file & `sync_all()`
+/// 3. Restore original permissions and optional `mtime` via `set_modified()`
+/// 4. Atomically `fs::rename()` over target and best-effort fsync parent dir
+#[cfg(not(windows))]
+pub fn atomic_write_file(
+    target: &Path,
+    new_bytes: &[u8],
+    preserve_mtime: bool,
+) -> Result<(), String> {
+    let parent = target
+        .parent()
+        .ok_or_else(|| "Target file has no parent directory".to_string())?;
+    let parent_dir = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    let file_name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".to_string());
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let tmp_path = parent_dir.join(format!(".{file_name}.imgview.tmp.{pid}.{seq}"));
+
+    let existing_meta = fs::metadata(target).ok();
+    let saved_mtime = if preserve_mtime {
+        existing_meta.as_ref().and_then(|m| m.modified().ok())
+    } else {
+        None
+    };
+    let saved_perms = existing_meta.as_ref().map(|m| m.permissions());
+
+    {
+        let mut f = fs::File::create(&tmp_path)
+            .map_err(|e| format!("Failed to create temp file: {e}"))?;
+        if let Err(e) = f.write_all(new_bytes).and_then(|()| f.sync_all()) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("Failed to flush temp file: {e}"));
+        }
+        if let Some(perms) = saved_perms {
+            let _ = f.set_permissions(perms);
+        }
+        if let Some(mtime) = saved_mtime {
+            let _ = f.set_modified(mtime);
+        }
+    }
+
+    if let Err(e) = fs::rename(&tmp_path, target) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Atomic replace failed: {e}"));
+    }
+
+    if let Ok(dir) = fs::File::open(parent_dir) {
+        let _ = dir.sync_all();
+    }
     Ok(())
 }
 

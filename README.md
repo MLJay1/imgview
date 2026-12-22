@@ -1,24 +1,32 @@
 # imgview
 
-A Windows image viewer written in Rust using Win32, Direct2D, and Direct3D 11. Built for browsing folders, viewing standard/JXL/RAW images, and culling photos with star ratings and accept/reject flags.
+A fast, lightweight image viewer for **Windows** and **Linux** written in Rust. Built for browsing folders, viewing standard/JXL/AVIF/HEIC/RAW images, and culling photos with star ratings and accept/reject flags.
+
+- **Windows backend:** Native Win32, Direct2D, Direct3D 11, and WIC fallback.
+- **Linux backend:** `winit` (Wayland & X11) + `wgpu` (**Vulkan** primary, **OpenGL** automatic fallback) + `glyphon` text rendering + XDG Desktop Portal file dialogs.
 
 ## Features
 
 - Standard formats: JPEG, PNG, WebP, GIF, BMP, TIFF, ICO, TGA, QOI
 - JPEG XL (`.jxl`) via `jxl-oxide`
-- HEIC/HEIF, AVIF, and JPEG XR via Windows Imaging Component (WIC)
+- AVIF (`.avif`) out of the box on **both Windows and Linux** via pure-Rust `avif-parse` + `rav1d` + `yuv` (release builds enable `--features avif-asm` for AVX2/AVX-512 speed)
+- HEIC/HEIF (`.heic`, `.heif`, `.hif`) out of the box on **both Windows and Linux** via pure-Rust `heic-rs`
+- JPEG XR (`.jxr`) via Windows Imaging Component (WIC) on Windows
 - Camera RAW formats (CR2, CR3, NEF, ARW, DNG, RAF, ORF, RW2, PEF, SRW, and others): loads the embedded JPEG preview by default, with optional direct demosaicing (`D`)
 - Star ratings (1–5) and accept/reject flags (`XMP:Rating`, `MicrosoftPhoto:Rating`, `digiKam:PickLabel`)
 - Gallery thumbnail strip with rating/flag filtering, EXIF + histogram overlay (`I`), and basic slideshow
-- Per-user Windows file association registration (no admin rights required)
-- Configurable keybinds, titlebar fields, and behavior in Settings (`Ctrl+,`), stored in `%APPDATA%\imgview\config.json`
+- Per-user file association registration (no admin / `sudo` required)
+- Configurable keybinds, titlebar fields, and behavior in Settings (`Ctrl+,`), stored in:
+  - Windows: `%APPDATA%\imgview\config.json`
+  - Linux: `$XDG_CONFIG_HOME/imgview/config.json` (default `~/.config/imgview/config.json`)
 
 ## Install
 
 ### Download (recommended)
 
+**Windows:**
 1. Download `imgview.exe` from the [Releases](https://github.com/MLJay1/imgview/releases) page.
-2. Put it wherever you want and run it directly (it is a single standalone executable).
+2. Put it wherever you want and run it directly (standalone executable).
 3. Optional — register it in Windows **Open With** and **Settings -> Apps -> Default apps**:
    ```powershell
    .\imgview.exe --register
@@ -28,23 +36,35 @@ A Windows image viewer written in Rust using Win32, Direct2D, and Direct3D 11. B
    .\imgview.exe --unregister
    ```
 
+**Linux (`x86_64`, glibc 2.35+):**
+1. Download `imgview-linux-x86_64.tar.gz` from the [Releases](https://github.com/MLJay1/imgview/releases) page and extract it:
+   ```bash
+   tar -xzf imgview-linux-x86_64.tar.gz
+   cd imgview-linux-x86_64
+   ```
+2. Run the included installer (installs to `~/.local/bin/imgview` and registers `~/.local/share/applications/imgview.desktop`):
+   ```bash
+   ./scripts/install.sh
+   ```
+   Or register/unregister the binary manually without moving it:
+   ```bash
+   ./imgview --register
+   ./imgview --unregister
+   ```
+
 ### Build from source
 
-Requires the Rust toolchain (`x86_64-pc-windows-msvc` or `aarch64-pc-windows-msvc`) and Visual Studio C++ Build Tools.
+Requires the Rust toolchain (and optionally `nasm` if you want to enable `--features avif-asm` for assembly-accelerated AVIF decoding).
 
-```powershell
+```bash
 git clone https://github.com/MLJay1/imgview.git
 cd imgview
 cargo build --release
+# Optional faster AVIF decoding (requires nasm on PATH):
+cargo build --release --features avif-asm
 ```
 
-The binary is output to `target\release\imgview.exe`.
-
-To install to `%LOCALAPPDATA%\imgview\imgview.exe` and register file associations automatically:
-
-```powershell
-.\scripts\install.ps1
-```
+On Windows, run `.\scripts\install.ps1` to install to `%LOCALAPPDATA%\imgview\imgview.exe` and register associations. On Linux, run `./scripts/install.sh` to install to `~/.local/bin/imgview` and register the `.desktop` entry.
 
 ## Basic Controls
 
@@ -64,20 +84,21 @@ All shortcuts can be changed in Settings (`Ctrl+,`). Right-click the canvas for 
 | Toggle gallery strip / filter | `G` / `Ctrl+F` |
 | Toggle EXIF & histogram HUD | `I` |
 | Fullscreen | `F11` (or double-click) |
-| Move to Recycle Bin | `Delete` |
+| Move to Recycle Bin / Trash | `Delete` |
 | Settings | `Ctrl+,` |
 
 ## Limitations
 
-- **Windows only.** Built directly on Win32, Direct2D, Direct3D 11, and WIC. Tested on Windows 11; Windows 10 should work but is not actively tested.
-- **Unsigned binary.** Windows SmartScreen will show a warning on downloaded builds.
-- **WIC codecs required for HEIC/AVIF/JXR.** Opening `.heic`, `.heif`, `.avif`, or `.jxr` files requires the corresponding Windows codec extensions (e.g. HEIF / AV1 Video Extensions from the Microsoft Store).
-- **Embedded metadata writes are limited to JPEG, PNG, WebP, and JXL.** Rating or flagging RAW files and other formats requires enabling XMP sidecar files in Settings (disabled by default).
+- **Unsigned Windows binary.** Windows SmartScreen will show a warning on downloaded builds.
+- **JPEG XR (`.jxr`) is Windows-only** (decoded via WIC).
+- **Linux clipboard & window position on Wayland.** Wayland compositors restrict apps from positioning windows globally and drop clipboard contents when the owning app exits (unless a clipboard manager is running).
+- **Linux file dialogs** use XDG Desktop Portal over D-Bus (provided by `xdg-desktop-portal-gtk`, `xdg-desktop-portal-gnome`, or `xdg-desktop-portal-kde`).
+- **Embedded metadata writes are limited to JPEG, PNG, WebP, and JXL.** Rating or flagging RAW, AVIF, HEIC, and other formats requires enabling XMP sidecar files in Settings (disabled by default).
 - **Basic RAW demosaicing.** RAW files open their embedded JPEG preview by default. Direct demosaicing (`D`) uses `rawler` and is intended for quick inspection, not as a replacement for a RAW developer.
 - **8-bit sRGB output only.** Embedded ICC profiles are converted to sRGB. No HDR or wide-gamut display output.
 - **View-only transforms.** Rotation and flipping do not modify the file on disk. There are no image editing tools.
-- **Animation support.** Animated GIF and WebP are supported; APNG and animated JXL are not.
-- **Large images.** Images wider or taller than 16,384 px are downscaled to fit D3D11 texture limits.
+- **Animation support.** Animated GIF and WebP are supported; APNG and animated JXL/AVIF are not.
+- **Large images.** Images wider or taller than 16,384 px (or the GPU's `max_texture_dimension_2d` on older OpenGL drivers) are downscaled to fit texture limits.
 
 ## License
 
