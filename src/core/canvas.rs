@@ -190,7 +190,8 @@ impl ViewportRect {
 }
 
 impl CanvasCamera {
-    pub const MIN_ZOOM: f64 = 1e-4;
+    pub const MIN_ZOOM: f64 = 0.04;
+    pub const MIN_FIT_ZOOM: f64 = 1e-4;
     pub const MAX_ZOOM: f64 = 256.0;
 
     /// Computes the maximum scale keeping the entire image visible inside `viewport`.
@@ -200,7 +201,7 @@ impl CanvasCamera {
         }
         let sx = f64::from(viewport.width) / f64::from(img_w);
         let sy = f64::from(viewport.height) / f64::from(img_h);
-        sx.min(sy).clamp(Self::MIN_ZOOM, Self::MAX_ZOOM)
+        sx.min(sy).clamp(Self::MIN_FIT_ZOOM, Self::MAX_ZOOM)
     }
 
     pub fn fit_to_viewport(&mut self, img_w: u32, img_h: u32, viewport: ViewportRect) {
@@ -240,8 +241,13 @@ impl CanvasCamera {
         factor: f64,
         viewport: ViewportRect,
     ) {
+        let min_zoom = Self::MIN_ZOOM.min(self.zoom);
+        let new_zoom = (self.zoom * factor).clamp(min_zoom, Self::MAX_ZOOM);
+        if (new_zoom - self.zoom).abs() <= f64::EPSILON {
+            self.fit_mode = false;
+            return;
+        }
         let (wx, wy) = self.screen_to_world(cursor_x, cursor_y, viewport);
-        let new_zoom = (self.zoom * factor).clamp(Self::MIN_ZOOM, Self::MAX_ZOOM);
         let (vcx, vcy) = viewport.center();
         self.zoom = new_zoom;
         self.center_x = wx - (cursor_x - vcx) / new_zoom;
@@ -369,18 +375,36 @@ mod tests {
     }
 
     #[test]
-    fn unrestricted_pan_and_tiny_zoom_out_allowed() {
+    fn unrestricted_pan_and_zoom_out_clamps_to_4_percent() {
         let vp = test_viewport();
         let mut cam = CanvasCamera::default();
         cam.fit_to_viewport(1000, 1000, vp);
         for _ in 0..30 {
             cam.zoom_at_cursor(600.0, 390.0, 0.75, vp);
         }
-        assert!(cam.zoom < 0.01);
+        assert!((cam.zoom - CanvasCamera::MIN_ZOOM).abs() < 1e-12);
+        assert!((cam.zoom - 0.04).abs() < 1e-12);
 
         cam.pan_by(5000.0, -3000.0);
         let (l, _, r, _) = cam.image_screen_bounds(1000, 1000, vp);
         assert!(l > vp.width && r > vp.width);
+    }
+
+    #[test]
+    fn fit_zoom_allows_below_4_percent_and_zoom_out_does_not_jump_inward() {
+        let vp = ViewportRect {
+            x: 0.0,
+            y: 0.0,
+            width: 400.0,
+            height: 400.0,
+        };
+        let mut cam = CanvasCamera::default();
+        cam.fit_to_viewport(20_000, 1_000, vp);
+        assert!((cam.zoom - 0.02).abs() < 1e-9);
+        cam.zoom_at_cursor(200.0, 200.0, 0.75, vp);
+        assert!((cam.zoom - 0.02).abs() < 1e-9);
+        assert!(!cam.fit_mode);
+        assert!((cam.center_x).abs() < 1e-12 && (cam.center_y).abs() < 1e-12);
     }
 
     #[test]

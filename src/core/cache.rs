@@ -1,5 +1,5 @@
 use crate::core::decode::{
-    decode_file_progressive, decode_file_with_mode, try_decode_cr3_compact_preview, DecodeMode,
+    decode_file_progressive, decode_file_with_mode, try_decode_fast_scrub_preview, DecodeMode,
     DecodedImage,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -7,10 +7,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
-/// Default RAM budget for decoded neighbor images (`160 MB` — holds 20+ compact 7 MB CR3
-/// `PRVW` scrub previews or 1–2 full 24–32 MP JPEGs without bloating process memory;
-/// cleared immediately on window minimize).
-pub const DEFAULT_RAM_CACHE_BYTES: usize = 160 * 1024 * 1024;
+/// Default RAM budget for decoded neighbor images (`288 MB` — with tiered compact deep
+/// prefetch, holds full-res `N+1`/`N-1` even on 32 MP CR3s plus dozens of compact 7 MB HD
+/// scrub previews; cleared immediately on window minimize and pruned to neighbors when idle).
+pub const DEFAULT_RAM_CACHE_BYTES: usize = 288 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {
@@ -153,6 +153,29 @@ impl DecodedRamCache {
         }
     }
 
+    /// Prunes stale `FastPreview` entries outside `keep_paths` once navigation pauses,
+    /// freeing dead RAM from distant earlier images while keeping 100% of active neighbors
+    /// and expensive `RawDemosaic` entries hot.
+    pub fn retain_neighbors(&mut self, keep_paths: &[PathBuf]) {
+        let stale: Vec<CacheKey> = self
+            .entries
+            .keys()
+            .filter(|k| {
+                k.mode == DecodeMode::FastPreview && !keep_paths.iter().any(|p| p == &k.path)
+            })
+            .cloned()
+            .collect();
+        if stale.is_empty() {
+            return;
+        }
+        for k in &stale {
+            if let Some(removed) = self.entries.remove(k) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.bgra.len());
+            }
+        }
+        self.lru.retain(|k| self.entries.contains_key(k));
+    }
+
     #[allow(dead_code)]
     fn touch(&mut self, key: &CacheKey) {
         self.lru.retain(|k| k != key);
@@ -287,7 +310,7 @@ impl DecodeScheduler {
                                 if job.generation != gen_f.load(Ordering::Acquire) {
                                     None
                                 } else {
-                                    match try_decode_cr3_compact_preview(&job.key.path) {
+                                    match try_decode_fast_scrub_preview(&job.key.path) {
                                         Some(prvw) => Some(Ok(prvw)),
                                         None => Some(decode_file_with_mode(&job.key.path, job.key.mode)),
                                     }
@@ -425,11 +448,10 @@ impl DecodeScheduler {
                 .ok();
         }
 
-        // Lane 1: Bounded Prefetch Workers (3 threads on 6+ cores for parallel single-threaded
-        // JPEG/CR3 previews; background RawDemosaic jobs are serialized to <= 1 so rayon never
-        // oversubscribes).
+        // Lane 1: Bounded Prefetch Workers (up to 6 threads on high-core CPUs for parallel
+        // JPEG/CR3/TIFF-RAW previews; background RawDemosaic jobs stay serialized to <= 1).
         let prefetch_threads = std::thread::available_parallelism()
-            .map(|n| if n.get() >= 6 { 3 } else { 2 })
+            .map(|n| (n.get() / 2).clamp(2, 6))
             .unwrap_or(2);
         for idx in 0..prefetch_threads {
             let sync_p = Arc::clone(&sync);
@@ -502,7 +524,7 @@ impl DecodeScheduler {
 
                         let decoded_res = if job.compact_cr3 && job.key.mode == DecodeMode::FastPreview
                         {
-                            match try_decode_cr3_compact_preview(&job.key.path) {
+                            match try_decode_fast_scrub_preview(&job.key.path) {
                                 Some(compact) => Ok(Arc::new(compact)),
                                 None => decode_file_with_mode(&job.key.path, job.key.mode)
                                     .map(Arc::new),
@@ -667,6 +689,7 @@ mod tests {
                 is_raw: is_raw_demosaiced || is_progressive,
                 is_raw_demosaiced,
                 is_progressive_preview: is_progressive,
+                is_animated: false,
                 file_size_bytes: bytes as u64,
                 format_name: "Test",
                 color_space: "sRGB".into(),
@@ -743,5 +766,27 @@ mod tests {
         cache.clear();
         assert!(!cache.contains(&k2));
         assert_eq!(cache.total_bytes, 0);
+    }
+
+    #[test]
+    fn ram_cache_retain_neighbors_prunes_stale_fast_previews_but_keeps_demosaic() {
+        let mut cache = DecodedRamCache::new(500);
+        let k_cur = CacheKey::new("cur.jpg".into(), DecodeMode::FastPreview);
+        let k_next = CacheKey::new("next.jpg".into(), DecodeMode::FastPreview);
+        let k_stale = CacheKey::new("old.jpg".into(), DecodeMode::FastPreview);
+        let k_raw = CacheKey::new("old.cr3".into(), DecodeMode::RawDemosaic);
+
+        cache.insert(k_cur.clone(), dummy_img(50, false, false), None);
+        cache.insert(k_next.clone(), dummy_img(50, false, false), None);
+        cache.insert(k_stale.clone(), dummy_img(80, false, false), None);
+        cache.insert(k_raw.clone(), dummy_img(100, true, false), None);
+        assert_eq!(cache.total_bytes, 280);
+
+        cache.retain_neighbors(&[PathBuf::from("cur.jpg"), PathBuf::from("next.jpg")]);
+        assert!(cache.contains(&k_cur));
+        assert!(cache.contains(&k_next));
+        assert!(!cache.contains(&k_stale), "stale FastPreview should be pruned");
+        assert!(cache.contains(&k_raw), "expensive RawDemosaic should survive idle pruning");
+        assert_eq!(cache.total_bytes, 200);
     }
 }

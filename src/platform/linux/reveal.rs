@@ -1,13 +1,14 @@
 use crate::core::config::FileManagerPreference;
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::process::Command;
 
 pub fn percent_encode_file_uri(path: &Path) -> String {
-    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let raw = resolved.to_string_lossy();
+    let resolved = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let raw = resolved.as_os_str().as_bytes();
     let mut out = String::with_capacity(raw.len() + 16);
     out.push_str("file://");
-    for &b in raw.as_bytes() {
+    for &b in raw {
         let safe = b.is_ascii_alphanumeric()
             || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~' | b':' | b'@');
         if safe {
@@ -36,6 +37,8 @@ pub fn reveal_in_file_manager(
         .args([
             "call",
             "--session",
+            "--timeout",
+            "3",
             "--dest",
             "org.freedesktop.FileManager1",
             "--object-path",

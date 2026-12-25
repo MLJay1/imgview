@@ -27,7 +27,9 @@ if [[ -f "${config_path}" ]]; then
 fi
 
 mkdir -p "${install_dir}"
-install -m 0755 "${src_bin}" "${dst_bin}"
+tmp_bin="${dst_bin}.tmp.$$"
+install -m 0755 "${src_bin}" "${tmp_bin}"
+mv -f "${tmp_bin}" "${dst_bin}"
 echo "Installed imgview to: ${dst_bin}"
 
 echo "Registering desktop entry & MIME associations (per-user, no sudo required)..."
@@ -46,8 +48,9 @@ else
     echo "No existing settings found at ${config_path} (defaults will be created on first launch)."
 fi
 
-if ! echo ":${PATH}:" | grep -q ":${install_dir}:"; then
-    echo "Note: add ${install_dir} to your PATH to launch 'imgview' from a terminal."
-fi
+case ":${PATH}:" in
+    *":${install_dir}:"*|*":${install_dir}/:"*) ;;
+    *) echo "Note: add ${install_dir} to your PATH to launch 'imgview' from a terminal." ;;
+esac
 
 echo "Done! You can now open images with imgview or set it as default in your desktop settings."

@@ -1,5 +1,9 @@
 use crate::core::canvas::ViewTransform;
-use crate::core::decode::{decode_for_thumbnail_fallback, is_raw_extension, DecodedImage};
+use crate::core::cr3::{next_jpeg_segment, read_tiff_u16, read_tiff_u32, tiff_byte_order};
+use crate::core::decode::{
+    decode_for_thumbnail_fallback, downscale_bgra_box, downscale_rgb_to_bgra_box, is_cr3_extension,
+    is_jpeg_extension, is_raw_extension, DecodedImage,
+};
 use rawler::decoders::RawDecodeParams;
 use rawler::rawsource::RawSource;
 use std::collections::{HashSet, VecDeque};
@@ -33,6 +37,15 @@ pub struct DecodedThumbnail {
     pub has_alpha: bool,
 }
 
+fn fit_thumb_dims(src_w: u32, src_h: u32, max_dim: u32) -> (u32, u32) {
+    let scale = (f64::from(max_dim) / f64::from(src_w))
+        .min(f64::from(max_dim) / f64::from(src_h))
+        .min(1.0);
+    let mid_w = ((f64::from(src_w) * scale).round() as u32).clamp(1, max_dim);
+    let mid_h = ((f64::from(src_h) * scale).round() as u32).clamp(1, max_dim);
+    (mid_w, mid_h)
+}
+
 /// Fast aspect-preserving downscale of BGRA8 pixels to fit within `max_dim × max_dim`,
 /// baking `orientation` directly into the tiny thumbnail so gallery cards draw upright.
 pub fn build_oriented_thumbnail(
@@ -42,65 +55,17 @@ pub fn build_oriented_thumbnail(
     orientation: ViewTransform,
     max_dim: u32,
 ) -> (u32, u32, Vec<u8>) {
-    if src_w == 0 || src_h == 0 {
+    let expected = (src_w as usize)
+        .checked_mul(src_h as usize)
+        .and_then(|p| p.checked_mul(4));
+    if src_w == 0 || src_h == 0 || expected.is_none_or(|n| src_bgra.len() < n) {
         return (1, 1, vec![0, 0, 0, 255]);
     }
-    let scale = (f64::from(max_dim) / f64::from(src_w))
-        .min(f64::from(max_dim) / f64::from(src_h))
-        .min(1.0);
-    let mid_w = ((f64::from(src_w) * scale).round() as u32).clamp(1, max_dim);
-    let mid_h = ((f64::from(src_h) * scale).round() as u32).clamp(1, max_dim);
-
-    // Box-averaged area downscale for clean, alias-free tiny thumbnails.
-    let mut small = vec![0u8; (mid_w as usize) * (mid_h as usize) * 4];
-    let sw = src_w as usize;
-    let sh = src_h as usize;
-    let mw = mid_w as usize;
-    let mh = mid_h as usize;
-
-    for dy in 0..mh {
-        let y0 = (dy * sh) / mh;
-        let y1 = (((dy + 1) * sh) / mh).max(y0 + 1).min(sh);
-        for dx in 0..mw {
-            let x0 = (dx * sw) / mw;
-            let x1 = (((dx + 1) * sw) / mw).max(x0 + 1).min(sw);
-            let mut sum_b = 0u64;
-            let mut sum_g = 0u64;
-            let mut sum_r = 0u64;
-            let mut sum_a = 0u64;
-            let mut count = 0u64;
-            // Stride sampling for huge sources (>16x shrink) keeps downscaling sub-millisecond.
-            let step_y = ((y1 - y0) / 4).max(1);
-            let step_x = ((x1 - x0) / 4).max(1);
-            let mut sy = y0;
-            while sy < y1 {
-                let row = sy * sw * 4;
-                let mut sx = x0;
-                while sx < x1 {
-                    let off = row + sx * 4;
-                    sum_b += u64::from(src_bgra[off]);
-                    sum_g += u64::from(src_bgra[off + 1]);
-                    sum_r += u64::from(src_bgra[off + 2]);
-                    sum_a += u64::from(src_bgra[off + 3]);
-                    count += 1;
-                    sx += step_x;
-                }
-                sy += step_y;
-            }
-            let dst = (dy * mw + dx) * 4;
-            if count > 0 {
-                small[dst] = (sum_b / count) as u8;
-                small[dst + 1] = (sum_g / count) as u8;
-                small[dst + 2] = (sum_r / count) as u8;
-                small[dst + 3] = (sum_a / count) as u8;
-            }
-        }
-    }
-
+    let (mid_w, mid_h) = fit_thumb_dims(src_w, src_h, max_dim);
+    let small = downscale_bgra_box(src_w, src_h, src_bgra, mid_w, mid_h);
     if orientation.is_identity() {
         return (mid_w, mid_h, small);
     }
-
     bake_orientation_in_small_bgra(mid_w, mid_h, &small, orientation)
 }
 
@@ -151,54 +116,11 @@ pub fn build_oriented_thumbnail_rgb8(
     if src_w == 0 || src_h == 0 || src_rgb.len() < (src_w as usize) * (src_h as usize) * 3 {
         return (1, 1, vec![0, 0, 0, 255]);
     }
-    let scale = (f64::from(max_dim) / f64::from(src_w))
-        .min(f64::from(max_dim) / f64::from(src_h))
-        .min(1.0);
-    let mid_w = ((f64::from(src_w) * scale).round() as u32).clamp(1, max_dim);
-    let mid_h = ((f64::from(src_h) * scale).round() as u32).clamp(1, max_dim);
-
-    let mut small = vec![0u8; (mid_w as usize) * (mid_h as usize) * 4];
-    let sw = src_w as usize;
-    let sh = src_h as usize;
-    let mw = mid_w as usize;
-    let mh = mid_h as usize;
-
-    for dy in 0..mh {
-        let y0 = (dy * sh) / mh;
-        let y1 = (((dy + 1) * sh) / mh).max(y0 + 1).min(sh);
-        for dx in 0..mw {
-            let x0 = (dx * sw) / mw;
-            let x1 = (((dx + 1) * sw) / mw).max(x0 + 1).min(sw);
-            let mut sum_r = 0u64;
-            let mut sum_g = 0u64;
-            let mut sum_b = 0u64;
-            let mut count = 0u64;
-            let step_y = ((y1 - y0) / 4).max(1);
-            let step_x = ((x1 - x0) / 4).max(1);
-            let mut sy = y0;
-            while sy < y1 {
-                let row = sy * sw * 3;
-                let mut sx = x0;
-                while sx < x1 {
-                    let off = row + sx * 3;
-                    sum_r += u64::from(src_rgb[off]);
-                    sum_g += u64::from(src_rgb[off + 1]);
-                    sum_b += u64::from(src_rgb[off + 2]);
-                    count += 1;
-                    sx += step_x;
-                }
-                sy += step_y;
-            }
-            let dst = (dy * mw + dx) * 4;
-            if count > 0 {
-                small[dst] = (sum_b / count) as u8;
-                small[dst + 1] = (sum_g / count) as u8;
-                small[dst + 2] = (sum_r / count) as u8;
-                small[dst + 3] = 255;
-            }
-        }
+    let (mid_w, mid_h) = fit_thumb_dims(src_w, src_h, max_dim);
+    let small = downscale_rgb_to_bgra_box(src_w, src_h, src_rgb, mid_w, mid_h);
+    if orientation.is_identity() {
+        return (mid_w, mid_h, small);
     }
-
     bake_orientation_in_small_bgra(mid_w, mid_h, &small, orientation)
 }
 
@@ -220,18 +142,6 @@ pub fn thumbnail_from_decoded(path: &Path, decoded: &DecodedImage, max_dim: u32)
     }
 }
 
-#[inline]
-fn read_u16_e(buf: &[u8], off: usize, le: bool) -> u16 {
-    let b = [buf[off], buf[off + 1]];
-    if le { u16::from_le_bytes(b) } else { u16::from_be_bytes(b) }
-}
-
-#[inline]
-fn read_u32_e(buf: &[u8], off: usize, le: bool) -> u32 {
-    let b = [buf[off], buf[off + 1], buf[off + 2], buf[off + 3]];
-    if le { u32::from_le_bytes(b) } else { u32::from_be_bytes(b) }
-}
-
 fn read_jpeg_app1_exif(path: &Path) -> Option<Vec<u8>> {
     let mut file = File::open(path).ok()?;
     let mut soi = [0u8; 2];
@@ -239,30 +149,7 @@ fn read_jpeg_app1_exif(path: &Path) -> Option<Vec<u8>> {
     if soi != [0xFF, 0xD8] {
         return None;
     }
-    let mut byte = [0u8; 1];
-    let mut len_buf = [0u8; 2];
-    loop {
-        if file.read_exact(&mut byte).is_err() || byte[0] != 0xFF {
-            return None;
-        }
-        while byte[0] == 0xFF {
-            if file.read_exact(&mut byte).is_err() {
-                return None;
-            }
-        }
-        let marker = byte[0];
-        if marker == 0xDA || marker == 0xD9 {
-            return None;
-        }
-        if (0xD0..=0xD8).contains(&marker) || marker == 0x01 {
-            continue;
-        }
-        file.read_exact(&mut len_buf).ok()?;
-        let seg_len = u16::from_be_bytes(len_buf) as usize;
-        if seg_len < 2 {
-            return None;
-        }
-        let payload_len = seg_len - 2;
+    while let Some((marker, payload_pos, payload_len)) = next_jpeg_segment(&mut file) {
         if marker == 0xE1 && payload_len >= 6 && payload_len <= 1024 * 1024 {
             let mut payload = vec![0u8; payload_len];
             file.read_exact(&mut payload).ok()?;
@@ -270,25 +157,22 @@ fn read_jpeg_app1_exif(path: &Path) -> Option<Vec<u8>> {
                 return Some(payload[6..].to_vec());
             }
         } else {
-            file.seek(SeekFrom::Current(payload_len as i64)).ok()?;
+            file.seek(SeekFrom::Start(payload_pos + payload_len as u64)).ok()?;
         }
     }
+    None
 }
 
 fn extract_ifd1_jpeg_from_tiff(tiff: &[u8]) -> Option<(&[u8], u16)> {
     if tiff.len() < 8 {
         return None;
     }
-    let le = match &tiff[0..4] {
-        [b'I', b'I', 0x2A, 0x00] => true,
-        [b'M', b'M', 0x00, 0x2A] => false,
-        _ => return None,
-    };
-    let ifd0_off = read_u32_e(tiff, 4, le) as usize;
+    let le = tiff_byte_order(tiff)?;
+    let ifd0_off = read_tiff_u32(tiff, 4, le) as usize;
     if ifd0_off + 2 > tiff.len() {
         return None;
     }
-    let ifd0_count = read_u16_e(tiff, ifd0_off, le) as usize;
+    let ifd0_count = read_tiff_u16(tiff, ifd0_off, le) as usize;
     let ifd0_end = ifd0_off.checked_add(2)?.checked_add(ifd0_count.checked_mul(12)?)?;
     if ifd0_end + 4 > tiff.len() {
         return None;
@@ -297,20 +181,19 @@ fn extract_ifd1_jpeg_from_tiff(tiff: &[u8]) -> Option<(&[u8], u16)> {
     let mut orient0 = 1u16;
     for i in 0..ifd0_count {
         let off = ifd0_off + 2 + i * 12;
-        let tag = read_u16_e(tiff, off, le);
-        if tag == 0x0112 {
-            let v = read_u16_e(tiff, off + 8, le);
+        if read_tiff_u16(tiff, off, le) == 0x0112 {
+            let v = read_tiff_u16(tiff, off + 8, le);
             if (1..=8).contains(&v) {
                 orient0 = v;
             }
         }
     }
 
-    let ifd1_off = read_u32_e(tiff, ifd0_end, le) as usize;
+    let ifd1_off = read_tiff_u32(tiff, ifd0_end, le) as usize;
     if ifd1_off == 0 || ifd1_off + 2 > tiff.len() {
         return None;
     }
-    let ifd1_count = read_u16_e(tiff, ifd1_off, le) as usize;
+    let ifd1_count = read_tiff_u16(tiff, ifd1_off, le) as usize;
     let ifd1_end = ifd1_off.checked_add(2)?.checked_add(ifd1_count.checked_mul(12)?)?;
     if ifd1_end > tiff.len() {
         return None;
@@ -321,12 +204,11 @@ fn extract_ifd1_jpeg_from_tiff(tiff: &[u8]) -> Option<(&[u8], u16)> {
     let mut orient1 = None;
     for i in 0..ifd1_count {
         let off = ifd1_off + 2 + i * 12;
-        let tag = read_u16_e(tiff, off, le);
-        match tag {
-            0x0201 => thumb_off = Some(read_u32_e(tiff, off + 8, le) as usize),
-            0x0202 => thumb_len = Some(read_u32_e(tiff, off + 8, le) as usize),
+        match read_tiff_u16(tiff, off, le) {
+            0x0201 => thumb_off = Some(read_tiff_u32(tiff, off + 8, le) as usize),
+            0x0202 => thumb_len = Some(read_tiff_u32(tiff, off + 8, le) as usize),
             0x0112 => {
-                let v = read_u16_e(tiff, off + 8, le);
+                let v = read_tiff_u16(tiff, off + 8, le);
                 if (1..=8).contains(&v) {
                     orient1 = Some(v);
                 }
@@ -356,43 +238,31 @@ fn extract_ifd1_jpeg_from_tiff(tiff: &[u8]) -> Option<(&[u8], u16)> {
 pub fn try_extract_jpeg_exif_thumbnail(path: &Path, max_dim: u32) -> Option<DecodedThumbnail> {
     let tiff = read_jpeg_app1_exif(path)?;
     let (jpeg_slice, orient) = extract_ifd1_jpeg_from_tiff(&tiff)?;
-    let opts = ZuneOptions::default().jpeg_set_out_colorspace(ZuneColorSpace::BGRA);
-    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(jpeg_slice), opts);
-    decoder.decode_headers().ok()?;
-    let info = decoder.info()?;
-    let w = u32::from(info.width);
-    let h = u32::from(info.height);
-    if w < 64 || h < 48 {
-        return None;
-    }
-    let bgra = decoder.decode().ok()?;
-    let (tw, th, thumb_bgra) =
-        build_oriented_thumbnail(w, h, &bgra, ViewTransform::from_exif(orient), max_dim);
-    Some(DecodedThumbnail {
-        path: path.to_path_buf(),
-        width: tw,
-        height: th,
-        bgra: thumb_bgra,
-        has_alpha: false,
-    })
+    decode_embedded_jpeg_thumbnail(path, jpeg_slice, orient, max_dim)
 }
 
-fn is_jpeg_extension(path: &Path) -> bool {
+#[cfg_attr(not(windows), allow(dead_code))]
+fn skip_wic_for_thumbnail(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| {
             matches!(
                 e.to_ascii_lowercase().as_str(),
-                "jpg" | "jpeg" | "jpe" | "jfif"
+                "jxl"
+                    | "psd"
+                    | "psb"
+                    | "hdr"
+                    | "dds"
+                    | "pnm"
+                    | "ppm"
+                    | "pgm"
+                    | "pbm"
+                    | "pam"
+                    | "ff"
+                    | "qoi"
+                    | "tga"
             )
         })
-}
-
-#[cfg_attr(not(windows), allow(dead_code))]
-fn is_jxl_extension(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("jxl"))
 }
 
 fn decode_embedded_jpeg_thumbnail(
@@ -449,12 +319,6 @@ fn try_extract_cr3_thumbnail(path: &Path, max_dim: u32) -> Option<DecodedThumbna
         return Some(decoded);
     }
     None
-}
-
-fn is_cr3_extension(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("cr3"))
 }
 
 /// Multi-tier ultra-fast thumbnail decoder:
@@ -533,7 +397,7 @@ pub fn decode_thumbnail_with_max_dim(path: &Path, max_dim: u32) -> Option<Decode
 
     #[cfg(windows)]
     if !is_raw_extension(path)
-        && !is_jxl_extension(path)
+        && !skip_wic_for_thumbnail(path)
         && let Some(thumb) = crate::platform::windows::wic::decode_wic_thumbnail(path, max_dim, None)
     {
         return Some(thumb);

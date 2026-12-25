@@ -1,8 +1,9 @@
 use crate::core::config::{Action, AppConfig};
+use crate::core::decode::{RAW_EXTENSIONS, STANDARD_EXTENSIONS};
 pub use crate::core::ui::{ContextMenuFlags, MenuCommand};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use windows::Win32::Foundation::{HANDLE, HWND};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HWND};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER,
 };
@@ -17,7 +18,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, SetForegroundWindow, TrackPopupMenuEx, MF_CHECKED,
-    MF_GRAYED, MF_SEPARATOR, MF_STRING, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN,
+    MF_GRAYED, MF_SEPARATOR, MF_STRING, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTALIGN, TPM_TOPALIGN,
 };
 use windows::core::{w, PCWSTR};
 
@@ -50,10 +51,13 @@ const ID_FULLSCREEN: usize = 1024;
 const ID_ALWAYS_ON_TOP: usize = 1025;
 const ID_INFO_HUD: usize = 1026;
 const ID_SLIDESHOW: usize = 1027;
-const ID_CYCLE_FILTER: usize = 1028;
+const ID_FILTER_MENU: usize = 1028;
 const ID_COPY_IMAGE: usize = 1029;
 const ID_DELETE_RECYCLE: usize = 1030;
 const ID_PROPERTIES: usize = 1031;
+const ID_OPEN_WITH: usize = 1032;
+const ID_SEARCH: usize = 1033;
+const ID_CLEAR_FILTERS: usize = 1034;
 
 fn fmt_menu_label(config: &AppConfig, text: &str, action: Option<Action>) -> Vec<u16> {
     let full = match action.and_then(|a| config.keybinds.get(&a)) {
@@ -113,8 +117,10 @@ pub fn show_canvas_context_menu(
             flags.is_raw,
         );
         add(ID_GALLERY, "Show Gallery Strip", Some(Action::ToggleGallery), flags.gallery_visible, true);
-        add(ID_CYCLE_FILTER, "Cycle Gallery Filter", Some(Action::CycleGalleryFilter), false, true);
-        add(ID_TOOLBAR, "Show Top Toolbar", None, flags.toolbar_visible, true);
+        add(ID_SEARCH, "Search Files…", Some(Action::ToggleSearch), false, true);
+        add(ID_FILTER_MENU, "Filter Gallery…", Some(Action::ToggleFilterMenu), false, true);
+        add(ID_CLEAR_FILTERS, "Clear Filters", Some(Action::ClearFilters), false, true);
+        add(ID_TOOLBAR, "Show Top Toolbar", Some(Action::ToggleToolbar), flags.toolbar_visible, true);
         add(
             ID_CHECKER,
             "Transparency Checkerboard",
@@ -154,6 +160,7 @@ pub fn show_canvas_context_menu(
         sep();
         add(ID_COPY_IMAGE, "Copy Image", Some(Action::CopyImage), false, flags.has_image);
         add(ID_COPY_PATH, "Copy File Path", Some(Action::CopyPath), false, flags.has_image);
+        add(ID_OPEN_WITH, "Open with…", None, false, flags.has_image);
         add(ID_REVEAL, "Reveal in File Manager", Some(Action::RevealInExplorer), false, flags.has_image);
         add(ID_PROPERTIES, "Properties…", Some(Action::FileProperties), false, flags.has_image);
         add(ID_DELETE_RECYCLE, "Move to Recycle Bin", Some(Action::DeleteToRecycleBin), false, flags.has_image);
@@ -204,8 +211,10 @@ pub fn show_hamburger_menu(
         add(ID_OPEN, "Open File…", Some(Action::OpenFile), false);
         sep();
         add(ID_GALLERY, "Show Gallery Strip", Some(Action::ToggleGallery), gallery_visible);
-        add(ID_CYCLE_FILTER, "Cycle Gallery Filter", Some(Action::CycleGalleryFilter), false);
-        add(ID_TOOLBAR, "Show Top Toolbar", None, toolbar_visible);
+        add(ID_SEARCH, "Search Files…", Some(Action::ToggleSearch), false);
+        add(ID_FILTER_MENU, "Filter Gallery…", Some(Action::ToggleFilterMenu), false);
+        add(ID_CLEAR_FILTERS, "Clear Filters", Some(Action::ClearFilters), false);
+        add(ID_TOOLBAR, "Show Top Toolbar", Some(Action::ToggleToolbar), toolbar_visible);
         add(ID_INFO_HUD, "EXIF & Histogram HUD", Some(Action::ToggleInfoHud), info_hud_visible);
         add(ID_FULLSCREEN, "Fullscreen", Some(Action::ToggleFullscreen), fullscreen);
         add(ID_ALWAYS_ON_TOP, "Always on Top", Some(Action::ToggleAlwaysOnTop), always_on_top);
@@ -220,7 +229,7 @@ pub fn show_hamburger_menu(
         let _ = SetForegroundWindow(hwnd);
         let cmd = TrackPopupMenuEx(
             hmenu,
-            (TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD).0,
+            (TPM_RIGHTALIGN | TPM_TOPALIGN | TPM_RETURNCMD).0,
             screen_x,
             screen_y,
             hwnd,
@@ -243,8 +252,9 @@ fn decode_menu_cmd(id: usize) -> Option<MenuCommand> {
         ID_FLIP_V => Some(MenuCommand::Action(Action::FlipVertical)),
         ID_RAW_DEMOSAIC => Some(MenuCommand::Action(Action::ToggleRawDemosaic)),
         ID_GALLERY => Some(MenuCommand::Action(Action::ToggleGallery)),
-        ID_TOOLBAR => Some(MenuCommand::ToggleToolbar),
+        ID_TOOLBAR => Some(MenuCommand::Action(Action::ToggleToolbar)),
         ID_CHECKER => Some(MenuCommand::Action(Action::ToggleCheckerboard)),
+        ID_OPEN_WITH => Some(MenuCommand::OpenWith),
         ID_REVEAL => Some(MenuCommand::Action(Action::RevealInExplorer)),
         ID_COPY_PATH => Some(MenuCommand::CopyPath),
         ID_OPEN => Some(MenuCommand::Action(Action::OpenFile)),
@@ -260,7 +270,9 @@ fn decode_menu_cmd(id: usize) -> Option<MenuCommand> {
         ID_ALWAYS_ON_TOP => Some(MenuCommand::Action(Action::ToggleAlwaysOnTop)),
         ID_INFO_HUD => Some(MenuCommand::Action(Action::ToggleInfoHud)),
         ID_SLIDESHOW => Some(MenuCommand::Action(Action::ToggleSlideshow)),
-        ID_CYCLE_FILTER => Some(MenuCommand::Action(Action::CycleGalleryFilter)),
+        ID_FILTER_MENU => Some(MenuCommand::Action(Action::ToggleFilterMenu)),
+        ID_CLEAR_FILTERS => Some(MenuCommand::Action(Action::ClearFilters)),
+        ID_SEARCH => Some(MenuCommand::Action(Action::ToggleSearch)),
         ID_COPY_IMAGE => Some(MenuCommand::Action(Action::CopyImage)),
         ID_DELETE_RECYCLE => Some(MenuCommand::Action(Action::DeleteToRecycleBin)),
         ID_PROPERTIES => Some(MenuCommand::Action(Action::FileProperties)),
@@ -281,30 +293,57 @@ pub fn copy_path_to_clipboard(hwnd: HWND, path: &Path) -> bool {
             return false;
         };
         let ptr = GlobalLock(hmem) as *mut u16;
-        if !ptr.is_null() {
+        let ok = if !ptr.is_null() {
             std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
             let _ = GlobalUnlock(hmem);
-            let _ = SetClipboardData(CF_UNICODETEXT_ID, Some(HANDLE(hmem.0)));
-        }
+            let res = SetClipboardData(CF_UNICODETEXT_ID, Some(HANDLE(hmem.0))).is_ok();
+            if !res {
+                let _ = GlobalFree(Some(hmem));
+            }
+            res
+        } else {
+            let _ = GlobalFree(Some(hmem));
+            false
+        };
         let _ = CloseClipboard();
+        ok
     }
-    true
 }
 
 pub fn open_image_dialog(owner: HWND) -> Option<PathBuf> {
+    let all_spec: Vec<u16> = STANDARD_EXTENSIONS
+        .iter()
+        .chain(RAW_EXTENSIONS.iter())
+        .map(|e| format!("*.{e}"))
+        .collect::<Vec<_>>()
+        .join(";")
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let raw_spec: Vec<u16> = RAW_EXTENSIONS
+        .iter()
+        .map(|e| format!("*.{e}"))
+        .collect::<Vec<_>>()
+        .join(";")
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+
     unsafe {
         let dialog: IFileOpenDialog =
             CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
         let filter = [
             COMDLG_FILTERSPEC {
                 pszName: w!("All Supported Images & RAW"),
-                pszSpec: w!(
-                    "*.jpg;*.jpeg;*.png;*.webp;*.jxl;*.heic;*.heif;*.hif;*.avif;*.jxr;*.gif;*.bmp;*.tif;*.tiff;*.ico;*.tga;*.qoi;*.cr2;*.cr3;*.nef;*.arw;*.dng;*.raf;*.orf;*.rw2;*.pef;*.srw"
-                ),
+                pszSpec: PCWSTR(all_spec.as_ptr()),
             },
             COMDLG_FILTERSPEC {
                 pszName: w!("Camera RAW Files"),
-                pszSpec: w!("*.cr2;*.cr3;*.nef;*.nrw;*.arw;*.dng;*.raf;*.orf;*.rw2;*.pef;*.srw"),
+                pszSpec: PCWSTR(raw_spec.as_ptr()),
+            },
+            COMDLG_FILTERSPEC {
+                pszName: w!("All Files (*.*)"),
+                pszSpec: w!("*.*"),
             },
         ];
         let _ = dialog.SetFileTypes(&filter);

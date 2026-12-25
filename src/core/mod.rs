@@ -7,5 +7,6 @@ pub mod decode;
 pub mod folder;
 pub mod histogram;
 pub mod metadata;
+pub mod psd;
 pub mod thumbnails;
 pub mod ui;

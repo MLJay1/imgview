@@ -40,7 +40,23 @@ fn main() {
         }
     }
 
-    let initial_path = first_arg.map(PathBuf::from);
+    let initial_path = first_arg.map(|raw| {
+        let p = PathBuf::from(raw);
+        let abs = std::path::absolute(&p).unwrap_or(p);
+        if abs.is_dir() {
+            #[cfg(target_os = "windows")]
+            let first = crate::platform::windows::folder_watch::scan_folder_natural(&abs)
+                .into_iter()
+                .next();
+            #[cfg(target_os = "linux")]
+            let first = crate::platform::linux::folder_watch::scan_folder_natural(&abs)
+                .into_iter()
+                .next();
+            first.unwrap_or(abs)
+        } else {
+            abs
+        }
+    });
     let config = AppConfig::default_config_path()
         .map(|p| AppConfig::load_or_default(&p))
         .unwrap_or_default();

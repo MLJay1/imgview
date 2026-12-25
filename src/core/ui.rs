@@ -1,14 +1,17 @@
 use crate::core::canvas::ViewTransform;
 use crate::core::config::{
-    Action, AppConfig, DoubleClickAction, FileManagerPreference, TitlebarField, WheelBehavior,
+    Action, AppConfig, DoubleClickAction, FileManagerPreference, TitlebarField,
+    TrackpadZoomModifier, WheelBehavior,
 };
 use crate::core::decode::ImageMeta;
+use crate::core::folder::FilterOption;
 use crate::core::metadata::ImageRatingMeta;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 pub const TOOLBAR_HEIGHT_DIP: f32 = 40.0;
 pub const GALLERY_HEIGHT_DIP: f32 = 96.0;
+pub const SEARCH_BAR_HEIGHT_DIP: f32 = 34.0;
 pub const GALLERY_ITEM_W_DIP: f32 = 76.0;
 pub const GALLERY_ITEM_H_DIP: f32 = 82.0;
 pub const GALLERY_GAP_DIP: f32 = 8.0;
@@ -17,7 +20,7 @@ pub const GALLERY_PAD_X_DIP: f32 = 12.0;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuCommand {
     Action(Action),
-    ToggleToolbar,
+    OpenWith,
     CopyPath,
     ExportConfig,
     ImportConfig,
@@ -53,12 +56,6 @@ pub enum GalleryDragState {
         clicked_idx: Option<usize>,
         moved: bool,
     },
-}
-
-pub fn is_anim_candidate(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("gif") || e.eq_ignore_ascii_case("webp"))
 }
 
 pub fn find_sidecar_if_exists(path: &Path) -> Option<PathBuf> {
@@ -222,6 +219,7 @@ pub enum ToolbarIcon {
     Checkerboard,
     RawDemosaic,
     Gallery,
+    Filter,
     Reveal,
     OpenFile,
     Menu,
@@ -242,6 +240,7 @@ pub struct ToolbarLayout {
 }
 
 /// Computes the centered dark Fluent toolbar layout.
+#[allow(clippy::too_many_arguments)]
 pub fn compute_toolbar_layout(
     client_w_dip: f32,
     can_prev: bool,
@@ -252,6 +251,7 @@ pub fn compute_toolbar_layout(
     is_raw: bool,
     raw_demosaic_active: bool,
     gallery_active: bool,
+    filter_active: bool,
 ) -> ToolbarLayout {
     const BTN_W: f32 = 32.0;
     const BTN_H: f32 = 28.0;
@@ -278,6 +278,7 @@ pub fn compute_toolbar_layout(
         &[
             (ToolbarIcon::RawDemosaic, raw_demosaic_active, is_raw),
             (ToolbarIcon::Gallery, gallery_active, true),
+            (ToolbarIcon::Filter, filter_active, true),
             (ToolbarIcon::Reveal, false, true),
         ],
     ];
@@ -424,10 +425,13 @@ impl GalleryState {
         let strip_top = (client_h_dip - GALLERY_HEIGHT_DIP).max(0.0);
         let card_top = strip_top + (GALLERY_HEIGHT_DIP - GALLERY_ITEM_H_DIP) * 0.5;
         let content_w = Self::content_width(item_count);
+        let clamped_scroll = self
+            .scroll_x_dip
+            .clamp(0.0, Self::max_scroll(item_count, client_w_dip));
         let start_x = if content_w < client_w_dip {
             (client_w_dip - content_w) * 0.5 + GALLERY_PAD_X_DIP
         } else {
-            GALLERY_PAD_X_DIP - self.scroll_x_dip
+            GALLERY_PAD_X_DIP - clamped_scroll
         };
 
         let stride = Self::stride();
@@ -570,6 +574,63 @@ pub fn prioritize_thumbnail_indices(
     out
 }
 
+/// Computes directional thumbnail pre-warm indices (32 ahead + 8 behind in travel direction)
+/// so superscrubbing hits 0 ms GPU previews even when the gallery strip is collapsed.
+pub fn directional_scrub_thumb_indices(
+    item_count: usize,
+    cur: usize,
+    last_nav_dir: i8,
+    overflow: bool,
+) -> Vec<usize> {
+    if item_count <= 1 || cur >= item_count {
+        return Vec::new();
+    }
+    let dir = if last_nav_dir < 0 { -1isize } else { 1isize };
+    let count = item_count as isize;
+    let mut out = Vec::with_capacity(40);
+    let mut push_offset = |delta: isize| {
+        let target = if overflow {
+            Some((cur as isize + delta).rem_euclid(count) as usize)
+        } else {
+            let t = cur as isize + delta;
+            (t >= 0 && t < count).then_some(t as usize)
+        };
+        if let Some(idx) = target
+            && idx != cur
+            && !out.contains(&idx)
+        {
+            out.push(idx);
+        }
+    };
+    for step in 1..=32isize {
+        push_offset(step * dir);
+        if step <= 8 {
+            push_offset(-step * dir);
+        }
+    }
+    out
+}
+
+/// Joins populated camera exposure fields (`focal • aperture • shutter • ISO • EV`).
+pub fn format_exposure_summary(
+    details: &crate::core::decode::ExifDetails,
+    sep: &str,
+) -> Option<String> {
+    let mut parts: Vec<&str> = Vec::with_capacity(5);
+    for opt in [
+        &details.focal_length,
+        &details.aperture,
+        &details.shutter,
+        &details.iso,
+        &details.exposure_bias,
+    ] {
+        if let Some(s) = opt {
+            parts.push(s.as_str());
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join(sep))
+}
+
 /// Delayed hover tooltip anchored to a toolbar button, gallery card, or settings control.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TooltipState {
@@ -603,6 +664,7 @@ pub fn toolbar_tooltip(icon: ToolbarIcon, config: &AppConfig) -> String {
             fmt_shortcut(config, "Direct RAW Demosaic", Some(Action::ToggleRawDemosaic))
         }
         ToolbarIcon::Gallery => fmt_shortcut(config, "Gallery Strip", Some(Action::ToggleGallery)),
+        ToolbarIcon::Filter => fmt_shortcut(config, "Filter Gallery", Some(Action::ToggleFilterMenu)),
         ToolbarIcon::Reveal => {
             fmt_shortcut(config, "Reveal in File Manager", Some(Action::RevealInExplorer))
         }
@@ -642,6 +704,18 @@ pub fn settings_tooltip(hit: &SettingsHit) -> Option<&'static str> {
         SettingsHit::SetWheelBehavior(WheelBehavior::Zoom) => Some("Scroll wheel zooms the image"),
         SettingsHit::SetWheelBehavior(WheelBehavior::Navigate) => {
             Some("Scroll wheel steps Prev/Next (Ctrl+Wheel always zooms)")
+        }
+        SettingsHit::ToggleTrackpadPan => {
+            Some("Pan the image with two-finger trackpad scroll (mouse wheel unchanged)")
+        }
+        SettingsHit::SetTrackpadZoomModifier(TrackpadZoomModifier::Ctrl) => {
+            Some("Hold Ctrl while scrolling on trackpad to zoom (pinch always zooms)")
+        }
+        SettingsHit::SetTrackpadZoomModifier(TrackpadZoomModifier::Alt) => {
+            Some("Hold Alt while scrolling on trackpad to zoom (pinch always zooms)")
+        }
+        SettingsHit::SetTrackpadZoomModifier(TrackpadZoomModifier::Shift) => {
+            Some("Hold Shift while scrolling on trackpad to zoom (pinch always zooms)")
         }
         SettingsHit::SetSlideshowInterval(_) => {
             Some("Interval between slideshow images (press S to start/stop)")
@@ -781,6 +855,8 @@ pub enum SettingsHit {
     ToggleAutoAdvance,
     SetDoubleClick(DoubleClickAction),
     SetWheelBehavior(WheelBehavior),
+    ToggleTrackpadPan,
+    SetTrackpadZoomModifier(TrackpadZoomModifier),
     SetSlideshowInterval(u32),
     #[cfg_attr(not(windows), allow(dead_code))]
     SetFileManager(FileManagerPreference),
@@ -905,6 +981,26 @@ pub fn compute_settings_layout(
                 hits.push(SettingsHitBox {
                     rect: DipRect::new(inner_x + (i as f32) * (wh_w + 8.0), y + 22.0, wh_w, 28.0),
                     hit: SettingsHit::SetWheelBehavior(mode),
+                });
+            }
+            y += 60.0;
+            hits.push(SettingsHitBox {
+                rect: DipRect::new(inner_x, y, inner_w, 34.0),
+                hit: SettingsHit::ToggleTrackpadPan,
+            });
+            y += 44.0;
+            let mod_w = 92.0;
+            for (i, modifier) in [
+                TrackpadZoomModifier::Ctrl,
+                TrackpadZoomModifier::Alt,
+                TrackpadZoomModifier::Shift,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                hits.push(SettingsHitBox {
+                    rect: DipRect::new(inner_x + (i as f32) * (mod_w + 8.0), y + 22.0, mod_w, 28.0),
+                    hit: SettingsHit::SetTrackpadZoomModifier(modifier),
                 });
             }
             y += 60.0;
@@ -1049,14 +1145,444 @@ pub fn hit_test_settings(layout: &SettingsLayout, x_dip: f32, y_dip: f32) -> Opt
     None
 }
 
+/// Classifies Win32 `WM_MOUSEWHEEL` / `WM_MOUSEHWHEEL` events as coming from a laptop
+/// trackpad vs. a physical mouse wheel by correlating Raw Input events (`RIM_TYPEHID`
+/// Precision Touchpad reports and `RIM_TYPEMOUSE` wheel packets), kinetic inertia
+/// coasting, and sub-`WHEEL_DELTA` increments.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, Default)]
+pub struct TrackpadScrollDetector {
+    last_physical_mouse_wheel: Option<Instant>,
+    last_touchpad_hid: Option<Instant>,
+    last_touchpad_wheel: Option<Instant>,
+    active_touchpad_scroll: bool,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl TrackpadScrollDetector {
+    const MOUSE_WINDOW: Duration = Duration::from_millis(80);
+    const TOUCHPAD_HID_WINDOW: Duration = Duration::from_millis(250);
+    const TOUCHPAD_INERTIA_WINDOW: Duration = Duration::from_millis(450);
+
+    pub fn on_physical_mouse_wheel(&mut self, now: Instant) {
+        self.last_physical_mouse_wheel = Some(now);
+        self.active_touchpad_scroll = false;
+    }
+
+    pub fn on_touchpad_hid(&mut self, now: Instant) {
+        self.last_touchpad_hid = Some(now);
+    }
+
+    /// Returns `true` if the wheel message should be treated as a trackpad scroll.
+    pub fn classify_wheel(&mut self, now: Instant, raw_z_delta: i16, is_horizontal: bool) -> bool {
+        if let Some(mouse_ts) = self.last_physical_mouse_wheel
+            && now.saturating_duration_since(mouse_ts) <= Self::MOUSE_WINDOW
+        {
+            let hid_is_newer = self.last_touchpad_hid.is_some_and(|hid_ts| hid_ts > mouse_ts);
+            if !hid_is_newer {
+                self.active_touchpad_scroll = false;
+                return false;
+            }
+        }
+
+        if let Some(hid_ts) = self.last_touchpad_hid
+            && now.saturating_duration_since(hid_ts) <= Self::TOUCHPAD_HID_WINDOW
+        {
+            self.active_touchpad_scroll = true;
+            self.last_touchpad_wheel = Some(now);
+            return true;
+        }
+
+        if self.active_touchpad_scroll
+            && let Some(tp_ts) = self.last_touchpad_wheel
+            && now.saturating_duration_since(tp_ts) <= Self::TOUCHPAD_INERTIA_WINDOW
+        {
+            self.last_touchpad_wheel = Some(now);
+            return true;
+        }
+
+        if (raw_z_delta != 0 && (raw_z_delta % 120) != 0) || is_horizontal {
+            self.active_touchpad_scroll = true;
+            self.last_touchpad_wheel = Some(now);
+            return true;
+        }
+
+        self.active_touchpad_scroll = false;
+        false
+    }
+}
+
+/// Floating search bar state above the gallery strip (`Ctrl+F`).
+#[derive(Debug, Clone, Default)]
+pub struct SearchBarState {
+    pub open: bool,
+    pub focused: bool,
+    pub query: String,
+    pub cursor: usize,
+    pub select_all: bool,
+    pub close_hovered: bool,
+}
+
+impl SearchBarState {
+    pub fn open_and_focus(&mut self) {
+        self.open = true;
+        self.focused = true;
+        self.cursor = self.query.chars().count();
+        self.select_all = !self.query.is_empty();
+    }
+
+    pub fn close_and_clear(&mut self) {
+        self.open = false;
+        self.focused = false;
+        self.query.clear();
+        self.cursor = 0;
+        self.select_all = false;
+        self.close_hovered = false;
+    }
+
+    fn byte_index_at_char(&self, char_idx: usize) -> usize {
+        self.query
+            .char_indices()
+            .nth(char_idx)
+            .map_or(self.query.len(), |(b, _)| b)
+    }
+
+    pub fn insert_char(&mut self, ch: char) {
+        if self.select_all {
+            self.query.clear();
+            self.cursor = 0;
+            self.select_all = false;
+        }
+        let len_chars = self.query.chars().count();
+        self.cursor = self.cursor.min(len_chars);
+        let byte_idx = self.byte_index_at_char(self.cursor);
+        self.query.insert(byte_idx, ch);
+        self.cursor += 1;
+    }
+
+    pub fn insert_str(&mut self, s: &str) {
+        let clean: String = s.chars().filter(|&c| c >= ' ' && c != '\x7f').collect();
+        if clean.is_empty() {
+            return;
+        }
+        if self.select_all {
+            self.query.clear();
+            self.cursor = 0;
+            self.select_all = false;
+        }
+        let len_chars = self.query.chars().count();
+        self.cursor = self.cursor.min(len_chars);
+        let byte_idx = self.byte_index_at_char(self.cursor);
+        self.query.insert_str(byte_idx, &clean);
+        self.cursor += clean.chars().count();
+    }
+
+    pub fn backspace(&mut self) -> bool {
+        if self.select_all {
+            let had = !self.query.is_empty();
+            self.query.clear();
+            self.cursor = 0;
+            self.select_all = false;
+            return had;
+        }
+        if self.cursor == 0 || self.query.is_empty() {
+            return false;
+        }
+        let len_chars = self.query.chars().count();
+        self.cursor = self.cursor.min(len_chars);
+        let start = self.byte_index_at_char(self.cursor - 1);
+        let end = self.byte_index_at_char(self.cursor);
+        self.query.drain(start..end);
+        self.cursor -= 1;
+        true
+    }
+
+    pub fn backspace_word(&mut self) -> bool {
+        if self.select_all {
+            let had = !self.query.is_empty();
+            self.query.clear();
+            self.cursor = 0;
+            self.select_all = false;
+            return had;
+        }
+        if self.cursor == 0 || self.query.is_empty() {
+            return false;
+        }
+        let chars: Vec<char> = self.query.chars().collect();
+        let mut new_cur = self.cursor.min(chars.len());
+        while new_cur > 0 && chars[new_cur - 1].is_whitespace() {
+            new_cur -= 1;
+        }
+        while new_cur > 0 && !chars[new_cur - 1].is_whitespace() {
+            new_cur -= 1;
+        }
+        let start = self.byte_index_at_char(new_cur);
+        let end = self.byte_index_at_char(self.cursor.min(chars.len()));
+        self.query.drain(start..end);
+        self.cursor = new_cur;
+        true
+    }
+
+    pub fn delete_forward(&mut self) -> bool {
+        if self.select_all {
+            let had = !self.query.is_empty();
+            self.query.clear();
+            self.cursor = 0;
+            self.select_all = false;
+            return had;
+        }
+        let len_chars = self.query.chars().count();
+        if self.cursor >= len_chars {
+            return false;
+        }
+        let start = self.byte_index_at_char(self.cursor);
+        let end = self.byte_index_at_char(self.cursor + 1);
+        self.query.drain(start..end);
+        true
+    }
+
+    pub fn move_left(&mut self) {
+        if self.select_all {
+            self.cursor = 0;
+            self.select_all = false;
+        } else {
+            self.cursor = self.cursor.saturating_sub(1);
+        }
+    }
+
+    pub fn move_right(&mut self) {
+        let len_chars = self.query.chars().count();
+        if self.select_all {
+            self.cursor = len_chars;
+            self.select_all = false;
+        } else {
+            self.cursor = (self.cursor + 1).min(len_chars);
+        }
+    }
+
+    pub fn move_home(&mut self) {
+        self.cursor = 0;
+        self.select_all = false;
+    }
+
+    pub fn move_end(&mut self) {
+        self.cursor = self.query.chars().count();
+        self.select_all = false;
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct SearchBarLayout {
+    pub bar_rect: DipRect,
+    pub icon_rect: DipRect,
+    pub input_rect: DipRect,
+    pub count_rect: DipRect,
+    pub close_rect: DipRect,
+}
+
+pub fn compute_search_bar_layout(
+    client_w_dip: f32,
+    client_h_dip: f32,
+    show_gallery: bool,
+) -> SearchBarLayout {
+    let w = (client_w_dip - 24.0).clamp(220.0, 480.0);
+    let h = SEARCH_BAR_HEIGHT_DIP;
+    let x = ((client_w_dip - w) * 0.5).max(8.0);
+    let bottom = if show_gallery {
+        (client_h_dip - GALLERY_HEIGHT_DIP - 6.0).max(TOOLBAR_HEIGHT_DIP + h + 6.0)
+    } else {
+        (client_h_dip - 12.0).max(TOOLBAR_HEIGHT_DIP + h + 6.0)
+    };
+    let y = (bottom - h).max(TOOLBAR_HEIGHT_DIP + 6.0);
+    let bar_rect = DipRect::new(x, y, w, h);
+    let icon_rect = DipRect::new(x + 8.0, y, 22.0, h);
+    let close_rect = DipRect::new(bar_rect.right - 28.0, y + 4.0, 24.0, h - 8.0);
+    let count_rect = DipRect::new(close_rect.left - 66.0, y + 5.0, 62.0, h - 10.0);
+    let input_rect = DipRect::new(
+        icon_rect.right + 2.0,
+        y + 3.0,
+        (count_rect.left - icon_rect.right - 8.0).max(40.0),
+        h - 6.0,
+    );
+    SearchBarLayout {
+        bar_rect,
+        icon_rect,
+        input_rect,
+        count_rect,
+        close_rect,
+    }
+}
+
+/// Multi-select filter dropdown state anchored below the Filter toolbar button.
+#[derive(Debug, Clone, Default)]
+pub struct FilterMenuState {
+    pub open: bool,
+    pub hovered_hit: Option<FilterMenuHit>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilterMenuHit {
+    Toggle(FilterOption),
+    ClearAll,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct FilterMenuHitbox {
+    pub rect: DipRect,
+    pub hit: FilterMenuHit,
+    pub is_pill: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct FilterMenuLayout {
+    pub card_rect: DipRect,
+    pub header_rect: DipRect,
+    pub clear_rect: DipRect,
+    pub status_header_y: f32,
+    pub rating_header_y: f32,
+    pub format_header_y: f32,
+    pub footer_rect: DipRect,
+    pub hits: Vec<FilterMenuHitbox>,
+}
+
+pub fn compute_filter_menu_layout(
+    toolbar: &ToolbarLayout,
+    client_w_dip: f32,
+    client_h_dip: f32,
+    show_toolbar: bool,
+) -> FilterMenuLayout {
+    const CARD_W: f32 = 266.0;
+    const PAD_X: f32 = 12.0;
+    const ROW_H: f32 = 24.0;
+    const PILL_H: f32 = 24.0;
+    const PILL_GAP: f32 = 5.0;
+
+    let inner_w = CARD_W - PAD_X * 2.0;
+
+    // Anchor horizontally centered on the Filter toolbar button (or top-center if toolbar hidden).
+    let anchor_cx = toolbar
+        .buttons
+        .iter()
+        .find(|b| b.icon == ToolbarIcon::Filter)
+        .map_or(client_w_dip * 0.5, |b| (b.rect.left + b.rect.right) * 0.5);
+    let x = (anchor_cx - CARD_W * 0.5).clamp(8.0, (client_w_dip - CARD_W - 8.0).max(8.0));
+    let top = if show_toolbar {
+        TOOLBAR_HEIGHT_DIP + 4.0
+    } else {
+        10.0
+    };
+
+    let mut hits = Vec::with_capacity(16);
+    let mut y = top + 8.0;
+
+    let header_rect = DipRect::new(x + PAD_X, y, inner_w - 64.0, 22.0);
+    let clear_rect = DipRect::new(x + CARD_W - PAD_X - 58.0, y, 58.0, 22.0);
+    hits.push(FilterMenuHitbox {
+        rect: clear_rect,
+        hit: FilterMenuHit::ClearAll,
+        is_pill: true,
+    });
+    y += 28.0;
+
+    // Section 1: Flag / Status
+    let status_header_y = y;
+    y += 16.0;
+    for opt in [
+        FilterOption::Accepted,
+        FilterOption::Rejected,
+        FilterOption::Unassigned,
+    ] {
+        hits.push(FilterMenuHitbox {
+            rect: DipRect::new(x + PAD_X - 4.0, y, inner_w + 8.0, ROW_H),
+            hit: FilterMenuHit::Toggle(opt),
+            is_pill: false,
+        });
+        y += ROW_H;
+    }
+    y += 8.0;
+
+    // Section 2: Star Rating (compact 3x2 pill grid)
+    let rating_header_y = y;
+    y += 17.0;
+    let pill_w = (inner_w - PILL_GAP * 2.0) / 3.0;
+    let rating_opts = [
+        FilterOption::Unrated,
+        FilterOption::Star1,
+        FilterOption::Star2,
+        FilterOption::Star3,
+        FilterOption::Star4,
+        FilterOption::Star5,
+    ];
+    for (idx, opt) in rating_opts.into_iter().enumerate() {
+        let col = (idx % 3) as f32;
+        let row = (idx / 3) as f32;
+        let rx = x + PAD_X + col * (pill_w + PILL_GAP);
+        let ry = y + row * (PILL_H + PILL_GAP);
+        hits.push(FilterMenuHitbox {
+            rect: DipRect::new(rx, ry, pill_w, PILL_H),
+            hit: FilterMenuHit::Toggle(opt),
+            is_pill: true,
+        });
+    }
+    y += 2.0 * PILL_H + PILL_GAP + 10.0;
+
+    // Section 3: File Type / Format
+    let format_header_y = y;
+    y += 16.0;
+    for opt in [
+        FilterOption::RawFiles,
+        FilterOption::JpegFiles,
+        FilterOption::PngFiles,
+        FilterOption::ModernFiles,
+        FilterOption::OtherFiles,
+    ] {
+        hits.push(FilterMenuHitbox {
+            rect: DipRect::new(x + PAD_X - 4.0, y, inner_w + 8.0, ROW_H),
+            hit: FilterMenuHit::Toggle(opt),
+            is_pill: false,
+        });
+        y += ROW_H;
+    }
+    y += 6.0;
+
+    let footer_rect = DipRect::new(x + PAD_X, y, inner_w, 18.0);
+    y += 24.0;
+
+    let card_h = (y - top).min((client_h_dip - top - 8.0).max(120.0));
+    let card_rect = DipRect::new(x, top, CARD_W, card_h);
+
+    FilterMenuLayout {
+        card_rect,
+        header_rect,
+        clear_rect,
+        status_header_y,
+        rating_header_y,
+        format_header_y,
+        footer_rect,
+        hits,
+    }
+}
+
+pub fn hit_test_filter_menu(layout: &FilterMenuLayout, x_dip: f32, y_dip: f32) -> Option<FilterMenuHit> {
+    if !layout.card_rect.contains(x_dip, y_dip) {
+        return None;
+    }
+    layout
+        .hits
+        .iter()
+        .find(|hb| hb.rect.contains(x_dip, y_dip))
+        .map(|hb| hb.hit)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn toolbar_layout_keeps_buttons_in_bounds_and_non_overlapping() {
-        let layout = compute_toolbar_layout(1280.0, true, true, true, false, true, true, false, true);
-        assert_eq!(layout.buttons.len(), 14);
+        let layout =
+            compute_toolbar_layout(1280.0, true, true, true, false, true, true, false, true, false);
+        assert_eq!(layout.buttons.len(), 15);
         for pair in layout.buttons.windows(2) {
             assert!(
                 pair[0].rect.right <= pair[1].rect.left + 0.01,
@@ -1066,6 +1592,47 @@ mod tests {
             );
         }
         assert!(layout.buttons.last().unwrap().rect.right <= 1280.0);
+
+        // Filter dropdown hitboxes must never overlap and must stay inside card bounds.
+        let fm = compute_filter_menu_layout(&layout, 1280.0, 800.0, true);
+        assert!(fm.card_rect.right <= 1280.0 && fm.card_rect.bottom <= 800.0);
+        for (i, a) in fm.hits.iter().enumerate() {
+            for b in &fm.hits[i + 1..] {
+                let ox = a.rect.left < b.rect.right && a.rect.right > b.rect.left;
+                let oy = a.rect.top < b.rect.bottom && a.rect.bottom > b.rect.top;
+                assert!(!(ox && oy), "filter hitboxes overlap: {:?} vs {:?}", a.hit, b.hit);
+            }
+        }
+    }
+
+    #[test]
+    fn gallery_visible_items_clamps_stale_scroll_after_filtering() {
+        let mut g = GalleryState::default();
+        // Scroll far right on a 200-item folder
+        g.scroll_x_dip = 5000.0;
+        // Now filter narrows the folder to 3 items — visible_items MUST NOT return empty!
+        let vis = g.visible_items(3, 1280.0, 800.0);
+        assert_eq!(vis.len(), 3);
+        assert_eq!(vis[0].index, 0);
+        assert_eq!(vis[2].index, 2);
+    }
+
+    #[test]
+    fn search_bar_state_editing_works() {
+        let mut s = SearchBarState::default();
+        s.open_and_focus();
+        s.insert_str("DSC5 .arw");
+        assert_eq!(s.query, "DSC5 .arw");
+        s.backspace_word();
+        assert_eq!(s.query, "DSC5 ");
+        s.insert_char('"');
+        s.move_left();
+        s.insert_char('x');
+        assert_eq!(s.query, "DSC5 x\"");
+        s.open_and_focus();
+        assert!(s.select_all);
+        s.insert_char('a');
+        assert_eq!(s.query, "a");
     }
 
     #[test]
@@ -1133,5 +1700,83 @@ mod tests {
                 .iter()
                 .any(|hb| hb.hit == SettingsHit::ToggleGalleryOverflow)
         );
+    }
+
+    #[test]
+    fn general_settings_includes_trackpad_controls_without_overlap() {
+        let cfg = AppConfig::default();
+        let st = SettingsState {
+            open: true,
+            tab: SettingsTab::General,
+            ..Default::default()
+        };
+        let layout = compute_settings_layout(1280.0, 800.0, &st, &cfg);
+        assert!(
+            layout
+                .hits
+                .iter()
+                .any(|hb| hb.hit == SettingsHit::ToggleTrackpadPan)
+        );
+        for modifier in [
+            TrackpadZoomModifier::Ctrl,
+            TrackpadZoomModifier::Alt,
+            TrackpadZoomModifier::Shift,
+        ] {
+            assert!(
+                layout
+                    .hits
+                    .iter()
+                    .any(|hb| hb.hit == SettingsHit::SetTrackpadZoomModifier(modifier))
+            );
+        }
+
+        // Verify no two hitboxes overlap.
+        for (i, a) in layout.hits.iter().enumerate() {
+            for b in &layout.hits[i + 1..] {
+                let overlap_x = a.rect.left < b.rect.right && a.rect.right > b.rect.left;
+                let overlap_y = a.rect.top < b.rect.bottom && a.rect.bottom > b.rect.top;
+                assert!(
+                    !(overlap_x && overlap_y),
+                    "settings hitboxes overlap: {:?} ({:?}) vs {:?} ({:?})",
+                    a.hit,
+                    a.rect,
+                    b.hit,
+                    b.rect
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn trackpad_scroll_detector_classifies_all_scenarios() {
+        let t0 = Instant::now();
+
+        // 1. Standard notched mouse (+/-120)
+        let mut det = TrackpadScrollDetector::default();
+        assert!(!det.classify_wheel(t0, 120, false));
+        assert!(!det.classify_wheel(t0 + Duration::from_millis(10), -120, false));
+
+        // 2. High-res physical mouse (sub-120 delta with physical mouse Raw Input)
+        let mut det = TrackpadScrollDetector::default();
+        det.on_physical_mouse_wheel(t0);
+        assert!(!det.classify_wheel(t0 + Duration::from_millis(5), 30, false));
+
+        // 3. Precision Touchpad active scroll (HID report before wheel event)
+        let mut det = TrackpadScrollDetector::default();
+        det.on_touchpad_hid(t0);
+        assert!(det.classify_wheel(t0 + Duration::from_millis(10), 120, false));
+
+        // 4. Precision Touchpad inertia coasting 300ms after HID stops
+        assert!(det.classify_wheel(t0 + Duration::from_millis(300), 120, false));
+
+        // 5. Immediate switch from touchpad to physical mouse
+        let t_mouse = t0 + Duration::from_millis(320);
+        det.on_physical_mouse_wheel(t_mouse);
+        assert!(!det.classify_wheel(t_mouse + Duration::from_millis(5), 120, false));
+
+        // 6. Legacy non-PTP smooth touchpad (sub-120 without physical mouse event)
+        let mut det = TrackpadScrollDetector::default();
+        assert!(det.classify_wheel(t0, 24, false));
+        assert!(det.classify_wheel(t0 + Duration::from_millis(100), 120, false));
     }
 }

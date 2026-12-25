@@ -4,11 +4,16 @@ use std::path::PathBuf;
 use std::process::Command;
 
 const MIME_TYPES: &str = "\
-image/jpeg;image/png;image/webp;image/jxl;image/avif;image/heic;image/heif;\
-image/gif;image/bmp;image/tiff;image/x-icon;image/x-tga;image/qoi;\
-image/x-canon-cr2;image/x-canon-cr3;image/x-nikon-nef;image/x-sony-arw;\
-image/x-adobe-dng;image/x-fuji-raf;image/x-olympus-orf;image/x-panasonic-rw2;\
-image/x-pentax-pef;image/x-samsung-srw;";
+image/jpeg;image/png;image/apng;image/webp;image/jxl;image/avif;image/avif-sequence;\
+image/heic;image/heif;image/heif-sequence;image/gif;image/bmp;image/tiff;\
+image/x-icon;image/vnd.microsoft.icon;image/x-win-bitmap;image/x-tga;image/qoi;\
+image/vnd.adobe.photoshop;image/x-dds;image/vnd.radiance;\
+image/x-portable-anymap;image/x-portable-pixmap;image/x-portable-graymap;image/x-portable-bitmap;\
+image/x-canon-cr2;image/x-canon-cr3;image/x-canon-crw;image/x-nikon-nef;image/x-nikon-nrw;\
+image/x-sony-arw;image/x-sony-sr2;image/x-sony-srf;image/x-adobe-dng;image/x-fuji-raf;\
+image/x-olympus-orf;image/x-panasonic-rw2;image/x-pentax-pef;image/x-samsung-srw;\
+image/x-kodak-dcr;image/x-kodak-kdc;image/x-minolta-mrw;image/x-epson-erf;\
+image/x-hasselblad-3fr;image/x-phaseone-iiq;image/x-sigma-x3f;image/x-dcraw;";
 
 fn xdg_data_home() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("XDG_DATA_HOME")
@@ -41,10 +46,25 @@ fn run_update_desktop_database() {
     }
 }
 
+fn escape_desktop_exec_arg(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 8);
+    for ch in raw.chars() {
+        match ch {
+            '\\' | '"' | '`' | '$' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            '%' => out.push_str("%%"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 /// Registers `imgview` in the current user's XDG applications directory (no sudo required).
 pub fn register_default_app() -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| format!("Failed to locate imgview binary: {e}"))?;
-    let exe_str = exe.to_string_lossy().replace('"', "\\\"");
+    let exe_str = escape_desktop_exec_arg(&exe.to_string_lossy());
 
     let desktop_path = desktop_file_path()
         .ok_or_else(|| "Could not determine XDG_DATA_HOME / HOME directory".to_string())?;

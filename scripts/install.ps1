@@ -15,9 +15,11 @@ $configPath = Join-Path $configDir "config.json"
 $backupPath = Join-Path $configDir "config.json.bak"
 $legacyConfigPath = Join-Path $installDir "config.json"
 
-# Gracefully close any running imgview instances so they flush their settings
-# and release the file lock on the installed binary.
-$running = @(Get-Process -Name "imgview" -ErrorAction SilentlyContinue)
+# Gracefully close any running installed imgview instances so they flush their settings
+# and release the file lock on the installed binary (leave dev/other binaries untouched).
+$running = @(Get-Process -Name "imgview" -ErrorAction SilentlyContinue | Where-Object {
+    try { $_.Path -eq $dstExe } catch { $false }
+})
 if ($running.Count -gt 0) {
     Write-Host "Closing running imgview instance(s) to preserve settings before updating..." -ForegroundColor Cyan
     foreach ($proc in $running) {
@@ -50,7 +52,17 @@ if ($hadConfig) {
 }
 
 New-Item -ItemType Directory -Force -Path $installDir | Out-Null
-Copy-Item -Path $srcExe -Destination $dstExe -Force
+$copied = $false
+for ($attempt = 1; $attempt -le 5; $attempt++) {
+    try {
+        Copy-Item -Path $srcExe -Destination $dstExe -Force
+        $copied = $true
+        break
+    } catch {
+        if ($attempt -eq 5) { throw }
+        Start-Sleep -Milliseconds (200 * $attempt)
+    }
+}
 
 Write-Host "Installed imgview to: $dstExe" -ForegroundColor Green
 Write-Host "Registering file associations in Windows 11 (per-user, no admin required)..." -ForegroundColor Cyan
@@ -72,4 +84,8 @@ if ($hadConfig) {
     Write-Host "No existing settings found at $configPath (defaults will be created on first launch)." -ForegroundColor Cyan
 }
 
-Write-Host "Done! imgview is registered. You can assign your preferred image extensions in Windows 11 Settings -> Apps -> Default apps." -ForegroundColor Green
+if ($regProc.ExitCode -eq 0) {
+    Write-Host "Done! imgview is registered. You can assign your preferred image extensions in Windows 11 Settings -> Apps -> Default apps." -ForegroundColor Green
+} else {
+    Write-Host "Installed imgview to $dstExe, but file association registration returned exit code $($regProc.ExitCode)." -ForegroundColor Yellow
+}

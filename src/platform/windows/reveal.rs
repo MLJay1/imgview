@@ -7,7 +7,7 @@ use windows::Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelect
 use windows::core::PCWSTR;
 
 fn clean_windows_path(path: &Path) -> String {
-    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let resolved = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     let s = resolved.to_string_lossy();
     if let Some(stripped) = s.strip_prefix(r"\\?\UNC\") {
         format!(r"\\{stripped}")

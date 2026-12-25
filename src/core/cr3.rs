@@ -94,13 +94,13 @@ fn read_be_u64(b: &[u8], off: usize) -> Option<u64> {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct BoxSpan {
-    typ: [u8; 4],
-    payload_start: usize,
-    end: usize,
+pub struct IsomBoxSpan {
+    pub typ: [u8; 4],
+    pub payload_start: usize,
+    pub end: usize,
 }
 
-fn next_box(buf: &[u8], pos: usize, limit: usize) -> Option<BoxSpan> {
+pub fn next_isom_box(buf: &[u8], pos: usize, limit: usize) -> Option<IsomBoxSpan> {
     if pos + 8 > limit || limit > buf.len() {
         return None;
     }
@@ -124,7 +124,7 @@ fn next_box(buf: &[u8], pos: usize, limit: usize) -> Option<BoxSpan> {
     if end > limit || pos + hdr_len > end {
         return None;
     }
-    Some(BoxSpan {
+    Some(IsomBoxSpan {
         typ,
         payload_start: pos + hdr_len,
         end,
@@ -173,7 +173,7 @@ fn read_box_header_from_file(
 fn parse_cctp_preview_trak(buf: &[u8]) -> Option<usize> {
     // CCTP payload: 4 bytes version/flags + 4 bytes unknown1 + 4 bytes lines = 12 bytes, then CCDT boxes.
     let mut pos = 12usize;
-    while let Some(bx) = next_box(buf, pos, buf.len()) {
+    while let Some(bx) = next_isom_box(buf, pos, buf.len()) {
         if &bx.typ == b"CCDT" {
             let p = &buf[bx.payload_start..bx.end];
             if p.len() >= 16 {
@@ -220,7 +220,7 @@ struct TrakSample0 {
 fn parse_trak_sample0(buf: &[u8]) -> TrakSample0 {
     let mut out = TrakSample0::default();
     let mut pos = 0usize;
-    while let Some(bx) = next_box(buf, pos, buf.len()) {
+    while let Some(bx) = next_isom_box(buf, pos, buf.len()) {
         let p = &buf[bx.payload_start..bx.end];
         if &bx.typ == b"tkhd" && !p.is_empty() {
             let version = p[0];
@@ -243,7 +243,7 @@ fn parse_trak_sample0(buf: &[u8]) -> TrakSample0 {
 
 fn parse_mdia(buf: &[u8], out: &mut TrakSample0) {
     let mut pos = 0usize;
-    while let Some(bx) = next_box(buf, pos, buf.len()) {
+    while let Some(bx) = next_isom_box(buf, pos, buf.len()) {
         if &bx.typ == b"minf" {
             parse_minf(&buf[bx.payload_start..bx.end], out);
         }
@@ -253,7 +253,7 @@ fn parse_mdia(buf: &[u8], out: &mut TrakSample0) {
 
 fn parse_minf(buf: &[u8], out: &mut TrakSample0) {
     let mut pos = 0usize;
-    while let Some(bx) = next_box(buf, pos, buf.len()) {
+    while let Some(bx) = next_isom_box(buf, pos, buf.len()) {
         if &bx.typ == b"stbl" {
             parse_stbl(&buf[bx.payload_start..bx.end], out);
         }
@@ -263,7 +263,7 @@ fn parse_minf(buf: &[u8], out: &mut TrakSample0) {
 
 fn parse_stbl(buf: &[u8], out: &mut TrakSample0) {
     let mut pos = 0usize;
-    while let Some(bx) = next_box(buf, pos, buf.len()) {
+    while let Some(bx) = next_isom_box(buf, pos, buf.len()) {
         let p = &buf[bx.payload_start..bx.end];
         match &bx.typ {
             b"stsz" if p.len() >= 12 => {
@@ -409,12 +409,12 @@ pub fn parse_cr3_header(path: &Path, include_prvw: bool) -> Option<Cr3HeaderInde
     let mut traks: Vec<TrakSample0> = Vec::new();
 
     let mut mpos = 0usize;
-    while let Some(bx) = next_box(&moov, mpos, moov.len()) {
+    while let Some(bx) = next_isom_box(&moov, mpos, moov.len()) {
         let p = &moov[bx.payload_start..bx.end];
         if &bx.typ == b"uuid" && p.len() > 16 && p[0..16] == CR3_DESC_UUID {
             let desc = &p[16..];
             let mut dpos = 0usize;
-            while let Some(sub) = next_box(desc, dpos, desc.len()) {
+            while let Some(sub) = next_isom_box(desc, dpos, desc.len()) {
                 let sp = &desc[sub.payload_start..sub.end];
                 match &sub.typ {
                     b"CCTP" => {
@@ -476,30 +476,54 @@ pub fn read_file_range(path: &Path, range: ByteRange) -> Option<Vec<u8>> {
     Some(buf)
 }
 
+/// Detects classic TIFF byte order (`II\x2A\0` -> `Some(true)` LE, `MM\0\x2A` -> `Some(false)` BE).
+#[inline]
+pub fn tiff_byte_order(hdr: &[u8]) -> Option<bool> {
+    if hdr.len() < 4 {
+        return None;
+    }
+    match &hdr[0..4] {
+        [b'I', b'I', 0x2A, 0x00] => Some(true),
+        [b'M', b'M', 0x00, 0x2A] => Some(false),
+        _ => None,
+    }
+}
+
+#[inline]
+pub fn read_tiff_u16(b: &[u8], off: usize, le: bool) -> u16 {
+    let a = [b[off], b[off + 1]];
+    if le { u16::from_le_bytes(a) } else { u16::from_be_bytes(a) }
+}
+
+#[inline]
+pub fn read_tiff_u32(b: &[u8], off: usize, le: bool) -> u32 {
+    let a = [b[off], b[off + 1], b[off + 2], b[off + 3]];
+    if le { u32::from_le_bytes(a) } else { u32::from_be_bytes(a) }
+}
+
+#[inline]
+fn read_tiff_i32(b: &[u8], off: usize, le: bool) -> i32 {
+    let a = [b[off], b[off + 1], b[off + 2], b[off + 3]];
+    if le { i32::from_le_bytes(a) } else { i32::from_be_bytes(a) }
+}
+
 /// Fast orientation-only reader from a standalone TIFF IFD0 blob (`CMT1` or TIFF header).
 pub fn read_tiff_ifd0_orientation(tiff: &[u8]) -> u16 {
     if tiff.len() < 8 {
         return 1;
     }
-    let le = match &tiff[0..4] {
-        [b'I', b'I', 0x2A, 0x00] => true,
-        [b'M', b'M', 0x00, 0x2A] => false,
-        _ => return 1,
+    let Some(le) = tiff_byte_order(tiff) else {
+        return 1;
     };
-    let rd16 = |off: usize| -> u16 {
-        let b = [tiff[off], tiff[off + 1]];
-        if le { u16::from_le_bytes(b) } else { u16::from_be_bytes(b) }
-    };
-    let rd32 = |off: usize| -> u32 {
-        let b = [tiff[off], tiff[off + 1], tiff[off + 2], tiff[off + 3]];
-        if le { u32::from_le_bytes(b) } else { u32::from_be_bytes(b) }
-    };
-    let ifd0_off = rd32(4) as usize;
+    let ifd0_off = read_tiff_u32(tiff, 4, le) as usize;
     if ifd0_off + 2 > tiff.len() {
         return 1;
     }
-    let count = rd16(ifd0_off) as usize;
-    let Some(end) = ifd0_off.checked_add(2).and_then(|v| v.checked_add(count.checked_mul(12)?)) else {
+    let count = read_tiff_u16(tiff, ifd0_off, le) as usize;
+    let Some(end) = ifd0_off
+        .checked_add(2)
+        .and_then(|v| v.checked_add(count.checked_mul(12)?))
+    else {
         return 1;
     };
     if end > tiff.len() {
@@ -507,8 +531,8 @@ pub fn read_tiff_ifd0_orientation(tiff: &[u8]) -> u16 {
     }
     for i in 0..count {
         let off = ifd0_off + 2 + i * 12;
-        if rd16(off) == 0x0112 {
-            let v = rd16(off + 8);
+        if read_tiff_u16(tiff, off, le) == 0x0112 {
+            let v = read_tiff_u16(tiff, off + 8, le);
             if (1..=8).contains(&v) {
                 return v;
             }
@@ -517,73 +541,164 @@ pub fn read_tiff_ifd0_orientation(tiff: &[u8]) -> u16 {
     1
 }
 
-/// Extracts an embedded JPEG thumbnail (IFD1 or IFD0 `0x0201`/`0x0202`) from TIFF-based RAW files
-/// (ARW, CR2, NEF, DNG, PEF, SRW, etc.) using header-only file seeks (no full mmap or MakerNotes!).
-pub fn extract_tiff_raw_thumbnail_jpeg(path: &Path) -> Option<(Vec<u8>, u16)> {
-    let mut file = File::open(path).ok()?;
-    let file_size = file.metadata().ok()?.len();
-    if file_size < 64 {
-        return None;
-    }
-    let mut hdr = [0u8; 8];
-    file.read_exact(&mut hdr).ok()?;
-    let le = match &hdr[0..4] {
-        [b'I', b'I', 0x2A, 0x00] => true,
-        [b'M', b'M', 0x00, 0x2A] => false,
-        _ => return None,
-    };
-    let rd16 = |b: &[u8], off: usize| -> u16 {
-        let a = [b[off], b[off + 1]];
-        if le { u16::from_le_bytes(a) } else { u16::from_be_bytes(a) }
-    };
-    let rd32 = |b: &[u8], off: usize| -> u32 {
-        let a = [b[off], b[off + 1], b[off + 2], b[off + 3]];
-        if le { u32::from_le_bytes(a) } else { u32::from_be_bytes(a) }
-    };
+/// Seek-only TIFF IFD reader shared by thumbnail and preview extractors (zero full-file mmap).
+struct TiffFileReader {
+    file: File,
+    file_size: u64,
+    le: bool,
+    ifd0_off: u64,
+}
 
-    let read_ifd = |f: &mut File, ifd_off: u64| -> Option<(Vec<[u8; 12]>, u64)> {
-        if ifd_off == 0 || ifd_off + 2 > file_size {
+impl TiffFileReader {
+    fn open(path: &Path) -> Option<Self> {
+        let mut file = File::open(path).ok()?;
+        let file_size = file.metadata().ok()?.len();
+        if file_size < 64 {
             return None;
         }
-        f.seek(SeekFrom::Start(ifd_off)).ok()?;
+        let mut hdr = [0u8; 8];
+        file.read_exact(&mut hdr).ok()?;
+        let le = tiff_byte_order(&hdr)?;
+        let ifd0_off = u64::from(read_tiff_u32(&hdr, 4, le));
+        Some(Self {
+            file,
+            file_size,
+            le,
+            ifd0_off,
+        })
+    }
+
+    #[inline]
+    fn rd16(&self, b: &[u8], off: usize) -> u16 {
+        read_tiff_u16(b, off, self.le)
+    }
+
+    #[inline]
+    fn rd32(&self, b: &[u8], off: usize) -> u32 {
+        read_tiff_u32(b, off, self.le)
+    }
+
+    #[inline]
+    fn rdi32(&self, b: &[u8], off: usize) -> i32 {
+        read_tiff_i32(b, off, self.le)
+    }
+
+    fn read_ifd(&mut self, ifd_off: u64) -> Option<(Vec<[u8; 12]>, u64)> {
+        if ifd_off == 0 || ifd_off + 2 > self.file_size {
+            return None;
+        }
+        self.file.seek(SeekFrom::Start(ifd_off)).ok()?;
         let mut cbuf = [0u8; 2];
-        f.read_exact(&mut cbuf).ok()?;
-        let count = rd16(&cbuf, 0) as usize;
+        self.file.read_exact(&mut cbuf).ok()?;
+        let count = self.rd16(&cbuf, 0) as usize;
         if count == 0 || count > 256 {
             return None;
         }
         let body_len = count * 12 + 4;
-        if ifd_off + 2 + body_len as u64 > file_size {
+        if ifd_off + 2 + body_len as u64 > self.file_size {
             return None;
         }
         let mut body = vec![0u8; body_len];
-        f.read_exact(&mut body).ok()?;
+        self.file.read_exact(&mut body).ok()?;
         let mut entries = Vec::with_capacity(count);
         for i in 0..count {
             let mut e = [0u8; 12];
             e.copy_from_slice(&body[i * 12..(i + 1) * 12]);
             entries.push(e);
         }
-        let next_ifd = u64::from(rd32(&body, count * 12));
+        let next_ifd = u64::from(self.rd32(&body, count * 12));
         Some((entries, next_ifd))
-    };
+    }
 
-    let ifd0_off = u64::from(rd32(&hdr, 4));
-    let (ifd0, ifd1_off) = read_ifd(&mut file, ifd0_off)?;
+    fn read_ascii(&mut self, e: &[u8; 12]) -> Option<String> {
+        let typ = self.rd16(e, 2);
+        let cnt = self.rd32(e, 4) as usize;
+        if typ != 2 || cnt == 0 || cnt > 256 {
+            return None;
+        }
+        let bytes = if cnt <= 4 {
+            e[8..8 + cnt].to_vec()
+        } else {
+            let off = u64::from(self.rd32(e, 8));
+            if off.checked_add(cnt as u64)? > self.file_size {
+                return None;
+            }
+            self.file.seek(SeekFrom::Start(off)).ok()?;
+            let mut buf = vec![0u8; cnt];
+            self.file.read_exact(&mut buf).ok()?;
+            buf
+        };
+        let s = String::from_utf8_lossy(&bytes)
+            .trim_end_matches('\0')
+            .trim()
+            .to_string();
+        (!s.is_empty()).then_some(s)
+    }
+
+    fn read_urational(&mut self, e: &[u8; 12]) -> Option<(u32, u32)> {
+        if self.rd16(e, 2) != 5 || self.rd32(e, 4) == 0 {
+            return None;
+        }
+        let off = u64::from(self.rd32(e, 8));
+        if off.checked_add(8)? > self.file_size {
+            return None;
+        }
+        self.file.seek(SeekFrom::Start(off)).ok()?;
+        let mut buf = [0u8; 8];
+        self.file.read_exact(&mut buf).ok()?;
+        Some((self.rd32(&buf, 0), self.rd32(&buf, 4)))
+    }
+
+    fn read_srational(&mut self, e: &[u8; 12]) -> Option<(i32, i32)> {
+        if self.rd16(e, 2) != 10 || self.rd32(e, 4) == 0 {
+            return None;
+        }
+        let off = u64::from(self.rd32(e, 8));
+        if off.checked_add(8)? > self.file_size {
+            return None;
+        }
+        self.file.seek(SeekFrom::Start(off)).ok()?;
+        let mut buf = [0u8; 8];
+        self.file.read_exact(&mut buf).ok()?;
+        Some((self.rdi32(&buf, 0), self.rdi32(&buf, 4)))
+    }
+
+    fn read_jpeg_candidate(&mut self, off: u64, len: u64) -> Option<Vec<u8>> {
+        if len < 3 || off.checked_add(len).is_none_or(|e| e > self.file_size) {
+            return None;
+        }
+        self.file.seek(SeekFrom::Start(off)).ok()?;
+        let mut magic = [0u8; 3];
+        self.file.read_exact(&mut magic).ok()?;
+        if magic != [0xFF, 0xD8, 0xFF] {
+            return None;
+        }
+        let mut buf = vec![0u8; len as usize];
+        buf[0..3].copy_from_slice(&magic);
+        self.file.read_exact(&mut buf[3..]).ok()?;
+        Some(buf)
+    }
+}
+
+/// Extracts an embedded JPEG thumbnail (IFD1 or IFD0 `0x0201`/`0x0202`) from TIFF-based RAW files
+/// (ARW, CR2, NEF, DNG, PEF, SRW, etc.) using header-only file seeks (no full mmap or MakerNotes!).
+pub fn extract_tiff_raw_thumbnail_jpeg(path: &Path) -> Option<(Vec<u8>, u16)> {
+    let mut r = TiffFileReader::open(path)?;
+    let (ifd0, ifd1_off) = r.read_ifd(r.ifd0_off)?;
 
     let mut orient = 1u16;
     let mut ifd0_jpg_off = None;
     let mut ifd0_jpg_len = None;
     for e in &ifd0 {
-        match rd16(e, 0) {
+        match r.rd16(e, 0) {
             0x0112 => {
-                let v = rd16(e, 8);
+                let v = r.rd16(e, 8);
                 if (1..=8).contains(&v) {
                     orient = v;
                 }
             }
-            0x0201 => ifd0_jpg_off = Some(u64::from(rd32(e, 8))),
-            0x0202 => ifd0_jpg_len = Some(u64::from(rd32(e, 8))),
+            0x0201 => ifd0_jpg_off = Some(u64::from(r.rd32(e, 8))),
+            0x0202 => ifd0_jpg_len = Some(u64::from(r.rd32(e, 8))),
             _ => {}
         }
     }
@@ -591,16 +706,16 @@ pub fn extract_tiff_raw_thumbnail_jpeg(path: &Path) -> Option<(Vec<u8>, u16)> {
     // Prefer compact IFD1 thumbnail (typically 160x120, ~8-20 KB) over larger IFD0 preview.
     let mut candidates: Vec<(u64, u64)> = Vec::new();
     if ifd1_off > 0
-        && let Some((ifd1, _)) = read_ifd(&mut file, ifd1_off)
+        && let Some((ifd1, _)) = r.read_ifd(ifd1_off)
     {
         let mut off1 = None;
         let mut len1 = None;
         for e in &ifd1 {
-            match rd16(e, 0) {
-                0x0201 => off1 = Some(u64::from(rd32(e, 8))),
-                0x0202 => len1 = Some(u64::from(rd32(e, 8))),
+            match r.rd16(e, 0) {
+                0x0201 => off1 = Some(u64::from(r.rd32(e, 8))),
+                0x0202 => len1 = Some(u64::from(r.rd32(e, 8))),
                 0x0112 if orient == 1 => {
-                    let v = rd16(e, 8);
+                    let v = r.rd16(e, 8);
                     if (1..=8).contains(&v) {
                         orient = v;
                     }
@@ -611,7 +726,6 @@ pub fn extract_tiff_raw_thumbnail_jpeg(path: &Path) -> Option<(Vec<u8>, u16)> {
         if let (Some(o), Some(l)) = (off1, len1)
             && l >= 512
             && l <= 2 * 1024 * 1024
-            && o.checked_add(l).is_some_and(|e| e <= file_size)
         {
             candidates.push((o, l));
         }
@@ -619,24 +733,353 @@ pub fn extract_tiff_raw_thumbnail_jpeg(path: &Path) -> Option<(Vec<u8>, u16)> {
     if let (Some(o), Some(l)) = (ifd0_jpg_off, ifd0_jpg_len)
         && l >= 512
         && l <= 8 * 1024 * 1024
-        && o.checked_add(l).is_some_and(|e| e <= file_size)
     {
         candidates.push((o, l));
     }
 
     for (off, len) in candidates {
-        file.seek(SeekFrom::Start(off)).ok()?;
-        let mut buf = vec![0u8; len as usize];
-        if file.read_exact(&mut buf).is_ok()
-            && buf.len() >= 3
-            && buf[0] == 0xFF
-            && buf[1] == 0xD8
-            && buf[2] == 0xFF
-        {
+        if let Some(buf) = r.read_jpeg_candidate(off, len) {
             return Some((buf, orient));
         }
     }
     None
+}
+
+/// Header-only extracted full-size embedded JPEG preview + seek-only EXIF metadata from
+/// TIFF-based RAW files (ARW, CR2, NEF, NRW, DNG, PEF, SRW, ORF, RW2, etc.).
+pub struct TiffRawPreview {
+    pub jpeg_bytes: Vec<u8>,
+    pub file_size: u64,
+    pub orientation: u16,
+    pub make: Option<String>,
+    pub model: Option<String>,
+    pub lens: Option<String>,
+    pub date_time: Option<String>,
+    pub focal_length: Option<(u32, u32)>,
+    pub fnumber: Option<(u32, u32)>,
+    pub exposure_time: Option<(u32, u32)>,
+    pub iso: Option<u32>,
+    pub exposure_bias: Option<(i32, i32)>,
+}
+
+/// Extracts the largest embedded JPEG preview and basic camera EXIF tags from a TIFF-based RAW
+/// file (Sony ARW, Canon CR2, Nikon NEF/NRW, DNG, PEF, SRW, etc.) using ONLY minimal file seeks
+/// — zero full-file mmap, zero `rawler` `cameras.toml` init, zero MakerNotes decryption!
+pub fn extract_tiff_raw_preview_jpeg(path: &Path) -> Option<TiffRawPreview> {
+    let mut r = TiffFileReader::open(path)?;
+
+    let mut orient = 1u16;
+    let mut make = None;
+    let mut model = None;
+    let mut lens = None;
+    let mut date_time = None;
+    let mut date_orig = None;
+    let mut focal_length = None;
+    let mut fnumber = None;
+    let mut exposure_time = None;
+    let mut iso = None;
+    let mut exposure_bias = None;
+    let mut exif_ifd_off = 0u64;
+
+    // Walk IFD chain (IFD0, IFD1, IFD2) + SubIFDs (0x014A) up to 16 IFDs total.
+    let mut to_visit: Vec<u64> = vec![r.ifd0_off];
+    let mut visited: Vec<u64> = Vec::with_capacity(16);
+    let mut candidates: Vec<(u64, u64)> = Vec::new();
+
+    while let Some(ifd_off) = to_visit.pop() {
+        if ifd_off == 0 || visited.len() >= 16 || visited.contains(&ifd_off) {
+            continue;
+        }
+        visited.push(ifd_off);
+        let is_ifd0 = visited.len() == 1;
+        let Some((entries, next_ifd)) = r.read_ifd(ifd_off) else {
+            continue;
+        };
+        if next_ifd > 0 && visited.len() < 12 {
+            to_visit.push(next_ifd);
+        }
+
+        let mut jpg_off = None;
+        let mut jpg_len = None;
+        let mut strip_off = None;
+        let mut strip_len = None;
+        let mut compression = 0u16;
+
+        for e in &entries {
+            match r.rd16(e, 0) {
+                0x0103 => compression = r.rd16(e, 8),
+                0x0111 if r.rd32(e, 4) == 1 => strip_off = Some(u64::from(r.rd32(e, 8))),
+                0x0117 if r.rd32(e, 4) == 1 => strip_len = Some(u64::from(r.rd32(e, 8))),
+                0x0201 => jpg_off = Some(u64::from(r.rd32(e, 8))),
+                0x0202 => jpg_len = Some(u64::from(r.rd32(e, 8))),
+                0x0112 => {
+                    let v = r.rd16(e, 8);
+                    if (1..=8).contains(&v) && (is_ifd0 || orient == 1) {
+                        orient = v;
+                    }
+                }
+                0x010F if make.is_none() => make = r.read_ascii(e),
+                0x0110 if model.is_none() => model = r.read_ascii(e),
+                0x0132 if date_time.is_none() => date_time = r.read_ascii(e),
+                0x8769 if exif_ifd_off == 0 => exif_ifd_off = u64::from(r.rd32(e, 8)),
+                0x014A => {
+                    // SubIFDs: 1 inline LONG/IFD or array of LONG/IFD offsets.
+                    let cnt = r.rd32(e, 4) as usize;
+                    if cnt == 1 {
+                        let sub = u64::from(r.rd32(e, 8));
+                        if sub > 0 {
+                            to_visit.push(sub);
+                        }
+                    } else if cnt > 1 && cnt <= 8 {
+                        let arr_off = u64::from(r.rd32(e, 8));
+                        if arr_off
+                            .checked_add((cnt * 4) as u64)
+                            .is_some_and(|end| end <= r.file_size)
+                            && r.file.seek(SeekFrom::Start(arr_off)).is_ok()
+                        {
+                            let mut abuf = vec![0u8; cnt * 4];
+                            if r.file.read_exact(&mut abuf).is_ok() {
+                                for i in 0..cnt {
+                                    let sub = u64::from(r.rd32(&abuf, i * 4));
+                                    if sub > 0 {
+                                        to_visit.push(sub);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if let (Some(o), Some(l)) = (jpg_off, jpg_len)
+            && l >= 16 * 1024
+            && l <= MAX_JPEG_BYTES
+            && o.checked_add(l).is_some_and(|end| end <= r.file_size)
+        {
+            candidates.push((o, l));
+        }
+        // Canon CR2 & some NEF/DNG store full-size JPEG preview as a single strip with Compression 6 or 7.
+        if (compression == 6 || compression == 7)
+            && let (Some(o), Some(l)) = (strip_off, strip_len)
+            && l >= 32 * 1024
+            && l <= MAX_JPEG_BYTES
+            && o.checked_add(l).is_some_and(|end| end <= r.file_size)
+        {
+            candidates.push((o, l));
+        }
+    }
+
+    // Sort candidates largest-first so we always pick the full-res preview (e.g. 1616x1080 or 6000x4000)
+    // instead of a tiny 160x120 thumbnail!
+    candidates.sort_by(|a, b| b.1.cmp(&a.1));
+
+    let jpeg_bytes = candidates
+        .into_iter()
+        .find_map(|(off, len)| r.read_jpeg_candidate(off, len))?;
+
+    // Parse ExifIFD (0x8769) via seek-only reads (< 0.1 ms) for Info HUD & titlebar date.
+    if exif_ifd_off > 0
+        && let Some((exif_entries, _)) = r.read_ifd(exif_ifd_off)
+    {
+        for e in &exif_entries {
+            match r.rd16(e, 0) {
+                0x829A if exposure_time.is_none() => exposure_time = r.read_urational(e),
+                0x829D if fnumber.is_none() => fnumber = r.read_urational(e),
+                0x8827 if iso.is_none() => {
+                    let typ = r.rd16(e, 2);
+                    let v = if typ == 3 {
+                        u32::from(r.rd16(e, 8))
+                    } else if typ == 4 {
+                        r.rd32(e, 8)
+                    } else {
+                        0
+                    };
+                    if v > 0 {
+                        iso = Some(v);
+                    }
+                }
+                0x9003 if date_orig.is_none() => date_orig = r.read_ascii(e),
+                0x9204 if exposure_bias.is_none() => exposure_bias = r.read_srational(e),
+                0x920A if focal_length.is_none() => focal_length = r.read_urational(e),
+                0xA434 if lens.is_none() => lens = r.read_ascii(e),
+                _ => {}
+            }
+        }
+    }
+
+    Some(TiffRawPreview {
+        jpeg_bytes,
+        file_size: r.file_size,
+        orientation: orient,
+        make,
+        model,
+        lens,
+        date_time: date_orig.or(date_time),
+        focal_length,
+        fnumber,
+        exposure_time,
+        iso,
+        exposure_bias,
+    })
+}
+
+/// Reads the next JPEG marker segment `(marker, payload_pos, payload_len)` before SOS/EOI.
+pub fn next_jpeg_segment(file: &mut File) -> Option<(u8, u64, usize)> {
+    let mut byte = [0u8; 1];
+    let mut len_buf = [0u8; 2];
+    loop {
+        if file.read_exact(&mut byte).is_err() || byte[0] != 0xFF {
+            return None;
+        }
+        while byte[0] == 0xFF {
+            if file.read_exact(&mut byte).is_err() {
+                return None;
+            }
+        }
+        let marker = byte[0];
+        if marker == 0xDA || marker == 0xD9 {
+            return None;
+        }
+        if (0xD0..=0xD8).contains(&marker) || marker == 0x01 {
+            continue;
+        }
+        file.read_exact(&mut len_buf).ok()?;
+        let seg_len = u16::from_be_bytes(len_buf) as usize;
+        if seg_len < 2 {
+            return None;
+        }
+        let payload_pos = file.stream_position().ok()?;
+        return Some((marker, payload_pos, seg_len - 2));
+    }
+}
+
+/// Extracted CIPA DC-007 Multi-Picture Format (`APP2 "MPF\0"`) embedded HD preview JPEG
+/// (typically 1616×1080 or 1620×1080, ~200–350 KB, decodes in ~5 ms instead of ~90 ms!).
+pub struct JpegMpfPreview {
+    pub jpeg_bytes: Vec<u8>,
+    pub file_size: u64,
+    pub orientation: u16,
+}
+
+/// Scans ONLY the JPEG `APPn` header segments (zero full-file read!) for a CIPA DC-007
+/// `APP2 "MPF\0"` embedded HD preview image (standard in Sony, Canon, Nikon, Fuji, Olympus,
+/// Panasonic, and modern smartphone camera JPEGs), plus `APP1 Exif` orientation.
+pub fn extract_jpeg_mpf_preview(path: &Path) -> Option<JpegMpfPreview> {
+    let mut file = File::open(path).ok()?;
+    let file_size = file.metadata().ok()?.len();
+    // Small JPEGs (< 1 MB) already decode in < 10 ms natively; no need for MPF.
+    if file_size < 1_000_000 {
+        return None;
+    }
+
+    let mut soi = [0u8; 2];
+    file.read_exact(&mut soi).ok()?;
+    if soi != [0xFF, 0xD8] {
+        return None;
+    }
+
+    let mut orient = 1u16;
+    let mut mpf_preview: Option<(u64, u64)> = None;
+
+    for _ in 0..64 {
+        let Some((marker, payload_pos, payload_len)) = next_jpeg_segment(&mut file) else {
+            break;
+        };
+
+        if marker == 0xE1 && orient == 1 && payload_len >= 14 && payload_len <= 1024 * 1024 {
+            let mut hdr = [0u8; 6];
+            if file.read_exact(&mut hdr).is_ok() && &hdr == b"Exif\0\0" {
+                let tiff_len = (payload_len - 6).min(65_536);
+                let mut tiff = vec![0u8; tiff_len];
+                if file.read_exact(&mut tiff).is_ok() {
+                    orient = read_tiff_ifd0_orientation(&tiff);
+                }
+            }
+            file.seek(SeekFrom::Start(payload_pos + payload_len as u64)).ok()?;
+        } else if marker == 0xE2 && mpf_preview.is_none() && payload_len >= 40 && payload_len <= 65_536 {
+            let mut payload = vec![0u8; payload_len];
+            file.read_exact(&mut payload).ok()?;
+            if payload.starts_with(b"MPF\0") {
+                let mpf_base = payload_pos + 4;
+                let tiff = &payload[4..];
+                if tiff.len() >= 12
+                    && let Some(le) = tiff_byte_order(tiff)
+                {
+                    let rd16 = |off: usize| -> Option<u16> {
+                        (off + 2 <= tiff.len()).then(|| read_tiff_u16(tiff, off, le))
+                    };
+                    let rd32 = |off: usize| -> Option<u32> {
+                        (off + 4 <= tiff.len()).then(|| read_tiff_u32(tiff, off, le))
+                    };
+                    if let Some(ifd_off) = rd32(4).map(|v| v as usize)
+                        && let Some(count) = rd16(ifd_off).map(|v| v as usize)
+                    {
+                        let mut num_imgs = 0usize;
+                        let mut entries_off = 0usize;
+                        for i in 0..count.min(32) {
+                            let eo = ifd_off + 2 + i * 12;
+                            let Some(tag) = rd16(eo) else { break };
+                            if tag == 0xB001 {
+                                num_imgs = rd32(eo + 8).unwrap_or(0) as usize;
+                            } else if tag == 0xB002 {
+                                entries_off = rd32(eo + 8).unwrap_or(0) as usize;
+                            }
+                        }
+                        if num_imgs >= 2 && entries_off > 0 {
+                            let mut best: Option<(u64, u64)> = None;
+                            // Skip entry 0 (primary full-res image); inspect embedded previews.
+                            for idx in 1..num_imgs.min(16) {
+                                let mo = entries_off + idx * 16;
+                                let (Some(attr), Some(sz), Some(rel_off)) =
+                                    (rd32(mo), rd32(mo + 4), rd32(mo + 8))
+                                else {
+                                    break;
+                                };
+                                let mp_type = attr & 0x00FF_FFFF;
+                                // Prefer Large Thumbnail Class 2 (Full HD) / Class 1 (VGA).
+                                let is_preview = mp_type == 0x010002 || mp_type == 0x010001;
+                                let abs_off = mpf_base.saturating_add(u64::from(rel_off));
+                                let size_u64 = u64::from(sz);
+                                if is_preview
+                                    && size_u64 >= 16 * 1024
+                                    && size_u64 <= 4 * 1024 * 1024
+                                    && abs_off
+                                        .checked_add(size_u64)
+                                        .is_some_and(|e| e <= file_size)
+                                    && best.is_none_or(|(_, bsz)| size_u64 > bsz)
+                                {
+                                    best = Some((abs_off, size_u64));
+                                }
+                            }
+                            mpf_preview = best;
+                        }
+                    }
+                }
+            }
+        } else {
+            file.seek(SeekFrom::Start(payload_pos + payload_len as u64)).ok()?;
+        }
+
+        if mpf_preview.is_some() && orient != 1 {
+            break;
+        }
+    }
+
+    let (off, len) = mpf_preview?;
+    file.seek(SeekFrom::Start(off)).ok()?;
+    let mut buf = vec![0u8; len as usize];
+    file.read_exact(&mut buf).ok()?;
+    if buf.len() >= 3 && buf[0] == 0xFF && buf[1] == 0xD8 && buf[2] == 0xFF {
+        Some(JpegMpfPreview {
+            jpeg_bytes: buf,
+            file_size,
+            orientation: orient,
+        })
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]

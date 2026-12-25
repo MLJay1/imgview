@@ -1,6 +1,6 @@
 use crate::core::decode::is_supported_extension;
 use crate::core::folder::scan_folder_natural_portable;
-use crate::core::metadata::RecentSelfWrite;
+use crate::core::metadata::{is_recent_self_write, RecentSelfWrite};
 use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,10 +12,10 @@ pub fn scan_folder_natural(dir: &Path) -> Vec<PathBuf> {
     scan_folder_natural_portable(dir)
 }
 
-/// Non-blocking directory watcher backed by `notify` (`inotify` on Linux) with 120 ms debouncing.
+/// Non-blocking directory watcher backed by `notify` (`inotify` on Linux) with trailing-edge 120 ms debouncing.
 pub struct FolderWatcher {
     stop_flag: Arc<AtomicBool>,
-    _watcher: RecommendedWatcher,
+    watcher: Option<RecommendedWatcher>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -40,11 +40,11 @@ impl FolderWatcher {
         let handle = std::thread::Builder::new()
             .name("imgview-folder-watch".into())
             .spawn(move || {
-                let mut pending_since: Option<Instant> = None;
+                let mut last_event: Option<Instant> = None;
                 let debounce = Duration::from_millis(120);
 
                 while !stop_bg.load(Ordering::Acquire) {
-                    let timeout = if pending_since.is_some() {
+                    let timeout = if last_event.is_some() {
                         Duration::from_millis(30)
                     } else {
                         Duration::from_millis(200)
@@ -59,19 +59,17 @@ impl FolderWatcher {
                                 if !is_supported_extension(p) {
                                     return false;
                                 }
-                                let is_self_write = recent_self_write
-                                    .lock()
-                                    .ok()
-                                    .and_then(|g| g.clone())
-                                    .is_some_and(|(name, ts)| {
-                                        ts.elapsed() < Duration::from_secs(2)
-                                            && p.file_name()
-                                                .is_some_and(|n| n.to_string_lossy() == name)
-                                    });
+                                let is_self_write = p.file_name().is_some_and(|n| {
+                                    is_recent_self_write(
+                                        &recent_self_write,
+                                        &n.to_string_lossy(),
+                                        Duration::from_secs(2),
+                                    )
+                                });
                                 !is_self_write
                             });
-                            if is_relevant && pending_since.is_none() {
-                                pending_since = Some(Instant::now());
+                            if is_relevant {
+                                last_event = Some(Instant::now());
                             }
                         }
                         Ok(Err(_)) => {}
@@ -79,10 +77,10 @@ impl FolderWatcher {
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     }
 
-                    if let Some(since) = pending_since
+                    if let Some(since) = last_event
                         && since.elapsed() >= debounce
                     {
-                        pending_since = None;
+                        last_event = None;
                         if !stop_bg.load(Ordering::Acquire) {
                             on_change();
                         }
@@ -93,7 +91,7 @@ impl FolderWatcher {
 
         Some(Self {
             stop_flag,
-            _watcher: watcher,
+            watcher: Some(watcher),
             handle: Some(handle),
         })
     }
@@ -102,6 +100,8 @@ impl FolderWatcher {
 impl Drop for FolderWatcher {
     fn drop(&mut self) {
         self.stop_flag.store(true, Ordering::Release);
+        // Drop the notify watcher FIRST so the mpsc sender closes and wakes `rx.recv_timeout` immediately!
+        self.watcher = None;
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
