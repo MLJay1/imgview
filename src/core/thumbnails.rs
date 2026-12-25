@@ -42,7 +42,10 @@ pub fn build_oriented_thumbnail(
     orientation: ViewTransform,
     max_dim: u32,
 ) -> (u32, u32, Vec<u8>) {
-    if src_w == 0 || src_h == 0 {
+    let expected = (src_w as usize)
+        .checked_mul(src_h as usize)
+        .and_then(|p| p.checked_mul(4));
+    if src_w == 0 || src_h == 0 || expected.is_none_or(|n| src_bgra.len() < n) {
         return (1, 1, vec![0, 0, 0, 255]);
     }
     let scale = (f64::from(max_dim) / f64::from(src_w))
@@ -389,10 +392,27 @@ fn is_jpeg_extension(path: &Path) -> bool {
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
-fn is_jxl_extension(path: &Path) -> bool {
+fn skip_wic_for_thumbnail(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("jxl"))
+        .is_some_and(|e| {
+            matches!(
+                e.to_ascii_lowercase().as_str(),
+                "jxl"
+                    | "psd"
+                    | "psb"
+                    | "hdr"
+                    | "dds"
+                    | "pnm"
+                    | "ppm"
+                    | "pgm"
+                    | "pbm"
+                    | "pam"
+                    | "ff"
+                    | "qoi"
+                    | "tga"
+            )
+        })
 }
 
 fn decode_embedded_jpeg_thumbnail(
@@ -533,7 +553,7 @@ pub fn decode_thumbnail_with_max_dim(path: &Path, max_dim: u32) -> Option<Decode
 
     #[cfg(windows)]
     if !is_raw_extension(path)
-        && !is_jxl_extension(path)
+        && !skip_wic_for_thumbnail(path)
         && let Some(thumb) = crate::platform::windows::wic::decode_wic_thumbnail(path, max_dim, None)
     {
         return Some(thumb);

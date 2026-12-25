@@ -1,3 +1,4 @@
+use crate::core::decode::{RAW_EXTENSIONS, STANDARD_EXTENSIONS};
 use std::path::Path;
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
@@ -8,11 +9,14 @@ use windows::Win32::UI::Shell::{SHChangeNotify, ShellExecuteW, SHCNE_ASSOCCHANGE
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{w, PCWSTR};
 
-pub const REGISTERED_EXTENSIONS: &[&str] = &[
-    ".jpg", ".jpeg", ".png", ".webp", ".jxl", ".heic", ".heif", ".hif", ".avif", ".jxr", ".gif",
-    ".bmp", ".tif", ".tiff", ".ico", ".tga", ".qoi", ".cr2", ".cr3", ".nef", ".nrw", ".arw", ".dng",
-    ".raf", ".orf", ".rw2", ".pef", ".srw",
-];
+/// Returns every dot-prefixed image and camera RAW extension supported by `imgview`.
+pub fn registered_extensions() -> Vec<String> {
+    STANDARD_EXTENSIONS
+        .iter()
+        .chain(RAW_EXTENSIONS.iter())
+        .map(|ext| format!(".{ext}"))
+        .collect()
+}
 
 fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -59,7 +63,9 @@ fn set_hkcu_sz(subkey: &str, value_name: Option<&str>, data: &str) -> Result<(),
 
 fn clean_exe_path(exe: &Path) -> String {
     let s = exe.to_string_lossy();
-    if let Some(stripped) = s.strip_prefix(r"\\?\") {
+    if let Some(stripped) = s.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{stripped}")
+    } else if let Some(stripped) = s.strip_prefix(r"\\?\") {
         stripped.to_string()
     } else {
         s.into_owned()
@@ -92,7 +98,8 @@ pub fn register_default_app() -> Result<(), String> {
         None,
         &open_cmd,
     )?;
-    for ext in REGISTERED_EXTENSIONS {
+    let extensions = registered_extensions();
+    for ext in &extensions {
         set_hkcu_sz(
             r"Software\Classes\Applications\imgview.exe\SupportedTypes",
             Some(ext),
@@ -125,7 +132,7 @@ pub fn register_default_app() -> Result<(), String> {
         Some("ApplicationIcon"),
         &icon_val,
     )?;
-    for ext in REGISTERED_EXTENSIONS {
+    for ext in &extensions {
         set_hkcu_sz(
             r"Software\imgview\Capabilities\FileAssociations",
             Some(ext),
@@ -177,7 +184,7 @@ pub fn unregister_default_app() -> Result<(), String> {
             let _ = RegCloseKey(hkey);
         }
 
-        for ext in REGISTERED_EXTENSIONS {
+        for ext in registered_extensions() {
             let sub = to_wide_null(&format!(r"Software\Classes\{ext}\OpenWithProgids"));
             let mut ehkey = HKEY::default();
             if RegOpenKeyExW(
@@ -273,11 +280,15 @@ mod tests {
 
     #[test]
     fn registered_extensions_include_common_jxl_and_raw() {
-        assert!(REGISTERED_EXTENSIONS.contains(&".jpg"));
-        assert!(REGISTERED_EXTENSIONS.contains(&".png"));
-        assert!(REGISTERED_EXTENSIONS.contains(&".webp"));
-        assert!(REGISTERED_EXTENSIONS.contains(&".jxl"));
-        assert!(REGISTERED_EXTENSIONS.contains(&".cr3"));
-        assert!(REGISTERED_EXTENSIONS.contains(&".arw"));
+        let exts = registered_extensions();
+        for expected in [
+            ".jpg", ".png", ".webp", ".jxl", ".avif", ".heic", ".psd", ".hdr", ".dds", ".ppm",
+            ".cur", ".apng", ".cr3", ".arw", ".rwl",
+        ] {
+            assert!(
+                exts.iter().any(|e| e == expected),
+                "missing expected extension {expected}"
+            );
+        }
     }
 }

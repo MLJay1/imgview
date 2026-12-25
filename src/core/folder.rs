@@ -104,14 +104,19 @@ impl FolderIndex {
     /// returning the next active path to display (or `None` if no images remain).
     pub fn remove_path(&mut self, path: &Path) -> Option<PathBuf> {
         let removed_idx = self.find_index(path);
-        let target_name = path.file_name().map(|n| n.to_string_lossy().to_lowercase());
-        let matches = |p: &PathBuf| {
-            p == path
-                || target_name.as_ref().is_some_and(|tn| {
-                    p.file_name()
-                        .is_some_and(|n| n.to_string_lossy().to_lowercase() == *tn)
-                })
+        #[cfg(windows)]
+        let matches = {
+            let target_name = path.file_name().map(|n| n.to_string_lossy().to_lowercase());
+            move |p: &PathBuf| {
+                p == path
+                    || target_name.as_ref().is_some_and(|tn| {
+                        p.file_name()
+                            .is_some_and(|n| n.to_string_lossy().to_lowercase() == *tn)
+                    })
+            }
         };
+        #[cfg(not(windows))]
+        let matches = |p: &PathBuf| p == path;
         self.all_items.retain(|p| !matches(p));
         self.items.retain(|p| !matches(p));
 

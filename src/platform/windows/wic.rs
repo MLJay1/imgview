@@ -1,5 +1,7 @@
 use crate::core::canvas::ViewTransform;
+use crate::core::decode::MAX_GPU_TEXTURE_DIM;
 use crate::core::thumbnails::{bake_orientation_in_small_bgra, DecodedThumbnail};
+use std::cell::RefCell;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use windows::Win32::Foundation::{GENERIC_READ, RPC_E_CHANGED_MODE};
@@ -8,34 +10,72 @@ use windows::Win32::Graphics::Imaging::{
     IWICMetadataQueryReader, WICBitmapDitherTypeNone, WICBitmapInterpolationModeLinear,
     WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
 };
-use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
-};
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
-use windows::Win32::System::Variant::{VT_I2, VT_I4, VT_UI1, VT_UI2, VT_UI4};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+};
+use windows::Win32::System::Variant::{VT_I2, VT_I4, VT_LPWSTR, VT_UI1, VT_UI2, VT_UI4};
 use windows::core::{w, Interface, PCWSTR};
 
-thread_local! {
-    static COM_INIT_DONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+struct ComThreadState {
+    initialized: bool,
+    owns_com: bool,
+    factory: Option<IWICImagingFactory>,
 }
 
-/// Ensures COM is initialized on the calling thread. Accepts `S_OK`, `S_FALSE`, and
-/// `RPC_E_CHANGED_MODE` (when the thread already initialized STA, e.g. UI or test threads).
+impl Drop for ComThreadState {
+    fn drop(&mut self) {
+        // Release COM objects BEFORE CoUninitialize!
+        self.factory = None;
+        if self.owns_com {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+thread_local! {
+    static COM_STATE: RefCell<ComThreadState> = const {
+        RefCell::new(ComThreadState {
+            initialized: false,
+            owns_com: false,
+            factory: None,
+        })
+    };
+}
+
+/// Ensures COM is initialized on the calling thread and balances `CoUninitialize` on thread exit.
+/// Accepts `S_OK`, `S_FALSE`, and `RPC_E_CHANGED_MODE` (when the thread already initialized STA).
 pub fn ensure_com_initialized() {
-    COM_INIT_DONE.with(|done| {
-        if done.get() {
+    COM_STATE.with(|cell| {
+        let mut st = cell.borrow_mut();
+        if st.initialized {
             return;
         }
         let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        if hr.is_ok() || hr == RPC_E_CHANGED_MODE {
-            done.set(true);
+        if hr.is_ok() {
+            st.initialized = true;
+            st.owns_com = true;
+        } else if hr == RPC_E_CHANGED_MODE {
+            st.initialized = true;
+            st.owns_com = false;
         }
     });
 }
 
-fn create_wic_factory() -> windows::core::Result<IWICImagingFactory> {
+fn get_wic_factory() -> windows::core::Result<IWICImagingFactory> {
     ensure_com_initialized();
-    unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
+    COM_STATE.with(|cell| {
+        let mut st = cell.borrow_mut();
+        if let Some(ref f) = st.factory {
+            return Ok(f.clone());
+        }
+        let f: IWICImagingFactory =
+            unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)? };
+        st.factory = Some(f.clone());
+        Ok(f)
+    })
 }
 
 fn to_wide_null(path: &Path) -> Vec<u16> {
@@ -74,13 +114,18 @@ fn propvariant_to_u16(pv: &PROPVARIANT) -> Option<u16> {
         } else if vt == VT_UI1 {
             Some(u16::from(raw.Anonymous.bVal))
         } else if vt == VT_UI4 {
-            Some(raw.Anonymous.ulVal as u16)
+            u16::try_from(raw.Anonymous.ulVal).ok()
         } else if vt == VT_I2 {
-            let v = raw.Anonymous.iVal;
-            (v > 0).then_some(v as u16)
+            u16::try_from(raw.Anonymous.iVal).ok()
         } else if vt == VT_I4 {
-            let v = raw.Anonymous.lVal;
-            (v > 0).then_some(v as u16)
+            u16::try_from(raw.Anonymous.lVal).ok()
+        } else if vt == VT_LPWSTR {
+            let pw = raw.Anonymous.pwszVal;
+            if pw.is_null() {
+                None
+            } else {
+                pw.to_string().ok()?.trim().parse::<u16>().ok()
+            }
         } else {
             None
         }
@@ -118,7 +163,7 @@ pub fn decode_wic_thumbnail(
     if max_dim == 0 {
         return None;
     }
-    let factory = create_wic_factory().ok()?;
+    let factory = get_wic_factory().ok()?;
     let wide = to_wide_null(path);
 
     unsafe {
@@ -176,13 +221,20 @@ pub fn decode_wic_thumbnail(
             )
             .ok()?;
 
-        let stride = mid_w * 4;
-        let mut small = vec![0u8; (stride as usize) * (mid_h as usize)];
-        converter.CopyPixels(std::ptr::null(), stride, &mut small).ok()?;
+        let stride = mid_w.checked_mul(4)?;
+        let total = (stride as usize).checked_mul(mid_h as usize)?;
+        let mut small = vec![0u8; total];
+        converter
+            .CopyPixels(std::ptr::null(), stride, &mut small)
+            .ok()?;
 
         let has_alpha = premultiply_bgra8_in_place(&mut small);
-        let (out_w, out_h, thumb_bgra) =
-            bake_orientation_in_small_bgra(mid_w, mid_h, &small, ViewTransform::from_exif(orient_u16));
+        let (out_w, out_h, thumb_bgra) = bake_orientation_in_small_bgra(
+            mid_w,
+            mid_h,
+            &small,
+            ViewTransform::from_exif(orient_u16),
+        );
 
         Some(DecodedThumbnail {
             path: path.to_path_buf(),
@@ -203,27 +255,13 @@ pub struct WicFullImage {
 }
 
 fn friendly_wic_error(path: &Path, err: &windows::core::Error) -> String {
-    let is_heif_or_avif = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| {
-            matches!(
-                e.to_ascii_lowercase().as_str(),
-                "heic" | "heif" | "hif" | "avif"
-            )
-        });
-    if is_heif_or_avif {
-        "Cannot decode HEIC/AVIF — install Microsoft HEIF / AV1 Video Extensions from Microsoft Store"
-            .to_string()
-    } else {
-        format!("WIC decode failed for {}: {err}", path.display())
-    }
+    format!("WIC decode failed for {}: {err}", path.display())
 }
 
-/// Decodes a full-resolution image via Windows Imaging Component (used for HEIC/HEIF/AVIF/JXR
+/// Decodes a full-resolution image via Windows Imaging Component (used for JXR
 /// and as a fallback when built-in decoders cannot identify a format).
 pub fn decode_wic_full(path: &Path) -> Result<WicFullImage, String> {
-    let factory = create_wic_factory().map_err(|e| friendly_wic_error(path, &e))?;
+    let factory = get_wic_factory().map_err(|e| friendly_wic_error(path, &e))?;
     let wide = to_wide_null(path);
 
     unsafe {
@@ -257,12 +295,34 @@ pub fn decode_wic_full(path: &Path) -> Result<WicFullImage, String> {
         let frame_src: IWICBitmapSource = frame
             .cast()
             .map_err(|e| friendly_wic_error(path, &e))?;
+
+        // Scale down oversized frames inside WIC BEFORE allocating the full BGRA buffer!
+        let (out_w, out_h, src_to_convert): (u32, u32, IWICBitmapSource) =
+            if w > MAX_GPU_TEXTURE_DIM || h > MAX_GPU_TEXTURE_DIM {
+                let scale = (f64::from(MAX_GPU_TEXTURE_DIM) / f64::from(w))
+                    .min(f64::from(MAX_GPU_TEXTURE_DIM) / f64::from(h));
+                let nw = ((f64::from(w) * scale).floor() as u32).clamp(1, MAX_GPU_TEXTURE_DIM);
+                let nh = ((f64::from(h) * scale).floor() as u32).clamp(1, MAX_GPU_TEXTURE_DIM);
+                let scaler = factory
+                    .CreateBitmapScaler()
+                    .map_err(|e| friendly_wic_error(path, &e))?;
+                scaler
+                    .Initialize(&frame_src, nw, nh, WICBitmapInterpolationModeLinear)
+                    .map_err(|e| friendly_wic_error(path, &e))?;
+                let scaled_src: IWICBitmapSource = scaler
+                    .cast()
+                    .map_err(|e| friendly_wic_error(path, &e))?;
+                (nw, nh, scaled_src)
+            } else {
+                (w, h, frame_src)
+            };
+
         let converter = factory
             .CreateFormatConverter()
             .map_err(|e| friendly_wic_error(path, &e))?;
         converter
             .Initialize(
-                &frame_src,
+                &src_to_convert,
                 &GUID_WICPixelFormat32bppBGRA,
                 WICBitmapDitherTypeNone,
                 None,
@@ -271,9 +331,11 @@ pub fn decode_wic_full(path: &Path) -> Result<WicFullImage, String> {
             )
             .map_err(|e| friendly_wic_error(path, &e))?;
 
-        let stride = w.checked_mul(4).ok_or_else(|| "Image stride overflow".to_string())?;
+        let stride = out_w
+            .checked_mul(4)
+            .ok_or_else(|| "Image stride overflow".to_string())?;
         let total = (stride as usize)
-            .checked_mul(h as usize)
+            .checked_mul(out_h as usize)
             .ok_or_else(|| "Image buffer overflow".to_string())?;
         let mut bgra_straight = vec![0u8; total];
         converter
@@ -283,8 +345,8 @@ pub fn decode_wic_full(path: &Path) -> Result<WicFullImage, String> {
         let has_alpha = bgra_straight.chunks_exact(4).any(|px| px[3] != 255);
 
         Ok(WicFullImage {
-            width: w,
-            height: h,
+            width: out_w,
+            height: out_h,
             bgra_straight,
             has_alpha,
             orientation,

@@ -1,9 +1,13 @@
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{Read, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 fn socket_path() -> PathBuf {
     if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR")
@@ -12,7 +16,10 @@ fn socket_path() -> PathBuf {
         return PathBuf::from(runtime_dir).join("imgview-single-instance-v1.sock");
     }
     let uid = unsafe { libc::geteuid() };
-    PathBuf::from(format!("/tmp/imgview-single-instance-v1-{uid}.sock"))
+    let dir = PathBuf::from(format!("/tmp/imgview-runtime-{uid}"));
+    let _ = fs::create_dir_all(&dir);
+    let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+    dir.join("single-instance-v1.sock")
 }
 
 /// Attempts to hand off `path` (or a focus ping when `None`) to an already-running single-instance
@@ -22,18 +29,22 @@ pub fn try_send_to_existing_instance(path: Option<&Path>) -> bool {
     let Ok(mut stream) = UnixStream::connect(&sock) else {
         return false;
     };
-    let payload = path
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    if payload.is_empty() {
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let abs_path = path.map(|p| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf()));
+    let Some(p) = abs_path else {
+        return true;
+    };
+    let bytes = p.as_os_str().as_bytes();
+    if bytes.is_empty() {
         return true;
     }
-    stream.write_all(payload.as_bytes()).is_ok()
+    stream.write_all(bytes).is_ok()
 }
 
 /// Lightweight background Unix Domain Socket listener used only when `config.single_instance == true`.
 pub struct SingleInstanceServer {
     sock_path: PathBuf,
+    bound: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
     join: Option<std::thread::JoinHandle<()>>,
 }
@@ -51,6 +62,8 @@ impl SingleInstanceServer {
             }
         }
 
+        let bound = Arc::new(AtomicBool::new(false));
+        let bound_bg = Arc::clone(&bound);
         let shutdown = Arc::new(AtomicBool::new(false));
         let shutdown_bg = Arc::clone(&shutdown);
         let sock_bg = sock_path.clone();
@@ -61,6 +74,9 @@ impl SingleInstanceServer {
                 let Ok(listener) = UnixListener::bind(&sock_bg) else {
                     return;
                 };
+                let _ = fs::set_permissions(&sock_bg, fs::Permissions::from_mode(0o600));
+                bound_bg.store(true, Ordering::Release);
+
                 for conn in listener.incoming() {
                     if shutdown_bg.load(Ordering::Acquire) {
                         break;
@@ -68,15 +84,13 @@ impl SingleInstanceServer {
                     let Ok(mut stream) = conn else {
                         continue;
                     };
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                     let mut buf = Vec::new();
-                    let _ = Read::by_ref(&mut stream).take(32 * 1024).read_to_end(&mut buf);
-                    if let Ok(text) = String::from_utf8(buf) {
-                        let trimmed = text.trim();
-                        if trimmed.is_empty() {
-                            on_open(None);
-                        } else {
-                            on_open(Some(PathBuf::from(trimmed)));
-                        }
+                    let _ = Read::by_ref(&mut stream).take(64 * 1024).read_to_end(&mut buf);
+                    if buf.is_empty() {
+                        on_open(None);
+                    } else {
+                        on_open(Some(PathBuf::from(OsStr::from_bytes(&buf))));
                     }
                 }
             })
@@ -84,6 +98,7 @@ impl SingleInstanceServer {
 
         Self {
             sock_path,
+            bound,
             shutdown,
             join,
         }
@@ -93,11 +108,16 @@ impl SingleInstanceServer {
 impl Drop for SingleInstanceServer {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Release);
-        // Unblock `listener.incoming()` immediately by connecting once.
-        let _ = UnixStream::connect(&self.sock_path);
+        if self.bound.load(Ordering::Acquire) {
+            // Unblock `listener.incoming()` immediately by connecting once.
+            let _ = UnixStream::connect(&self.sock_path);
+        }
         if let Some(h) = self.join.take() {
             let _ = h.join();
         }
-        let _ = fs::remove_file(&self.sock_path);
+        // Only remove the socket file if THIS instance actually bound it!
+        if self.bound.load(Ordering::Acquire) {
+            let _ = fs::remove_file(&self.sock_path);
+        }
     }
 }

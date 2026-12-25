@@ -117,7 +117,7 @@ pub fn supports_embedded_metadata(path: &Path) -> bool {
     };
     matches!(
         ext.to_ascii_lowercase().as_str(),
-        "jpg" | "jpeg" | "png" | "webp" | "jxl"
+        "jpg" | "jpeg" | "jpe" | "jfif" | "png" | "apng" | "webp" | "jxl"
     )
 }
 
@@ -148,24 +148,41 @@ const NS_MS_PHOTO: &str = r#"xmlns:MicrosoftPhoto="http://ns.microsoft.com/photo
 const NS_DIGIKAM: &str = r#"xmlns:digiKam="http://www.digikam.org/ns/1.0/""#;
 
 fn extract_xml_value(xml: &str, name: &str) -> Option<String> {
-    // 1. Check attribute form: `name="val"` or `name='val'`
+    // 1. Check attribute form: `<ws>name="val"` or `<ws>name='val'`
     for quote in ['"', '\''] {
         let needle = format!("{name}={quote}");
-        if let Some(pos) = xml.find(&needle) {
-            let rest = &xml[pos + needle.len()..];
-            if let Some(end) = rest.find(quote) {
-                return Some(rest[..end].trim().to_string());
+        let mut search = 0usize;
+        while let Some(rel) = xml[search..].find(&needle) {
+            let pos = search + rel;
+            let boundary_ok = pos == 0 || xml.as_bytes()[pos - 1].is_ascii_whitespace();
+            if boundary_ok {
+                let rest = &xml[pos + needle.len()..];
+                if let Some(end) = rest.find(quote) {
+                    return Some(rest[..end].trim().to_string());
+                }
+                break;
             }
+            search = pos + needle.len();
         }
     }
-    // 2. Check element form: `<name>val</name>`
-    let open = format!("<{name}>");
+    // 2. Check element form: `<name ...>val</name>` or `<name>val</name>`
+    let open = format!("<{name}");
     let close = format!("</{name}>");
-    if let Some(start) = xml.find(&open) {
-        let rest = &xml[start + open.len()..];
-        if let Some(end) = rest.find(&close) {
-            return Some(rest[..end].trim().to_string());
+    let mut search = 0usize;
+    while let Some(rel) = xml[search..].find(&open) {
+        let start = search + rel;
+        let after = &xml[start + open.len()..];
+        let next_ch = after.chars().next();
+        if matches!(next_ch, Some('>' | ' ' | '\t' | '\r' | '\n')) {
+            if let Some(gt) = after.find('>') {
+                let body = &after[gt + 1..];
+                if let Some(end) = body.find(&close) {
+                    return Some(body[..end].trim().to_string());
+                }
+            }
+            break;
         }
+        search = start + open.len();
     }
     None
 }
@@ -198,18 +215,23 @@ fn strip_xml_element(xml: &str, tag: &str) -> String {
     let open = format!("<{tag}");
     let close = format!("</{tag}>");
     let mut out = xml.to_string();
-    while let Some(start) = out.find(&open) {
+    let mut search = 0usize;
+    while let Some(rel) = out[search..].find(&open) {
+        let start = search + rel;
         let after = &out[start + open.len()..];
         let next_ch = after.chars().next();
         if !matches!(next_ch, Some('>' | ' ' | '\t' | '\r' | '\n' | '/')) {
-            break;
+            search = start + open.len();
+            continue;
         }
         if let Some(end_rel) = after.find(&close) {
             let end = start + open.len() + end_rel + close.len();
             out.replace_range(start..end, "");
+            search = start;
         } else if let Some(gt) = after.find('>') {
             let end = start + open.len() + gt + 1;
             out.replace_range(start..end, "");
+            search = start;
         } else {
             break;
         }
@@ -1684,9 +1706,38 @@ struct WorkerInner {
     shutdown: bool,
 }
 
-/// Shared marker updated whenever `imgview` atomically writes metadata to an image file,
-/// allowing `FolderWatcher` to ignore self-triggered `ReplaceFileW` directory notifications.
-pub type RecentSelfWrite = Arc<Mutex<Option<(String, Instant)>>>;
+/// Shared map updated whenever `imgview` atomically writes metadata to image files,
+/// allowing `FolderWatcher` to ignore self-triggered `ReplaceFileW` / `rename` notifications
+/// even during rapid multi-file rating bursts.
+pub type RecentSelfWrite = Arc<Mutex<HashMap<String, Instant>>>;
+
+pub fn record_self_write(recent: &RecentSelfWrite, file_name: &str) {
+    if let Ok(mut map) = recent.lock() {
+        let now = Instant::now();
+        map.retain(|_, ts| now.saturating_duration_since(*ts) < std::time::Duration::from_secs(3));
+        #[cfg(windows)]
+        let key = file_name.to_ascii_lowercase();
+        #[cfg(not(windows))]
+        let key = file_name.to_string();
+        map.insert(key, now);
+    }
+}
+
+pub fn is_recent_self_write(
+    recent: &RecentSelfWrite,
+    file_name: &str,
+    window: std::time::Duration,
+) -> bool {
+    let Ok(map) = recent.lock() else {
+        return false;
+    };
+    #[cfg(windows)]
+    let key = file_name.to_ascii_lowercase();
+    #[cfg(not(windows))]
+    let key = file_name;
+    map.get(&key)
+        .is_some_and(|ts| ts.elapsed() < window)
+}
 
 /// Dedicated serial background metadata worker:
 /// - Coalesces rapid writes to the same file so UI never blocks and writes never race
@@ -1891,6 +1942,16 @@ mod tests {
                 pick_label: PICK_ACCEPTED
             }
         );
+
+        // Regression test: prefix-colliding element/attribute names must NOT shadow real xmp:Rating!
+        let tricky = r#"<rdf:Description custom:xmp:Rating="1" xmp:Rating="5">
+            <xmp:RatingCustom>2</xmp:RatingCustom>
+            <xmp:Rating>3</xmp:Rating>
+        </rdf:Description>"#;
+        assert_eq!(parse_xmp_meta(tricky).rating, 5);
+        let cleaned = strip_xml_element(tricky, "xmp:Rating");
+        assert!(cleaned.contains("<xmp:RatingCustom>2</xmp:RatingCustom>"));
+        assert!(!cleaned.contains("<xmp:Rating>3</xmp:Rating>"));
     }
 
     #[test]

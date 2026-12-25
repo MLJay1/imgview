@@ -1,8 +1,9 @@
 use crate::core::config::{Action, AppConfig};
+use crate::core::decode::{RAW_EXTENSIONS, STANDARD_EXTENSIONS};
 pub use crate::core::ui::{ContextMenuFlags, MenuCommand};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use windows::Win32::Foundation::{HANDLE, HWND};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HWND};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER,
 };
@@ -17,7 +18,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, SetForegroundWindow, TrackPopupMenuEx, MF_CHECKED,
-    MF_GRAYED, MF_SEPARATOR, MF_STRING, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN,
+    MF_GRAYED, MF_SEPARATOR, MF_STRING, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTALIGN, TPM_TOPALIGN,
 };
 use windows::core::{w, PCWSTR};
 
@@ -220,7 +221,7 @@ pub fn show_hamburger_menu(
         let _ = SetForegroundWindow(hwnd);
         let cmd = TrackPopupMenuEx(
             hmenu,
-            (TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD).0,
+            (TPM_RIGHTALIGN | TPM_TOPALIGN | TPM_RETURNCMD).0,
             screen_x,
             screen_y,
             hwnd,
@@ -281,30 +282,57 @@ pub fn copy_path_to_clipboard(hwnd: HWND, path: &Path) -> bool {
             return false;
         };
         let ptr = GlobalLock(hmem) as *mut u16;
-        if !ptr.is_null() {
+        let ok = if !ptr.is_null() {
             std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
             let _ = GlobalUnlock(hmem);
-            let _ = SetClipboardData(CF_UNICODETEXT_ID, Some(HANDLE(hmem.0)));
-        }
+            let res = SetClipboardData(CF_UNICODETEXT_ID, Some(HANDLE(hmem.0))).is_ok();
+            if !res {
+                let _ = GlobalFree(Some(hmem));
+            }
+            res
+        } else {
+            let _ = GlobalFree(Some(hmem));
+            false
+        };
         let _ = CloseClipboard();
+        ok
     }
-    true
 }
 
 pub fn open_image_dialog(owner: HWND) -> Option<PathBuf> {
+    let all_spec: Vec<u16> = STANDARD_EXTENSIONS
+        .iter()
+        .chain(RAW_EXTENSIONS.iter())
+        .map(|e| format!("*.{e}"))
+        .collect::<Vec<_>>()
+        .join(";")
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let raw_spec: Vec<u16> = RAW_EXTENSIONS
+        .iter()
+        .map(|e| format!("*.{e}"))
+        .collect::<Vec<_>>()
+        .join(";")
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+
     unsafe {
         let dialog: IFileOpenDialog =
             CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
         let filter = [
             COMDLG_FILTERSPEC {
                 pszName: w!("All Supported Images & RAW"),
-                pszSpec: w!(
-                    "*.jpg;*.jpeg;*.png;*.webp;*.jxl;*.heic;*.heif;*.hif;*.avif;*.jxr;*.gif;*.bmp;*.tif;*.tiff;*.ico;*.tga;*.qoi;*.cr2;*.cr3;*.nef;*.arw;*.dng;*.raf;*.orf;*.rw2;*.pef;*.srw"
-                ),
+                pszSpec: PCWSTR(all_spec.as_ptr()),
             },
             COMDLG_FILTERSPEC {
                 pszName: w!("Camera RAW Files"),
-                pszSpec: w!("*.cr2;*.cr3;*.nef;*.nrw;*.arw;*.dng;*.raf;*.orf;*.rw2;*.pef;*.srw"),
+                pszSpec: PCWSTR(raw_spec.as_ptr()),
+            },
+            COMDLG_FILTERSPEC {
+                pszName: w!("All Files (*.*)"),
+                pszSpec: w!("*.*"),
             },
         ];
         let _ = dialog.SetFileTypes(&filter);

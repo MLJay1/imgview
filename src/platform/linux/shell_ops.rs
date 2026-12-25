@@ -31,6 +31,8 @@ pub fn show_file_properties(path: &Path) -> Result<(), String> {
         .args([
             "call",
             "--session",
+            "--timeout",
+            "3",
             "--dest",
             "org.freedesktop.FileManager1",
             "--object-path",

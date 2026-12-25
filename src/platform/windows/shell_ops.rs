@@ -1,17 +1,17 @@
 use crate::core::canvas::{bake_transform_and_unpremultiply, ViewTransform};
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
-use windows::Win32::Foundation::{HANDLE, HWND};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
 use windows::Win32::Graphics::Gdi::{BITMAPINFOHEADER, BI_RGB};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::UI::Shell::{
     SHFileOperationW, SHObjectProperties, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_WANTNUKEWARNING,
     FO_DELETE, SHFILEOPSTRUCTW, SHOP_FILEPATH,
 };
-use windows::core::PCWSTR;
+use windows::core::{w, PCWSTR};
 
 const CF_DIB_ID: u32 = 8;
 
@@ -137,12 +137,14 @@ pub fn copy_image_to_clipboard(
             return false;
         }
         let _ = EmptyClipboard();
+
         let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, total_bytes) else {
             let _ = CloseClipboard();
             return false;
         };
         let ptr = GlobalLock(hmem) as *mut u8;
         if ptr.is_null() {
+            let _ = GlobalFree(Some(hmem));
             let _ = CloseClipboard();
             return false;
         }
@@ -159,6 +161,47 @@ pub fn copy_image_to_clipboard(
         }
         let _ = GlobalUnlock(hmem);
         let ok = SetClipboardData(CF_DIB_ID, Some(HANDLE(hmem.0))).is_ok();
+        if !ok {
+            let _ = GlobalFree(Some(hmem));
+        }
+
+        // Also publish a "PNG" clipboard format when transparent so modern apps preserve alpha.
+        if ok && has_alpha {
+            let cf_png = RegisterClipboardFormatW(w!("PNG"));
+            if cf_png != 0 {
+                let mut rgba = pixels;
+                for px in rgba.chunks_exact_mut(4) {
+                    px.swap(0, 2);
+                }
+                if let Some(img) = image::RgbaImage::from_raw(out_w, out_h, rgba) {
+                    let mut png_bytes = Vec::new();
+                    if img
+                        .write_to(
+                            &mut std::io::Cursor::new(&mut png_bytes),
+                            image::ImageFormat::Png,
+                        )
+                        .is_ok()
+                        && let Ok(png_hmem) = GlobalAlloc(GMEM_MOVEABLE, png_bytes.len())
+                    {
+                        let png_ptr = GlobalLock(png_hmem) as *mut u8;
+                        if !png_ptr.is_null() {
+                            std::ptr::copy_nonoverlapping(
+                                png_bytes.as_ptr(),
+                                png_ptr,
+                                png_bytes.len(),
+                            );
+                            let _ = GlobalUnlock(png_hmem);
+                            if SetClipboardData(cf_png, Some(HANDLE(png_hmem.0))).is_err() {
+                                let _ = GlobalFree(Some(png_hmem));
+                            }
+                        } else {
+                            let _ = GlobalFree(Some(HGLOBAL(png_hmem.0)));
+                        }
+                    }
+                }
+            }
+        }
+
         let _ = CloseClipboard();
         ok
     }

@@ -3,7 +3,9 @@ use crate::core::cache::{
     DEFAULT_RAM_CACHE_BYTES,
 };
 use crate::core::canvas::{CanvasCamera, ViewTransform, ViewportRect};
-use crate::core::config::{Action, AppConfig, DoubleClickAction, KeyChord, WheelBehavior};
+use crate::core::config::{
+    Action, AppConfig, DoubleClickAction, KeyChord, TrackpadZoomModifier, WheelBehavior,
+};
 use crate::core::decode::{
     decode_animation, decode_file, is_cr3_extension, is_raw_extension, DecodedAnimation, DecodeMode,
     DecodedImage, ImageMeta,
@@ -11,8 +13,8 @@ use crate::core::decode::{
 use crate::core::folder::{FolderIndex, GalleryFilter};
 use crate::core::histogram::{compute_histogram, HistogramData};
 use crate::core::metadata::{
-    supports_embedded_metadata, ImageRatingMeta, MetadataEvent, MetadataWorker, RecentSelfWrite,
-    WriteOutcome, PICK_ACCEPTED, PICK_NONE, PICK_REJECTED,
+    record_self_write, supports_embedded_metadata, ImageRatingMeta, MetadataEvent, MetadataWorker,
+    RecentSelfWrite, WriteOutcome, PICK_ACCEPTED, PICK_NONE, PICK_REJECTED,
 };
 use crate::core::thumbnails::{
     recommended_thumb_max_dim, thumbnail_from_decoded, ThumbnailScheduler,
@@ -184,9 +186,11 @@ struct LinuxState {
     fullscreen_gallery_override: bool,
     always_on_top: bool,
     slideshow_active: bool,
+    slideshow_paused: bool,
     active_anim: Option<DecodedAnimation>,
     anim_frame_idx: usize,
     anim_paused: bool,
+    wheel_nav_accum: f32,
     toast: Option<ToastState>,
     pending_tooltip: Option<TooltipState>,
     active_tooltip: Option<TooltipState>,
@@ -498,21 +502,27 @@ impl LinuxState {
     }
 
     fn ensure_folder_loaded(&mut self, path: &Path) {
-        let Some(parent) = path.parent() else {
+        let Some(parent) = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .or_else(|| std::env::current_dir().ok())
+        else {
             return;
         };
-        if self.folder_index.folder.as_deref() == Some(parent) {
+        if self.folder_index.folder.as_ref() == Some(&parent) {
             self.folder_index.set_active_path(path);
             self.sync_gallery_to_active();
             return;
         }
-        self.folder_index.clear(parent.to_path_buf());
+        self.folder_index.filter = GalleryFilter::All;
+        self.folder_index.clear(parent.clone());
         self.last_synced_gallery_index = None;
-        spawn_folder_scan(self.proxy.clone(), parent.to_path_buf());
+        spawn_folder_scan(self.proxy.clone(), parent.clone());
 
         let proxy = self.proxy.clone();
         self.folder_watcher = FolderWatcher::start(
-            parent.to_path_buf(),
+            parent,
             Arc::clone(&self.recent_self_write),
             move || {
                 let _ = proxy.send_event(AppUserEvent::FolderDirty);
@@ -580,18 +590,22 @@ impl LinuxState {
         self.ensure_folder_loaded(&path);
         self.request_metadata_if_needed(&path);
 
-        let prev_effective_w = self.effective_texture_size().map(|(w, _)| w);
+        let prev_effective_w = if preserve_camera_for_same_path && same_path {
+            self.effective_texture_size().map(|(w, _)| w)
+        } else {
+            None
+        };
         let mode = self.decode_mode_for(&path);
         let key = CacheKey::new(path.clone(), mode);
 
         if let Some(meta) = self.renderer.activate_vram_cached(&key) {
             self.current_meta = Some(meta);
             self.loading_initial = false;
-            if !preserve_camera_for_same_path || !same_path {
-                self.apply_camera_after_switch(prev_effective_w);
-            }
+            self.apply_camera_after_switch(prev_effective_w);
             self.ensure_histogram_if_hud_open();
-            self.schedule_neighbor_prefetch(true, rapid_scrub);
+            self.schedule_neighbor_prefetch(false, rapid_scrub);
+            self.timer_prefetch_promote =
+                Some(Instant::now() + Duration::from_millis(PREFETCH_PROMOTE_DELAY_MS));
             if is_anim_candidate(&path) && self.active_anim.is_none() {
                 spawn_anim_decode(self.proxy.clone(), path, self.decode_generation);
             }
@@ -611,7 +625,9 @@ impl LinuxState {
                     decoded.meta.texture_height,
                     &decoded.bgra,
                 );
-                self.scheduler.request_target_full(key, self.decode_generation);
+                if !rapid_scrub {
+                    self.scheduler.request_target_full(key, self.decode_generation);
+                }
             } else {
                 self.renderer
                     .upload_and_cache(key, &decoded.meta, &decoded.bgra, true);
@@ -620,11 +636,20 @@ impl LinuxState {
                     self.renderer.upload_thumbnail(&thumb);
                 }
             }
-            if !preserve_camera_for_same_path || !same_path {
-                self.apply_camera_after_switch(prev_effective_w);
+            if self.info_hud_visible {
+                self.cached_histogram = Some((
+                    path.clone(),
+                    compute_histogram(
+                        &decoded.bgra,
+                        decoded.meta.texture_width,
+                        decoded.meta.texture_height,
+                    ),
+                ));
             }
-            self.ensure_histogram_if_hud_open();
-            self.schedule_neighbor_prefetch(!rapid_scrub, rapid_scrub);
+            self.apply_camera_after_switch(prev_effective_w);
+            self.schedule_neighbor_prefetch(false, rapid_scrub);
+            self.timer_prefetch_promote =
+                Some(Instant::now() + Duration::from_millis(PREFETCH_PROMOTE_DELAY_MS));
             if is_anim_candidate(&path) {
                 spawn_anim_decode(self.proxy.clone(), path, self.decode_generation);
             }
@@ -633,6 +658,7 @@ impl LinuxState {
             return;
         }
 
+        self.scheduler.clear_prefetch();
         if mode == DecodeMode::RawDemosaic {
             self.demosaicing_current = true;
             self.show_toast("Demosaicing RAW…");
@@ -650,35 +676,50 @@ impl LinuxState {
     }
 
     fn apply_camera_after_switch(&mut self, prev_effective_w: Option<u32>) {
-        if let Some((ew, eh)) = self.effective_texture_size() {
-            let vp = self.viewport_px();
-            if self.camera.fit_mode || prev_effective_w.is_none() {
-                self.camera.fit_to_viewport(ew, eh, vp);
-            } else {
-                let _ = prev_effective_w;
-            }
+        let Some((ew, eh)) = self.effective_texture_size() else {
+            return;
+        };
+        let vp = self.viewport_px();
+        if let Some(old_w) = prev_effective_w
+            && !self.camera.fit_mode
+            && old_w > 0
+            && ew > 0
+        {
+            let ratio = f64::from(old_w) / f64::from(ew);
+            self.camera.zoom =
+                (self.camera.zoom * ratio).clamp(CanvasCamera::MIN_ZOOM, CanvasCamera::MAX_ZOOM);
+            self.camera.center_x /= ratio;
+            self.camera.center_y /= ratio;
+        } else {
+            self.camera.fit_to_viewport(ew, eh, vp);
         }
     }
 
     fn handle_decode_event(&mut self, event: DecodeEvent) {
-        if !event.is_target {
+        let wanted_key = self.current_cache_key();
+        let is_current_wanted = wanted_key.as_ref() == Some(&event.key);
+        if !is_current_wanted {
             if let Ok(decoded) = event.result {
                 let pinned = self.current_cache_key();
                 self.ram_cache.insert(event.key, decoded, pinned.as_ref());
             }
             return;
         }
-        if event.generation != self.decode_generation {
-            if let Ok(decoded) = event.result {
-                let pinned = self.current_cache_key();
-                self.ram_cache.insert(event.key, decoded, pinned.as_ref());
-            }
+        if !event.is_target && event.result.is_err() {
             return;
         }
 
         match event.result {
             Ok(decoded) => {
-                let prev_effective_w = self.effective_texture_size().map(|(w, _)| w);
+                let same_displayed_prog = self
+                    .current_meta
+                    .as_ref()
+                    .is_some_and(|m| m.is_progressive_preview);
+                let prev_effective_w = if same_displayed_prog || event.key.mode == DecodeMode::RawDemosaic {
+                    self.effective_texture_size().map(|(w, _)| w)
+                } else {
+                    None
+                };
                 let is_prog = event.is_progressive || decoded.meta.is_progressive_preview;
                 self.current_meta = Some(decoded.meta.clone());
                 self.loading_initial = false;
@@ -707,7 +748,6 @@ impl LinuxState {
                         );
                         self.renderer.upload_thumbnail(&thumb);
                     }
-                    self.ensure_histogram_if_hud_open();
                     self.schedule_neighbor_prefetch(false, false);
                     if is_anim_candidate(&event.key.path) && self.active_anim.is_none() {
                         spawn_anim_decode(
@@ -716,6 +756,16 @@ impl LinuxState {
                             self.decode_generation,
                         );
                     }
+                }
+                if self.info_hud_visible {
+                    self.cached_histogram = Some((
+                        event.key.path.clone(),
+                        compute_histogram(
+                            &decoded.bgra,
+                            decoded.meta.texture_width,
+                            decoded.meta.texture_height,
+                        ),
+                    ));
                 }
                 self.apply_camera_after_switch(prev_effective_w);
                 self.update_title(true);
@@ -754,19 +804,25 @@ impl LinuxState {
         stack.push(prev);
 
         self.rating_cache.insert(path.clone(), next);
-        if let Ok(mut guard) = self.recent_self_write.lock() {
-            let name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            *guard = Some((name, Instant::now()));
+        if let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) {
+            record_self_write(&self.recent_self_write, &name);
         }
         self.meta_worker.enqueue_write(
-            path,
+            path.clone(),
             next,
             self.config.enable_xmp_sidecars,
             self.config.preserve_mtime_on_rate,
         );
+        if self.folder_index.filter != GalleryFilter::All {
+            let was_shown = self.is_gallery_shown();
+            let filter = self.folder_index.filter;
+            self.folder_index
+                .apply_filter(filter, &self.rating_cache, Some(&path));
+            if was_shown != self.is_gallery_shown() {
+                self.refit_if_needed();
+            }
+            self.sync_gallery_to_active();
+        }
         self.show_toast(label);
         self.update_title(true);
         if self.config.auto_advance_on_rate {
@@ -784,12 +840,25 @@ impl LinuxState {
             return;
         };
         self.rating_cache.insert(path.clone(), prev);
+        if let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) {
+            record_self_write(&self.recent_self_write, &name);
+        }
         self.meta_worker.enqueue_write(
-            path,
+            path.clone(),
             prev,
             self.config.enable_xmp_sidecars,
             self.config.preserve_mtime_on_rate,
         );
+        if self.folder_index.filter != GalleryFilter::All {
+            let was_shown = self.is_gallery_shown();
+            let filter = self.folder_index.filter;
+            self.folder_index
+                .apply_filter(filter, &self.rating_cache, Some(&path));
+            if was_shown != self.is_gallery_shown() {
+                self.refit_if_needed();
+            }
+            self.sync_gallery_to_active();
+        }
         self.show_toast("Undid metadata edit");
         self.update_title(true);
         self.request_redraw();
@@ -832,7 +901,7 @@ impl LinuxState {
                     cw_dip,
                     ch_dip,
                     &self.config,
-                    self.config.gallery_visible,
+                    self.is_gallery_shown(),
                     self.config.toolbar_visible,
                     self.fullscreen,
                     self.always_on_top,
@@ -933,6 +1002,14 @@ impl LinuxState {
             }
             SettingsHit::SetWheelBehavior(mode) => {
                 self.config.wheel_behavior = mode;
+                self.save_config();
+            }
+            SettingsHit::ToggleTrackpadPan => {
+                self.config.trackpad_pan = !self.config.trackpad_pan;
+                self.save_config();
+            }
+            SettingsHit::SetTrackpadZoomModifier(modifier) => {
+                self.config.trackpad_zoom_modifier = modifier;
                 self.save_config();
             }
             SettingsHit::SetSlideshowInterval(ms) => {
@@ -1105,13 +1182,34 @@ impl LinuxState {
                 self.request_redraw();
             }
             Action::CycleGalleryFilter => {
+                let was_shown = self.is_gallery_shown();
                 let next = self.folder_index.filter.next();
+                if next != GalleryFilter::All {
+                    let missing: Vec<PathBuf> = self
+                        .folder_index
+                        .all_items
+                        .iter()
+                        .filter(|p| !self.rating_cache.contains_key(*p))
+                        .cloned()
+                        .collect();
+                    if !missing.is_empty() {
+                        self.meta_worker.request_read_batch(missing);
+                    }
+                }
                 let active = self.current_path.clone();
                 self.folder_index
                     .apply_filter(next, &self.rating_cache, active.as_deref());
+                if was_shown != self.is_gallery_shown() {
+                    self.refit_if_needed();
+                }
                 self.last_synced_gallery_index = None;
                 self.sync_gallery_to_active();
-                self.show_toast(format!("Filter: {}", next.label()));
+                self.show_toast(format!(
+                    "Filter: {} ({}/{})",
+                    next.label(),
+                    self.folder_index.items.len(),
+                    self.folder_index.all_items.len()
+                ));
                 self.request_redraw();
             }
             Action::ToggleCheckerboard => {
@@ -1145,11 +1243,16 @@ impl LinuxState {
             }
             Action::ToggleInfoHud => {
                 self.info_hud_visible = !self.info_hud_visible;
-                self.ensure_histogram_if_hud_open();
+                if self.info_hud_visible {
+                    self.ensure_histogram_if_hud_open();
+                } else {
+                    self.cached_histogram = None;
+                }
                 self.request_redraw();
             }
             Action::ToggleSlideshow => {
                 self.slideshow_active = !self.slideshow_active;
+                self.slideshow_paused = false;
                 if self.slideshow_active {
                     self.timer_slideshow = Some(
                         Instant::now() + Duration::from_millis(self.config.slideshow_interval_ms.max(500) as u64),
@@ -1157,7 +1260,7 @@ impl LinuxState {
                     self.show_toast("Slideshow started");
                 } else {
                     self.timer_slideshow = None;
-                    self.show_toast("Slideshow paused");
+                    self.show_toast("Slideshow stopped");
                 }
             }
             Action::TogglePlayPause => {
@@ -1169,8 +1272,20 @@ impl LinuxState {
                         self.timer_anim_frame = Some(Instant::now() + Duration::from_millis(16));
                     }
                     self.show_toast(if self.anim_paused { "Animation paused" } else { "Animation playing" });
+                } else if self.slideshow_active {
+                    self.slideshow_paused = !self.slideshow_paused;
+                    if self.slideshow_paused {
+                        self.timer_slideshow = None;
+                        self.show_toast("Slideshow paused");
+                    } else {
+                        self.timer_slideshow = Some(
+                            Instant::now()
+                                + Duration::from_millis(self.config.slideshow_interval_ms.max(500) as u64),
+                        );
+                        self.show_toast("Slideshow resumed");
+                    }
                 } else {
-                    self.handle_action(Action::ToggleSlideshow);
+                    self.handle_action(Action::NextImage);
                 }
             }
             Action::CopyImage => {
@@ -1203,6 +1318,10 @@ impl LinuxState {
                     Ok(true) => {
                         self.renderer.evict_path(&path);
                         self.ram_cache.remove_path(&path);
+                        self.rating_cache.remove(&path);
+                        self.undo_stacks.remove(&path);
+                        self.user_transforms.remove(&path);
+                        self.raw_demosaic_toggled.remove(&path);
                         let next = self.folder_index.remove_path(&path);
                         self.last_synced_gallery_index = None;
                         self.show_toast("Moved to Trash");
@@ -1246,9 +1365,21 @@ impl LinuxState {
                 }
             }
             Action::OpenSettings => {
-                self.settings.open = !self.settings.open;
+                let opening = !self.settings.open;
+                self.settings.open = opening;
                 self.settings.capturing_action = None;
                 self.settings.titlebar_drag = None;
+                self.settings.scroll_y_dip = 0.0;
+                if opening {
+                    self.dragging = false;
+                    self.gallery_drag = None;
+                    self.gallery_state.scrollbar_dragging = false;
+                    self.popup_menu = None;
+                    self.hovered_toolbar = None;
+                    self.gallery_state.hovered_index = None;
+                    self.gallery_state.scrollbar_hovered = false;
+                }
+                self.clear_tooltip();
                 self.request_redraw();
             }
             Action::CloseWindow => {
@@ -1279,11 +1410,22 @@ impl LinuxState {
         }
         if self.timer_prefetch_promote.is_some_and(|t| now >= t) {
             self.timer_prefetch_promote = None;
+            if self
+                .current_meta
+                .as_ref()
+                .is_some_and(|m| m.is_progressive_preview)
+                && let Some(key) = self.current_cache_key()
+            {
+                self.scheduler
+                    .request_target_full(key, self.decode_generation);
+            }
             self.schedule_neighbor_prefetch(true, false);
         }
         if self.timer_slideshow.is_some_and(|t| now >= t) {
-            if self.slideshow_active {
-                self.handle_action(Action::NextImage);
+            if self.slideshow_active && !self.slideshow_paused {
+                if !self.settings.open && self.folder_index.items.len() > 1 {
+                    self.handle_action(Action::NextImage);
+                }
                 self.timer_slideshow = Some(
                     now + Duration::from_millis(self.config.slideshow_interval_ms.max(500) as u64),
                 );
@@ -1300,6 +1442,9 @@ impl LinuxState {
                 let frame = &anim.frames[self.anim_frame_idx];
                 self.renderer
                     .upload_ephemeral_frame(anim.width, anim.height, &frame.bgra);
+                if let Some(ref mut meta) = self.current_meta {
+                    meta.has_alpha = frame.has_alpha;
+                }
                 let delay = frame.delay_ms.max(16) as u64;
                 self.timer_anim_frame = Some(now + Duration::from_millis(delay));
                 self.request_redraw();
@@ -1424,7 +1569,7 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
             ram_cache: DecodedRamCache::new(DEFAULT_RAM_CACHE_BYTES),
             folder_index: FolderIndex::default(),
             folder_watcher: None,
-            recent_self_write: Arc::new(Mutex::new(None)),
+            recent_self_write: Arc::new(Mutex::new(HashMap::new())),
             config,
             camera: CanvasCamera::default(),
             current_path: None,
@@ -1451,9 +1596,11 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
             fullscreen_gallery_override: false,
             always_on_top: false,
             slideshow_active: false,
+            slideshow_paused: false,
             active_anim: None,
             anim_frame_idx: 0,
             anim_paused: false,
+            wheel_nav_accum: 0.0,
             toast: None,
             pending_tooltip: None,
             active_tooltip: None,
@@ -1522,12 +1669,23 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                     let filter = st.folder_index.filter;
                     st.folder_index.set_items_with_filter(
                         folder,
-                        items.clone(),
+                        items,
                         filter,
                         &st.rating_cache,
                         active.as_deref(),
                     );
-                    st.meta_worker.request_read_batch(items);
+                    if st.folder_index.filter != GalleryFilter::All {
+                        let missing: Vec<PathBuf> = st
+                            .folder_index
+                            .all_items
+                            .iter()
+                            .filter(|p| !st.rating_cache.contains_key(*p))
+                            .cloned()
+                            .collect();
+                        if !missing.is_empty() {
+                            st.meta_worker.request_read_batch(missing);
+                        }
+                    }
                     st.last_synced_gallery_index = None;
                     st.sync_gallery_to_active();
                     st.schedule_neighbor_prefetch(false, false);
@@ -1623,18 +1781,66 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                 st.request_redraw();
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                let old_dim = st.thumb_scheduler.max_dim();
                 st.scale_factor = scale_factor as f32;
                 st.renderer.set_scale_factor(st.scale_factor);
-                st.thumb_scheduler
-                    .set_max_dim(recommended_thumb_max_dim(st.scale_factor * 96.0));
+                let new_dim = recommended_thumb_max_dim(st.scale_factor * 96.0);
+                st.thumb_scheduler.set_max_dim(new_dim);
+                if new_dim > old_dim {
+                    st.renderer.clear_thumbnails();
+                    st.request_visible_thumbnails();
+                }
                 st.refit_if_needed();
                 st.request_redraw();
+            }
+            WindowEvent::Occluded(true) => {
+                st.scheduler.clear_prefetch();
+                st.ram_cache.clear();
+                st.renderer.trim_for_minimize();
+            }
+            WindowEvent::Focused(false) => {
+                st.dragging = false;
+                st.gallery_drag = None;
+                st.gallery_state.scrollbar_dragging = false;
+                st.settings.titlebar_drag = None;
+                st.popup_menu = None;
+                st.hovered_toolbar = None;
+                st.gallery_state.hovered_index = None;
+                st.gallery_state.scrollbar_hovered = false;
+                st.modifiers = ModifiersState::empty();
+                st.clear_tooltip();
+                st.request_redraw();
+            }
+            WindowEvent::CursorLeft { .. } => {
+                let mut changed = false;
+                if st.hovered_toolbar.take().is_some() {
+                    changed = true;
+                }
+                if st.gallery_state.hovered_index.take().is_some() {
+                    changed = true;
+                }
+                if st.gallery_state.scrollbar_hovered {
+                    st.gallery_state.scrollbar_hovered = false;
+                    changed = true;
+                }
+                st.clear_tooltip();
+                if changed {
+                    st.request_redraw();
+                }
             }
             WindowEvent::ModifiersChanged(mods) => {
                 st.modifiers = mods.state();
             }
             WindowEvent::DroppedFile(path) => {
-                st.open_path(path, false);
+                if !st.settings.open {
+                    let abs = std::path::absolute(&path).unwrap_or(path);
+                    let target = if abs.is_dir() {
+                        scan_folder_natural(&abs).into_iter().next().unwrap_or(abs)
+                    } else {
+                        abs
+                    };
+                    st.open_path(target, false);
+                }
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 if event.state != ElementState::Pressed {
@@ -1660,9 +1866,18 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                     st.request_redraw();
                     return;
                 }
-                if code == KeyCode::Escape && st.settings.open {
-                    st.settings.open = false;
-                    st.request_redraw();
+                if st.settings.open {
+                    if code == KeyCode::Escape {
+                        st.settings.open = false;
+                        st.settings.titlebar_drag = None;
+                        st.clear_tooltip();
+                        st.request_redraw();
+                    } else if let Some(chord) = keycode_to_keychord(code, st.modifiers)
+                        && let Some(action @ (Action::OpenSettings | Action::CloseWindow)) =
+                            st.config.action_for_chord(&chord)
+                    {
+                        st.handle_action(action);
+                    }
                     return;
                 }
                 if code == KeyCode::Escape && st.fullscreen {
@@ -1702,6 +1917,25 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                         titlebar_insert_index(y_dip, layout.titlebar_list_top_dip, count);
                     st.settings.titlebar_drag = Some(drag);
                     st.request_redraw();
+                    return;
+                }
+
+                if st.settings.open {
+                    let (cw_dip, ch_dip) = st.renderer.client_size_dip();
+                    let layout =
+                        compute_settings_layout(cw_dip, ch_dip, &st.settings, &st.config);
+                    if let Some(hit) = hit_test_settings(&layout, x_dip, y_dip)
+                        && let Some(text) = settings_tooltip(&hit)
+                    {
+                        st.update_hover_tooltip(Some(TooltipState {
+                            text: text.to_string(),
+                            anchor_x_dip: x_dip,
+                            anchor_y_dip: y_dip,
+                            below: true,
+                        }));
+                    } else {
+                        st.clear_tooltip();
+                    }
                     return;
                 }
 
@@ -1756,24 +1990,6 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                 }
 
                 // Hover states & tooltips
-                if st.settings.open {
-                    let (cw_dip, ch_dip) = st.renderer.client_size_dip();
-                    let layout =
-                        compute_settings_layout(cw_dip, ch_dip, &st.settings, &st.config);
-                    if let Some(hit) = hit_test_settings(&layout, x_dip, y_dip)
-                        && let Some(text) = settings_tooltip(&hit)
-                    {
-                        st.update_hover_tooltip(Some(TooltipState {
-                            text: text.to_string(),
-                            anchor_x_dip: x_dip,
-                            anchor_y_dip: y_dip,
-                            below: true,
-                        }));
-                    } else {
-                        st.clear_tooltip();
-                    }
-                    return;
-                }
 
                 if st.is_toolbar_shown() && y_dip <= TOOLBAR_HEIGHT_DIP {
                     let tb = st.toolbar_layout();
@@ -1831,16 +2047,16 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                 let (x_dip, y_dip) = st.px_to_dip(st.last_mouse_px.0, st.last_mouse_px.1);
                 let (cw_dip, ch_dip) = st.renderer.client_size_dip();
 
-                if let Some(menu) = st.popup_menu.take() {
-                    if state == ElementState::Pressed {
-                        if let Some(idx) = menu.hit_test(x_dip, y_dip)
-                            && let Some(cmd) = menu.command_at(idx)
-                        {
-                            st.handle_menu_command(cmd);
-                        }
-                        st.request_redraw();
-                        return;
+                if state == ElementState::Pressed
+                    && let Some(menu) = st.popup_menu.take()
+                {
+                    if let Some(idx) = menu.hit_test(x_dip, y_dip)
+                        && let Some(cmd) = menu.command_at(idx)
+                    {
+                        st.handle_menu_command(cmd);
                     }
+                    st.request_redraw();
+                    return;
                 }
 
                 match (button, state) {
@@ -1897,7 +2113,17 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                                 let grab = if thumb.contains(x_dip, y_dip) {
                                     x_dip - thumb.left
                                 } else {
-                                    thumb.width() * 0.5
+                                    let off = thumb.width() * 0.5;
+                                    st.gallery_state.scroll_from_thumb_x(
+                                        x_dip - off,
+                                        track,
+                                        thumb.width(),
+                                        count,
+                                        cw_dip,
+                                    );
+                                    st.request_visible_thumbnails();
+                                    st.request_redraw();
+                                    off
                                 };
                                 st.gallery_state.scrollbar_dragging = true;
                                 st.gallery_drag =
@@ -1945,30 +2171,21 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                     (MouseButton::Left, ElementState::Released) => {
                         st.dragging = false;
                         if let Some(drag) = st.settings.titlebar_drag.take() {
-                            let mut order = ordered_titlebar_fields(&st.config);
-                            if drag.active {
-                                if let Some(pos) = order.iter().position(|&f| f == drag.field) {
-                                    order.remove(pos);
-                                    let target = drag.insert_index.min(order.len());
-                                    order.insert(target, drag.field);
-                                    st.config.titlebar_field_order = order.clone();
-                                    st.config
-                                        .titlebar_fields
-                                        .sort_by_key(|f| order.iter().position(|o| o == f));
-                                }
-                            } else if let Some(pos) =
-                                st.config.titlebar_fields.iter().position(|&f| f == drag.field)
-                            {
-                                st.config.titlebar_fields.remove(pos);
-                            } else {
-                                st.config.titlebar_fields.push(drag.field);
+                            let changed = if drag.active {
                                 st.config
-                                    .titlebar_fields
-                                    .sort_by_key(|f| order.iter().position(|o| o == f));
+                                    .move_titlebar_field(drag.from_index, drag.insert_index)
+                            } else {
+                                st.config.toggle_titlebar_field(drag.field);
+                                true
+                            };
+                            if changed {
+                                st.save_config();
+                                st.update_title(true);
                             }
-                            st.save_config();
-                            st.update_title(true);
                             st.request_redraw();
+                        }
+                        if st.settings.open {
+                            return;
                         }
                         if let Some(drag) = st.gallery_drag.take() {
                             st.gallery_state.scrollbar_dragging = false;
@@ -1988,9 +2205,17 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                let (dx_lines, dy_lines) = match delta {
-                    MouseScrollDelta::LineDelta(x, y) => (x, y),
-                    MouseScrollDelta::PixelDelta(p) => (p.x as f32 / 32.0, p.y as f32 / 32.0),
+                if st.popup_menu.is_some() {
+                    return;
+                }
+                let is_trackpad = matches!(delta, MouseScrollDelta::PixelDelta(_));
+                let px_scale = f64::from(st.scale_factor.max(0.5));
+                let (dx_lines, dy_lines, raw_px) = match delta {
+                    MouseScrollDelta::LineDelta(x, y) => (x, y, None),
+                    MouseScrollDelta::PixelDelta(p) => {
+                        let div = (32.0 * px_scale) as f32;
+                        (p.x as f32 / div, p.y as f32 / div, Some((p.x, p.y)))
+                    }
                 };
                 let (_x_dip, y_dip) = st.px_to_dip(st.last_mouse_px.0, st.last_mouse_px.1);
                 let (cw_dip, ch_dip) = st.renderer.client_size_dip();
@@ -2016,11 +2241,40 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                     return;
                 }
 
+                if st.config.trackpad_pan
+                    && is_trackpad
+                    && let Some((px, py)) = raw_px
+                {
+                    let zoom_mod_down = match st.config.trackpad_zoom_modifier {
+                        TrackpadZoomModifier::Ctrl => st.modifiers.control_key(),
+                        TrackpadZoomModifier::Alt => st.modifiers.alt_key(),
+                        TrackpadZoomModifier::Shift => st.modifiers.shift_key(),
+                    };
+                    if zoom_mod_down {
+                        let factor = 1.15_f64.powf(dy_lines as f64);
+                        let vp = st.viewport_px();
+                        st.camera
+                            .zoom_at_cursor(st.last_mouse_px.0, st.last_mouse_px.1, factor, vp);
+                        st.schedule_hq_settle();
+                        st.update_title(false);
+                        st.request_redraw();
+                    } else {
+                        st.camera.pan_by(px, py);
+                        st.schedule_hq_settle();
+                        st.request_redraw();
+                    }
+                    return;
+                }
+
                 let force_zoom = st.modifiers.control_key();
                 if st.config.wheel_behavior == WheelBehavior::Navigate && !force_zoom {
-                    if dy_lines > 0.0 {
+                    st.wheel_nav_accum += dy_lines;
+                    while st.wheel_nav_accum >= 1.0 {
+                        st.wheel_nav_accum -= 1.0;
                         st.handle_action(Action::PrevImage);
-                    } else if dy_lines < 0.0 {
+                    }
+                    while st.wheel_nav_accum <= -1.0 {
+                        st.wheel_nav_accum += 1.0;
                         st.handle_action(Action::NextImage);
                     }
                 } else {
@@ -2032,6 +2286,18 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                     st.update_title(false);
                     st.request_redraw();
                 }
+            }
+            WindowEvent::PinchGesture { delta, .. } => {
+                if st.settings.open || !delta.is_finite() || delta.abs() <= f64::EPSILON {
+                    return;
+                }
+                let factor = (1.0 + delta).clamp(0.25, 4.0);
+                let vp = st.viewport_px();
+                st.camera
+                    .zoom_at_cursor(st.last_mouse_px.0, st.last_mouse_px.1, factor, vp);
+                st.schedule_hq_settle();
+                st.update_title(false);
+                st.request_redraw();
             }
             WindowEvent::RedrawRequested => {
                 let toolbar = st.toolbar_layout();

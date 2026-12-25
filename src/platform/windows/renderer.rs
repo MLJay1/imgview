@@ -1,6 +1,8 @@
 use crate::core::cache::CacheKey;
 use crate::core::canvas::{CanvasCamera, ViewTransform, ViewportRect};
-use crate::core::config::{AppConfig, DoubleClickAction, FileManagerPreference, WheelBehavior};
+use crate::core::config::{
+    AppConfig, DoubleClickAction, FileManagerPreference, TrackpadZoomModifier, WheelBehavior,
+};
 use crate::core::decode::{DecodeMode, ImageMeta};
 use crate::core::folder::GalleryFilter;
 use crate::core::histogram::HistogramData;
@@ -55,6 +57,7 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_SCALING_NONE, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
     DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
+use windows::Win32::Foundation::E_INVALIDARG;
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 use windows::core::{w, Error, Interface, Result};
 use windows_numerics::Matrix3x2;
@@ -74,6 +77,22 @@ struct CachedThumbEntry {
     bitmap: ID2D1Bitmap1,
     width: u32,
     height: u32,
+    last_used: std::cell::Cell<u64>,
+}
+
+struct DevSlot(Option<DeviceResources>);
+
+impl std::ops::Deref for DevSlot {
+    type Target = DeviceResources;
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref().expect("D2D device resources initialized")
+    }
+}
+
+impl std::ops::DerefMut for DevSlot {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0.as_mut().expect("D2D device resources initialized")
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -155,7 +174,7 @@ pub struct RenderFrameParams<'a> {
 
 pub struct D2DRenderer {
     hwnd: HWND,
-    dev: DeviceResources,
+    dev: DevSlot,
     current_key: Option<CacheKey>,
     current_image: Option<ID2D1Bitmap1>,
     vram_cache: HashMap<CacheKey, CachedGpuEntry>,
@@ -163,14 +182,14 @@ pub struct D2DRenderer {
     vram_bytes: usize,
     evicted_bytes_since_trim: usize,
     thumb_cache: HashMap<PathBuf, CachedThumbEntry>,
-    thumb_lru: VecDeque<PathBuf>,
+    thumb_use_tick: std::cell::Cell<u64>,
     text_res: Option<LazyTextResources>,
     width_px: u32,
     height_px: u32,
     dpi: f32,
 }
 
-fn is_device_lost_error(err: &Error) -> bool {
+pub(crate) fn is_device_lost_error(err: &Error) -> bool {
     let code = err.code();
     code == D2DERR_RECREATE_TARGET
         || code == DXGI_ERROR_DEVICE_REMOVED
@@ -240,7 +259,15 @@ unsafe fn upload_bgra_to_d2d_bitmap(
     bgra: &[u8],
     has_alpha: bool,
 ) -> Result<ID2D1Bitmap1> {
-    let row_bytes = width.saturating_mul(4);
+    let Some(row_bytes) = width.checked_mul(4) else {
+        return Err(Error::from(E_INVALIDARG));
+    };
+    let Some(total_bytes) = (row_bytes as usize).checked_mul(height as usize) else {
+        return Err(Error::from(E_INVALIDARG));
+    };
+    if width == 0 || height == 0 || bgra.len() < total_bytes {
+        return Err(Error::from(E_INVALIDARG));
+    }
     let alpha_mode = if has_alpha {
         D2D1_ALPHA_MODE_PREMULTIPLIED
     } else {
@@ -464,7 +491,7 @@ impl D2DRenderer {
             let dev = DeviceResources::new(hwnd, width_px, height_px, dpi)?;
             Ok(Self {
                 hwnd,
-                dev,
+                dev: DevSlot(Some(dev)),
                 current_key: None,
                 current_image: None,
                 vram_cache: HashMap::new(),
@@ -472,7 +499,7 @@ impl D2DRenderer {
                 vram_bytes: 0,
                 evicted_bytes_since_trim: 0,
                 thumb_cache: HashMap::new(),
-                thumb_lru: VecDeque::new(),
+                thumb_use_tick: std::cell::Cell::new(0),
                 text_res: None,
                 width_px,
                 height_px,
@@ -489,11 +516,21 @@ impl D2DRenderer {
         self.vram_bytes = 0;
         self.evicted_bytes_since_trim = 0;
         self.thumb_cache.clear();
-        self.thumb_lru.clear();
+        // Drop the old flip-model IDXGISwapChain1 and D3D/D2D devices BEFORE recreating on `self.hwnd`!
+        self.dev.0 = None;
         unsafe {
-            self.dev = DeviceResources::new(self.hwnd, self.width_px, self.height_px, self.dpi)?;
+            self.dev.0 = Some(DeviceResources::new(
+                self.hwnd,
+                self.width_px,
+                self.height_px,
+                self.dpi,
+            )?);
         }
         Ok(())
+    }
+
+    pub fn clear_thumbnails(&mut self) {
+        self.thumb_cache.clear();
     }
 
     pub fn set_dpi(&mut self, dpi: f32) {
@@ -599,6 +636,7 @@ impl D2DRenderer {
     }
 
     /// Uploads a transient animation frame directly to `current_image` without disturbing VRAM cache.
+    /// Reuses an existing unshared bitmap via `CopyFromMemory` when size and alpha mode match.
     pub fn upload_ephemeral_frame(
         &mut self,
         width: u32,
@@ -606,6 +644,39 @@ impl D2DRenderer {
         bgra: &[u8],
         has_alpha: bool,
     ) -> Result<()> {
+        let Some(row_bytes) = width.checked_mul(4) else {
+            return Err(Error::from(E_INVALIDARG));
+        };
+        let Some(total_bytes) = (row_bytes as usize).checked_mul(height as usize) else {
+            return Err(Error::from(E_INVALIDARG));
+        };
+        if width == 0 || height == 0 || bgra.len() < total_bytes {
+            return Err(Error::from(E_INVALIDARG));
+        }
+
+        let want_alpha = if has_alpha {
+            D2D1_ALPHA_MODE_PREMULTIPLIED
+        } else {
+            D2D1_ALPHA_MODE_IGNORE
+        };
+        // Only update in place if `current_image` is already detached from `vram_cache` (`current_key.is_none()`).
+        if self.current_key.is_none()
+            && let Some(ref bmp) = self.current_image
+        {
+            let size = unsafe { bmp.GetPixelSize() };
+            let fmt = unsafe { bmp.GetPixelFormat() };
+            if size.width == width
+                && size.height == height
+                && fmt.alphaMode == want_alpha
+                && unsafe {
+                    bmp.CopyFromMemory(None, bgra.as_ptr() as *const std::ffi::c_void, row_bytes)
+                }
+                .is_ok()
+            {
+                return Ok(());
+            }
+        }
+
         let bmp = unsafe {
             upload_bgra_to_d2d_bitmap(
                 &self.dev.d3d_device,
@@ -617,6 +688,11 @@ impl D2DRenderer {
             )?
         };
         self.current_image = Some(bmp);
+        self.current_key = None;
+        self.evicted_bytes_since_trim = self.evicted_bytes_since_trim.saturating_add(total_bytes);
+        if self.evicted_bytes_since_trim >= GPU_TRIM_EVICTION_THRESHOLD_BYTES {
+            self.trim_gpu_memory();
+        }
         Ok(())
     }
 
@@ -644,7 +720,10 @@ impl D2DRenderer {
         self.current_key = None;
         self.evicted_bytes_since_trim = self
             .evicted_bytes_since_trim
-            .saturating_add((width as usize) * (height as usize) * 4);
+            .saturating_add((width as usize).saturating_mul(height as usize).saturating_mul(4));
+        if self.evicted_bytes_since_trim >= GPU_TRIM_EVICTION_THRESHOLD_BYTES {
+            self.trim_gpu_memory();
+        }
         Ok(())
     }
 
@@ -728,7 +807,6 @@ impl D2DRenderer {
             self.vram_lru.retain(|x| x != &k);
         }
         self.thumb_cache.remove(path);
-        self.thumb_lru.retain(|p| p != path);
     }
 
     /// Uploads `bgra` into VRAM and inserts into the LRU GPU cache.
@@ -904,25 +982,31 @@ impl D2DRenderer {
                 thumb.has_alpha,
             )?
         };
-        if self.thumb_cache.contains_key(&thumb.path) {
-            self.thumb_lru.retain(|p| p != &thumb.path);
-        }
-        while self.thumb_cache.len() >= MAX_VRAM_THUMBNAILS {
-            if let Some(oldest) = self.thumb_lru.pop_front() {
-                self.thumb_cache.remove(&oldest);
-            } else {
-                break;
+        if !self.thumb_cache.contains_key(&thumb.path) {
+            while self.thumb_cache.len() >= MAX_VRAM_THUMBNAILS {
+                if let Some(oldest_key) = self
+                    .thumb_cache
+                    .iter()
+                    .min_by_key(|(_, e)| e.last_used.get())
+                    .map(|(k, _)| k.clone())
+                {
+                    self.thumb_cache.remove(&oldest_key);
+                } else {
+                    break;
+                }
             }
         }
+        let tick = self.thumb_use_tick.get().wrapping_add(1);
+        self.thumb_use_tick.set(tick);
         self.thumb_cache.insert(
             thumb.path.clone(),
             CachedThumbEntry {
                 bitmap: bmp,
                 width: thumb.width,
                 height: thumb.height,
+                last_used: std::cell::Cell::new(tick),
             },
         );
-        self.thumb_lru.push_back(thumb.path.clone());
         Ok(())
     }
 
@@ -1007,8 +1091,10 @@ impl D2DRenderer {
         }
         let show_empty_text =
             self.current_image.is_none() && (p.status_hint.is_some() || !p.suppress_empty_prompt);
+        let show_loading_pill = self.current_image.is_some() && p.status_hint.is_some();
         let show_filter_badge = p.gallery_filter != GalleryFilter::All;
         if show_empty_text
+            || show_loading_pill
             || show_gallery
             || show_filter_badge
             || p.info_hud_visible
@@ -1146,6 +1232,7 @@ impl D2DRenderer {
                     top_dip,
                     p.current_path,
                     meta,
+                    p.transform,
                     p.ratings,
                     p.anim_frame_info,
                     p.histogram,
@@ -1154,6 +1241,10 @@ impl D2DRenderer {
 
             if let Some(toast) = p.toast_message {
                 self.draw_toast(client_w_dip, client_h_dip, show_gallery, toast);
+            } else if show_loading_pill
+                && let Some(hint) = p.status_hint
+            {
+                self.draw_toast(client_w_dip, client_h_dip, show_gallery, hint);
             }
 
             if p.settings.open {
@@ -1316,6 +1407,9 @@ impl D2DRenderer {
                 ctx.FillRoundedRectangle(&thumb_rr, &self.dev.pill_bg_brush);
 
                 if let Some(entry) = self.thumb_cache.get(path) {
+                    let tick = self.thumb_use_tick.get().wrapping_add(1);
+                    self.thumb_use_tick.set(tick);
+                    entry.last_used.set(tick);
                     let dst = fit_rect_inside(card.thumb_rect, entry.width, entry.height);
                     let src = D2D_RECT_F {
                         left: 0.0,
@@ -1422,7 +1516,8 @@ impl D2DRenderer {
         let Some(tr) = &self.text_res else {
             return;
         };
-        let w = ((text.chars().count() as f32) * 6.5 + 24.0).clamp(140.0, client_w_dip - 24.0);
+        let max_w = (client_w_dip - 24.0).max(140.0);
+        let w = ((text.chars().count() as f32) * 6.5 + 24.0).clamp(140.0, max_w);
         let h = 24.0;
         let bottom = if show_gallery {
             client_h_dip - GALLERY_HEIGHT_DIP - 8.0
@@ -1450,6 +1545,7 @@ impl D2DRenderer {
         top_offset_dip: f32,
         current_path: Option<&Path>,
         meta: &ImageMeta,
+        transform: ViewTransform,
         ratings: &HashMap<PathBuf, ImageRatingMeta>,
         anim_frame_info: Option<(usize, usize)>,
         histogram: Option<&HistogramData>,
@@ -1470,17 +1566,15 @@ impl D2DRenderer {
             lines.push(format!("{fname}  •  {}", meta.format_name));
         }
 
-        let mp = (f64::from(meta.natural_width) * f64::from(meta.natural_height)) / 1_000_000.0;
+        let (disp_w, disp_h) = transform.effective_dimensions(meta.natural_width, meta.natural_height);
+        let mp = (f64::from(disp_w) * f64::from(disp_h)) / 1_000_000.0;
         let size_mb = meta.file_size_bytes as f64 / (1024.0 * 1024.0);
         let size_str = if size_mb >= 1.0 {
             format!("{size_mb:.2} MB")
         } else {
             format!("{:.1} KB", meta.file_size_bytes as f64 / 1024.0)
         };
-        lines.push(format!(
-            "{}×{} ({mp:.1} MP)  •  {size_str}",
-            meta.natural_width, meta.natural_height
-        ));
+        lines.push(format!("{disp_w}×{disp_h} ({mp:.1} MP)  •  {size_str}"));
 
         if let Some(ref date) = meta.date_label {
             lines.push(format!("{}  •  {date}", meta.color_space));
@@ -1592,7 +1686,8 @@ impl D2DRenderer {
             return;
         };
         let ctx = &self.dev.d2d_context;
-        let pill_w = ((message.len() as f32) * 7.2 + 32.0).clamp(160.0, client_w_dip - 40.0);
+        let max_pill_w = (client_w_dip - 40.0).max(160.0);
+        let pill_w = ((message.chars().count() as f32) * 7.2 + 32.0).clamp(160.0, max_pill_w);
         let pill_h = 32.0;
         let bottom_margin = if show_gallery {
             GALLERY_HEIGHT_DIP + 16.0
@@ -1786,6 +1881,46 @@ impl D2DRenderer {
                     {
                         let r = DipRect::new(inner_x + (i as f32) * (wh_w + 8.0), y + 22.0, wh_w, 28.0);
                         self.draw_pill_button(tr, r, label, config.wheel_behavior == mode);
+                    }
+                    y += 60.0;
+                    self.draw_toggle_row(
+                        tr,
+                        inner_x,
+                        y,
+                        inner_w,
+                        "Trackpad Two-Finger Pan (Auto-Detect)",
+                        config.trackpad_pan,
+                    );
+                    y += 44.0;
+                    draw_text(
+                        ctx,
+                        "Trackpad Zoom Modifier (Hold + Scroll; Pinch Always Zooms)",
+                        &tr.ui_left,
+                        DipRect::new(inner_x, y, inner_w, 20.0),
+                        &self.dev.text_muted_brush,
+                        true,
+                    );
+                    let mod_w = 92.0;
+                    for (i, modifier) in [
+                        TrackpadZoomModifier::Ctrl,
+                        TrackpadZoomModifier::Alt,
+                        TrackpadZoomModifier::Shift,
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        let r = DipRect::new(
+                            inner_x + (i as f32) * (mod_w + 8.0),
+                            y + 22.0,
+                            mod_w,
+                            28.0,
+                        );
+                        self.draw_pill_button(
+                            tr,
+                            r,
+                            modifier.label(),
+                            config.trackpad_zoom_modifier == modifier,
+                        );
                     }
                     y += 60.0;
                     draw_text(

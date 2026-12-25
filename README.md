@@ -7,12 +7,12 @@ A fast, lightweight image viewer for **Windows** and **Linux** written in Rust. 
 
 ## Features
 
-- Standard formats: JPEG, PNG, WebP, GIF, BMP, TIFF, ICO, TGA, QOI
-- JPEG XL (`.jxl`) via `jxl-oxide`
-- AVIF (`.avif`) out of the box on **both Windows and Linux** via pure-Rust `avif-parse` + `rav1d` + `yuv` (release builds enable `--features avif-asm` for AVX2/AVX-512 speed)
+- Standard formats: JPEG, PNG/APNG, WebP, GIF, BMP, TIFF, ICO/CUR, TGA, QOI, PNM/PPM/PGM/PBM/PAM, Radiance HDR (`.hdr`), DDS (`.dds`), Farbfeld (`.ff`), and Adobe Photoshop (`.psd`/`.psb` merged composite)
+- JPEG XL (`.jxl`, including animated JXL) via `jxl-oxide`
+- AVIF (`.avif`, with ICC profile and rotation/mirror transform support) out of the box on **both Windows and Linux** via pure-Rust `avif-parse` + `rav1d` + `yuv` (release builds enable `--features avif-asm` for AVX2/AVX-512 speed)
 - HEIC/HEIF (`.heic`, `.heif`, `.hif`) out of the box on **both Windows and Linux** via pure-Rust `heic-rs`
 - JPEG XR (`.jxr`) via Windows Imaging Component (WIC) on Windows
-- Camera RAW formats (CR2, CR3, NEF, ARW, DNG, RAF, ORF, RW2, PEF, SRW, and others): loads the embedded JPEG preview by default, with optional direct demosaicing (`D`)
+- Camera RAW formats (CR2, CR3, CRW, NEF, NRW, ARW, SRF, SR2, DNG, RAF, ORF, ORI, RW2, RWL, PEF, SRW, 3FR, FFF, ERF, KDC, K25, DCR, MRW, MDC, IIQ, MEF, MOS, X3F, ARI): loads the embedded JPEG preview by default, with optional direct demosaicing (`D`)
 - Star ratings (1–5) and accept/reject flags (`XMP:Rating`, `MicrosoftPhoto:Rating`, `digiKam:PickLabel`)
 - Gallery thumbnail strip with rating/flag filtering, EXIF + histogram overlay (`I`), and basic slideshow
 - Per-user file association registration (no admin / `sudo` required)
@@ -97,7 +97,7 @@ All shortcuts can be changed in Settings (`Ctrl+,`). Right-click the canvas for 
 - **Basic RAW demosaicing.** RAW files open their embedded JPEG preview by default. Direct demosaicing (`D`) uses `rawler` and is intended for quick inspection, not as a replacement for a RAW developer.
 - **8-bit sRGB output only.** Embedded ICC profiles are converted to sRGB. No HDR or wide-gamut display output.
 - **View-only transforms.** Rotation and flipping do not modify the file on disk. There are no image editing tools.
-- **Animation support.** Animated GIF and WebP are supported; APNG and animated JXL/AVIF are not.
+- **Animation support.** Animated GIF, WebP, APNG (`.png`/`.apng`), and animated JPEG XL (`.jxl`) are supported; animated AVIF sequences are not.
 - **Large images.** Images wider or taller than 16,384 px (or the GPU's `max_texture_dimension_2d` on older OpenGL drivers) are downscaled to fit texture limits.
 
 ## License

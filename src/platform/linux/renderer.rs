@@ -1,6 +1,6 @@
 use crate::core::cache::CacheKey;
 use crate::core::canvas::{CanvasCamera, ViewTransform, ViewportRect};
-use crate::core::config::{AppConfig, DoubleClickAction, WheelBehavior};
+use crate::core::config::{AppConfig, DoubleClickAction, TrackpadZoomModifier, WheelBehavior};
 use crate::core::decode::{DecodeMode, ImageMeta, MAX_GPU_TEXTURE_DIM};
 use crate::core::folder::GalleryFilter;
 use crate::core::histogram::HistogramData;
@@ -206,8 +206,8 @@ fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
     if (u.flags.x > 0.5) {
         let cell = (i32(floor(frag_pos.x / 8.0)) + i32(floor(frag_pos.y / 8.0))) & 1;
         let checker = select(
-            vec3<f32>(48.0 / 255.0, 42.0 / 255.0, 42.0 / 255.0),
-            vec3<f32>(64.0 / 255.0, 56.0 / 255.0, 56.0 / 255.0),
+            vec3<f32>(42.0 / 255.0, 42.0 / 255.0, 48.0 / 255.0),
+            vec3<f32>(56.0 / 255.0, 56.0 / 255.0, 64.0 / 255.0),
             cell == 0,
         );
         // color.rgb is premultiplied BGRA8
@@ -824,7 +824,7 @@ impl WgpuRenderer {
                 entry_point: Some("fs_main"),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: swapchain_format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
                 compilation_options: Default::default(),
@@ -891,7 +891,7 @@ impl WgpuRenderer {
                 entry_point: Some("fs_main"),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: swapchain_format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
                 compilation_options: Default::default(),
@@ -1042,19 +1042,53 @@ impl WgpuRenderer {
         }
         let scale = (f64::from(max_d) / f64::from(width))
             .min(f64::from(max_d) / f64::from(height));
-        let nw = ((f64::from(width) * scale).round() as u32).clamp(1, max_d);
-        let nh = ((f64::from(height) * scale).round() as u32).clamp(1, max_d);
+        let nw = ((f64::from(width) * scale).floor() as u32).clamp(1, max_d);
+        let nh = ((f64::from(height) * scale).floor() as u32).clamp(1, max_d);
+        let sw = width as usize;
+        let sh = height as usize;
+        if bgra.len() < sw.saturating_mul(sh).saturating_mul(4) {
+            return (nw, nh, Some(vec![0u8; (nw as usize) * (nh as usize) * 4]));
+        }
         let mut out = vec![0u8; (nw as usize) * (nh as usize) * 4];
         for dy in 0..nh {
-            let sy = ((u64::from(dy) * u64::from(height)) / u64::from(nh)).min(u64::from(height - 1)) as usize;
+            let y0 = ((dy as usize) * sh) / (nh as usize);
+            let y1 = ((((dy as usize) + 1) * sh) / (nh as usize)).max(y0 + 1).min(sh);
+            let step_y = ((y1 - y0) / 4).max(1);
             for dx in 0..nw {
-                let sx = ((u64::from(dx) * u64::from(width)) / u64::from(nw)).min(u64::from(width - 1)) as usize;
-                let src = (sy * width as usize + sx) * 4;
+                let x0 = ((dx as usize) * sw) / (nw as usize);
+                let x1 = ((((dx as usize) + 1) * sw) / (nw as usize)).max(x0 + 1).min(sw);
+                let step_x = ((x1 - x0) / 4).max(1);
+                let (mut sb, mut sg, mut sr, mut sa, mut cnt) = (0u64, 0u64, 0u64, 0u64, 0u64);
+                let mut sy = y0;
+                while sy < y1 {
+                    let row = sy * sw * 4;
+                    let mut sx = x0;
+                    while sx < x1 {
+                        let s = row + sx * 4;
+                        sb += u64::from(bgra[s]);
+                        sg += u64::from(bgra[s + 1]);
+                        sr += u64::from(bgra[s + 2]);
+                        sa += u64::from(bgra[s + 3]);
+                        cnt += 1;
+                        sx += step_x;
+                    }
+                    sy += step_y;
+                }
                 let dst = (dy as usize * nw as usize + dx as usize) * 4;
-                out[dst..dst + 4].copy_from_slice(&bgra[src..src + 4]);
+                if cnt > 0 {
+                    out[dst] = (sb / cnt) as u8;
+                    out[dst + 1] = (sg / cnt) as u8;
+                    out[dst + 2] = (sr / cnt) as u8;
+                    out[dst + 3] = (sa / cnt) as u8;
+                }
             }
         }
         (nw, nh, Some(out))
+    }
+
+    pub fn clear_thumbnails(&mut self) {
+        self.thumb_cache.clear();
+        self.thumb_lru.clear();
     }
 
     pub fn clear_image(&mut self) {
@@ -1154,7 +1188,28 @@ impl WgpuRenderer {
             self.vram_lru.retain(|k| k != &key);
         }
 
-        // Evict oldest unprotected entries while over budget.
+        // Pass 1: Evict oldest unprotected FastPreview entries first.
+        let mut attempts = self.vram_lru.len();
+        while (self.vram_bytes + entry_bytes > MAX_VRAM_CACHE_BYTES
+            || self.vram_cache.len() >= MAX_VRAM_TEXTURES)
+            && attempts > 0
+        {
+            attempts -= 1;
+            let Some(oldest) = self.vram_lru.pop_front() else {
+                break;
+            };
+            let is_cur = self.current_key.as_ref() == Some(&oldest);
+            if (is_cur && !make_current) || oldest.mode == DecodeMode::RawDemosaic {
+                self.vram_lru.push_back(oldest);
+                continue;
+            }
+            if let Some(removed) = self.vram_cache.remove(&oldest) {
+                self.vram_bytes = self.vram_bytes.saturating_sub(removed.vram_bytes);
+            }
+        }
+
+        // Pass 2: If still over budget, evict oldest unprotected entries including RawDemosaic
+        // so VRAM never grows unboundedly when browsing many RAW files.
         let mut attempts = self.vram_lru.len();
         while (self.vram_bytes + entry_bytes > MAX_VRAM_CACHE_BYTES
             || self.vram_cache.len() >= MAX_VRAM_TEXTURES)
@@ -1169,10 +1224,6 @@ impl WgpuRenderer {
                 self.vram_lru.push_back(oldest);
                 continue;
             }
-            if oldest.mode == DecodeMode::RawDemosaic && self.vram_lru.len() > 1 {
-                self.vram_lru.push_back(oldest);
-                continue;
-            }
             if let Some(removed) = self.vram_cache.remove(&oldest) {
                 self.vram_bytes = self.vram_bytes.saturating_sub(removed.vram_bytes);
             }
@@ -1184,13 +1235,16 @@ impl WgpuRenderer {
             self.current_texture = Some((tex.clone(), view.clone(), w, h));
         }
 
+        let mut stored_meta = meta.clone();
+        stored_meta.texture_width = w;
+        stored_meta.texture_height = h;
         self.vram_bytes += entry_bytes;
         self.vram_cache.insert(
             key.clone(),
             CachedGpuEntry {
                 texture: tex,
                 view,
-                meta: meta.clone(),
+                meta: stored_meta,
                 vram_bytes: entry_bytes,
                 width: w,
                 height: h,
@@ -1332,12 +1386,12 @@ impl WgpuRenderer {
 
     pub fn render(&mut self, p: &RenderFrameParams<'_>) -> RenderOutcome {
         let frame = match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(frame) => frame,
+            wgpu::CurrentSurfaceTexture::Success(frame)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
             wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
-                return RenderOutcome::NeedsRedraw;
+                return RenderOutcome::Ok;
             }
-            wgpu::CurrentSurfaceTexture::Outdated
-            | wgpu::CurrentSurfaceTexture::Suboptimal(_) => {
+            wgpu::CurrentSurfaceTexture::Outdated => {
                 self.surface.configure(&self.device, &self.surface_config);
                 return RenderOutcome::NeedsRedraw;
             }
@@ -1547,6 +1601,8 @@ impl WgpuRenderer {
         }
 
         // Gallery strip
+        // Gallery strip (backgrounds go in `rects`, badges go into `overlay_rects` AFTER thumbnails!)
+        let mut overlay_rects: Vec<RectInstance> = Vec::with_capacity(64);
         if p.show_gallery {
             let strip_top = (client_h_dip - GALLERY_HEIGHT_DIP).max(0.0);
             let strip_clip = DipRect::new(0.0, strip_top, client_w_dip, GALLERY_HEIGHT_DIP);
@@ -1621,14 +1677,14 @@ impl WgpuRenderer {
                 let rating_meta = p.ratings.get(path).copied().unwrap_or_default();
                 if rating_meta.pick_label == PICK_ACCEPTED {
                     let dot = DipRect::new(item.thumb_rect.right - 10.0, item.thumb_rect.top + 2.0, 8.0, 8.0);
-                    push_rect(&mut rects, dot, strip_clip, col_green, [0.0; 4], 4.0, 0.0);
+                    push_rect(&mut overlay_rects, dot, strip_clip, col_green, [0.0; 4], 4.0, 0.0);
                 } else if rating_meta.pick_label == PICK_REJECTED {
                     let dot = DipRect::new(item.thumb_rect.right - 10.0, item.thumb_rect.top + 2.0, 8.0, 8.0);
-                    push_rect(&mut rects, dot, strip_clip, col_red, [0.0; 4], 4.0, 0.0);
+                    push_rect(&mut overlay_rects, dot, strip_clip, col_red, [0.0; 4], 4.0, 0.0);
                 }
                 if rating_meta.rating > 0 {
                     let pill = DipRect::new(item.thumb_rect.left + 2.0, item.thumb_rect.bottom - 13.0, 26.0, 12.0);
-                    push_rect(&mut rects, pill, strip_clip, col_badge_bg, [0.0; 4], 3.0, 0.0);
+                    push_rect(&mut overlay_rects, pill, strip_clip, col_badge_bg, [0.0; 4], 3.0, 0.0);
                     texts.push(TextSpec {
                         text: format!("{}★", rating_meta.rating),
                         rect: pill,
@@ -1661,15 +1717,18 @@ impl WgpuRenderer {
                 p.gallery_state
                     .scrollbar_rects(p.gallery_items.len(), client_w_dip, client_h_dip)
             {
-                push_rect(&mut rects, track, strip_clip, [0.22, 0.23, 0.26, 0.6], [0.0; 4], 2.5, 0.0);
+                push_rect(&mut overlay_rects, track, strip_clip, [0.22, 0.23, 0.26, 0.6], [0.0; 4], 2.5, 0.0);
                 let thumb_col = if p.gallery_state.scrollbar_dragging || p.gallery_state.scrollbar_hovered {
                     col_accent_border
                 } else {
                     [0.50, 0.53, 0.60, 0.85]
                 };
-                push_rect(&mut rects, thumb, strip_clip, thumb_col, [0.0; 4], 2.5, 0.0);
+                push_rect(&mut overlay_rects, thumb, strip_clip, thumb_col, [0.0; 4], 2.5, 0.0);
             }
         }
+        // Everything pushed into `rects` from here onward draws ABOVE thumbnails!
+        let pre_thumb_rect_count = rects.len();
+        rects.extend(overlay_rects);
 
         // Filter badge
         if p.gallery_filter != GalleryFilter::All {
@@ -1699,8 +1758,9 @@ impl WgpuRenderer {
             });
         }
 
-        // Info HUD
+        // Info HUD (hidden while Settings modal is open so background text never bleeds through modal)
         if p.info_hud_visible
+            && !p.settings.open
             && let Some(meta) = p.current_meta
         {
             let top = if p.show_toolbar {
@@ -1716,10 +1776,10 @@ impl WgpuRenderer {
                 rows.push(("File".into(), truncate_middle(&name.to_string_lossy(), 26)));
             }
             rows.push(("Format".into(), meta.format_name.to_string()));
-            rows.push((
-                "Size".into(),
-                format!("{}×{} px", meta.natural_width, meta.natural_height),
-            ));
+            let (disp_w, disp_h) = p
+                .transform
+                .effective_dimensions(meta.natural_width, meta.natural_height);
+            rows.push(("Size".into(), format!("{disp_w}×{disp_h} px")));
             rows.push(("Color".into(), meta.color_space.clone()));
             if let Some((cur, total)) = p.anim_frame_info {
                 rows.push(("Frame".into(), format!("{}/{total}", cur + 1)));
@@ -1742,6 +1802,9 @@ impl WgpuRenderer {
             }
             if let Some(ref iso) = meta.exif_details.iso {
                 exp_parts.push(iso.as_str());
+            }
+            if let Some(ref ev) = meta.exif_details.exposure_bias {
+                exp_parts.push(ev.as_str());
             }
             if !exp_parts.is_empty() {
                 rows.push(("Exposure".into(), exp_parts.join("  ")));
@@ -2004,6 +2067,92 @@ impl WgpuRenderer {
                         texts.push(TextSpec { text: lbl.to_string(), rect: r, clip, font_size_dip: 11.5, color: txt_primary, bold: sel, center_h: true, center_v: true });
                     }
                     y += 60.0;
+                    {
+                        let row = DipRect::new(inner_x, y, inner_w, 34.0);
+                        let on = p.config.trackpad_pan;
+                        push_rect(&mut rects, row, clip, col_pill_bg, col_border, 6.0, 0.75);
+                        texts.push(TextSpec {
+                            text: "Trackpad two-finger pan (auto-detect)".to_string(),
+                            rect: DipRect::new(
+                                row.left + 12.0,
+                                row.top,
+                                row.width() - 70.0,
+                                row.height(),
+                            ),
+                            clip,
+                            font_size_dip: 12.0,
+                            color: txt_primary,
+                            bold: false,
+                            center_h: false,
+                            center_v: true,
+                        });
+                        let sw = DipRect::new(row.right - 52.0, row.top + 7.0, 40.0, 20.0);
+                        push_rect(
+                            &mut rects,
+                            sw,
+                            clip,
+                            if on { col_accent_fill } else { [0.14, 0.15, 0.17, 1.0] },
+                            if on { col_accent_border } else { col_border },
+                            10.0,
+                            1.0,
+                        );
+                        let knob_x = if on { sw.right - 17.0 } else { sw.left + 3.0 };
+                        push_rect(
+                            &mut rects,
+                            DipRect::new(knob_x, sw.top + 3.0, 14.0, 14.0),
+                            clip,
+                            if on {
+                                [1.0, 1.0, 1.0, 0.95]
+                            } else {
+                                [0.65, 0.68, 0.74, 0.9]
+                            },
+                            [0.0; 4],
+                            7.0,
+                            0.0,
+                        );
+                    }
+                    y += 44.0;
+                    texts.push(TextSpec {
+                        text: "Trackpad zoom modifier (hold + scroll; pinch always zooms)".to_string(),
+                        rect: DipRect::new(inner_x, y, inner_w, 18.0),
+                        clip,
+                        font_size_dip: 11.5,
+                        color: txt_muted,
+                        bold: false,
+                        center_h: false,
+                        center_v: true,
+                    });
+                    for (i, modifier) in [
+                        TrackpadZoomModifier::Ctrl,
+                        TrackpadZoomModifier::Alt,
+                        TrackpadZoomModifier::Shift,
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        let r = DipRect::new(inner_x + i as f32 * 100.0, y + 22.0, 92.0, 28.0);
+                        let sel = p.config.trackpad_zoom_modifier == modifier;
+                        push_rect(
+                            &mut rects,
+                            r,
+                            clip,
+                            if sel { col_accent_fill } else { col_pill_bg },
+                            if sel { col_accent_border } else { col_border },
+                            5.0,
+                            1.0,
+                        );
+                        texts.push(TextSpec {
+                            text: modifier.label().to_string(),
+                            rect: r,
+                            clip,
+                            font_size_dip: 11.5,
+                            color: txt_primary,
+                            bold: sel,
+                            center_h: true,
+                            center_v: true,
+                        });
+                    }
+                    y += 60.0;
                     texts.push(TextSpec {
                         text: "Slideshow interval".to_string(),
                         rect: DipRect::new(inner_x, y, inner_w, 18.0),
@@ -2177,9 +2326,15 @@ impl WgpuRenderer {
                                 center_v: true,
                             });
                         }
+                        let shortcut_w = if shortcut.is_empty() { 0.0 } else { 88.0 };
                         texts.push(TextSpec {
                             text: label.clone(),
-                            rect: DipRect::new(rect.left + 22.0, rect.top, rect.width() - 96.0, rect.height()),
+                            rect: DipRect::new(
+                                rect.left + 22.0,
+                                rect.top,
+                                (rect.width() - 28.0 - shortcut_w).max(40.0),
+                                rect.height(),
+                            ),
                             clip: menu.rect,
                             font_size_dip: 11.5,
                             color: if *enabled { txt_primary } else { fg },
@@ -2190,7 +2345,7 @@ impl WgpuRenderer {
                         if !shortcut.is_empty() {
                             texts.push(TextSpec {
                                 text: shortcut.clone(),
-                                rect: DipRect::new(rect.right - 90.0, rect.top, 82.0, rect.height()),
+                                rect: DipRect::new(rect.right - 88.0, rect.top, 80.0, rect.height()),
                                 clip: menu.rect,
                                 font_size_dip: 10.5,
                                 color: if *enabled { txt_muted } else { txt_dim },
@@ -2380,11 +2535,13 @@ impl WgpuRenderer {
                 pass.draw(0..6, 0..1);
             }
 
-            if let Some(ref rb) = rect_buf {
+            if let Some(ref rb) = rect_buf
+                && pre_thumb_rect_count > 0
+            {
                 pass.set_pipeline(&self.ui_rect_pipeline);
                 pass.set_bind_group(0, &self.ui_globals_bg, &[]);
                 pass.set_vertex_buffer(0, rb.slice(..));
-                pass.draw(0..6, 0..(rects.len() as u32));
+                pass.draw(0..6, 0..(pre_thumb_rect_count as u32));
             }
 
             if !thumb_draws.is_empty() {
@@ -2395,6 +2552,15 @@ impl WgpuRenderer {
                         pass.draw(0..6, 0..1);
                     }
                 }
+            }
+
+            if let Some(ref rb) = rect_buf
+                && rects.len() > pre_thumb_rect_count
+            {
+                pass.set_pipeline(&self.ui_rect_pipeline);
+                pass.set_bind_group(0, &self.ui_globals_bg, &[]);
+                pass.set_vertex_buffer(0, rb.slice(..));
+                pass.draw(0..6, (pre_thumb_rect_count as u32)..(rects.len() as u32));
             }
 
             let _ = self.text_renderer.render(&self.atlas, &self.viewport, &mut pass);

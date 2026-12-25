@@ -100,8 +100,38 @@ pub struct DecodedImage {
 }
 
 pub const STANDARD_EXTENSIONS: &[&str] = &[
-    "jpg", "jpeg", "jpe", "jfif", "png", "webp", "gif", "bmp", "tif", "tiff", "ico", "tga", "qoi",
-    "jxl", "heic", "heif", "hif", "avif", "jxr",
+    "jpg",
+    "jpeg",
+    "jpe",
+    "jfif",
+    "png",
+    "apng",
+    "webp",
+    "gif",
+    "bmp",
+    "tif",
+    "tiff",
+    "ico",
+    "cur",
+    "tga",
+    "qoi",
+    "jxl",
+    "heic",
+    "heif",
+    "hif",
+    "avif",
+    "dds",
+    "hdr",
+    "pnm",
+    "ppm",
+    "pgm",
+    "pbm",
+    "pam",
+    "ff",
+    "psd",
+    "psb",
+    #[cfg(windows)]
+    "jxr",
 ];
 
 fn is_jxl_magic(bytes: &[u8]) -> bool {
@@ -191,8 +221,9 @@ fn wic_format_label(path: &Path) -> &'static str {
 }
 
 pub const RAW_EXTENSIONS: &[&str] = &[
-    "cr2", "cr3", "crw", "nef", "nrw", "arw", "srf", "sr2", "dng", "raf", "orf", "rw2", "pef",
-    "srw", "3fr", "erf", "kdc", "dcr", "mrw", "iiq",
+    "cr2", "cr3", "crw", "nef", "nrw", "arw", "srf", "sr2", "dng", "raf", "orf", "ori", "rw2",
+    "rwl", "pef", "srw", "3fr", "fff", "erf", "kdc", "k25", "dcr", "mrw", "mdc", "iiq", "mef",
+    "mos", "x3f", "ari",
 ];
 
 pub fn is_raw_extension(path: &Path) -> bool {
@@ -618,6 +649,16 @@ fn premultiply_bgra8_in_place(bgra: &mut [u8]) {
     }
 }
 
+#[inline]
+fn tonemap_hdr_channel_to_srgb_u8(v: f32) -> u8 {
+    if !v.is_finite() || v <= 0.0 {
+        return 0;
+    }
+    // Extended Reinhard tone-mapping curve (preserves midtones while rolling off bright HDR highlights).
+    let mapped = v / (1.0 + v);
+    (srgb_apply_gamma(mapped).clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+}
+
 fn dyn_image_to_bgra(dyn_img: image::DynamicImage) -> (u32, u32, Vec<u8>, bool) {
     let (w, h) = (dyn_img.width(), dyn_img.height());
     let (bgra, has_alpha) = match dyn_img {
@@ -628,6 +669,47 @@ fn dyn_image_to_bgra(dyn_img: image::DynamicImage) -> (u32, u32, Vec<u8>, bool) 
             let mut raw = rgba.into_raw();
             let has_alpha = rgba8_to_bgra8_in_place(&mut raw);
             (raw, has_alpha)
+        }
+        image::DynamicImage::ImageRgb32F(rgb_f) => {
+            let src = rgb_f.as_raw();
+            let pixel_count = src.len() / 3;
+            let byte_len = pixel_count * 4;
+            let mut bgra = Vec::with_capacity(byte_len);
+            let out = bgra.spare_capacity_mut();
+            for (px, dst) in src.chunks_exact(3).zip(out.chunks_exact_mut(4)) {
+                dst[0].write(tonemap_hdr_channel_to_srgb_u8(px[2]));
+                dst[1].write(tonemap_hdr_channel_to_srgb_u8(px[1]));
+                dst[2].write(tonemap_hdr_channel_to_srgb_u8(px[0]));
+                dst[3].write(255);
+            }
+            // SAFETY: every element in `out[..byte_len]` was written above.
+            unsafe {
+                bgra.set_len(byte_len);
+            }
+            (bgra, false)
+        }
+        image::DynamicImage::ImageRgba32F(rgba_f) => {
+            let src = rgba_f.as_raw();
+            let pixel_count = src.len() / 4;
+            let byte_len = pixel_count * 4;
+            let mut bgra = Vec::with_capacity(byte_len);
+            let out = bgra.spare_capacity_mut();
+            let mut has_alpha = false;
+            for (px, dst) in src.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
+                let a = (px[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                if a != 255 {
+                    has_alpha = true;
+                }
+                dst[0].write(tonemap_hdr_channel_to_srgb_u8(px[2]));
+                dst[1].write(tonemap_hdr_channel_to_srgb_u8(px[1]));
+                dst[2].write(tonemap_hdr_channel_to_srgb_u8(px[0]));
+                dst[3].write(a);
+            }
+            // SAFETY: every element in `out[..byte_len]` was written above.
+            unsafe {
+                bgra.set_len(byte_len);
+            }
+            (bgra, has_alpha)
         }
         other => {
             let mut raw = other.into_rgba8().into_raw();
@@ -647,16 +729,50 @@ fn downscale_bgra_if_oversized(width: u32, height: u32, bgra: Vec<u8>) -> (u32, 
     let new_w = ((width as f64 * scale).floor() as u32).clamp(1, MAX_GPU_TEXTURE_DIM);
     let new_h = ((height as f64 * scale).floor() as u32).clamp(1, MAX_GPU_TEXTURE_DIM);
 
-    let mut out = vec![0u8; (new_w as usize) * (new_h as usize) * 4];
-    for dy in 0..new_h {
-        let sy = ((dy as u64 * height as u64) / new_h as u64) as usize;
-        let src_row = sy * (width as usize) * 4;
-        let dst_row = (dy as usize) * (new_w as usize) * 4;
-        for dx in 0..new_w {
-            let sx = ((dx as u64 * width as u64) / new_w as u64) as usize;
-            let s = src_row + sx * 4;
-            let d = dst_row + (dx as usize) * 4;
-            out[d..d + 4].copy_from_slice(&bgra[s..s + 4]);
+    let sw = width as usize;
+    let sh = height as usize;
+    let nw = new_w as usize;
+    let nh = new_h as usize;
+    if bgra.len() < sw.saturating_mul(sh).saturating_mul(4) {
+        return (new_w, new_h, vec![0u8; nw * nh * 4]);
+    }
+
+    let mut out = vec![0u8; nw * nh * 4];
+    for dy in 0..nh {
+        let y0 = (dy * sh) / nh;
+        let y1 = (((dy + 1) * sh) / nh).max(y0 + 1).min(sh);
+        let step_y = ((y1 - y0) / 4).max(1);
+        for dx in 0..nw {
+            let x0 = (dx * sw) / nw;
+            let x1 = (((dx + 1) * sw) / nw).max(x0 + 1).min(sw);
+            let step_x = ((x1 - x0) / 4).max(1);
+            let mut sb = 0u64;
+            let mut sg = 0u64;
+            let mut sr = 0u64;
+            let mut sa = 0u64;
+            let mut cnt = 0u64;
+            let mut sy = y0;
+            while sy < y1 {
+                let row = sy * sw * 4;
+                let mut sx = x0;
+                while sx < x1 {
+                    let s = row + sx * 4;
+                    sb += u64::from(bgra[s]);
+                    sg += u64::from(bgra[s + 1]);
+                    sr += u64::from(bgra[s + 2]);
+                    sa += u64::from(bgra[s + 3]);
+                    cnt += 1;
+                    sx += step_x;
+                }
+                sy += step_y;
+            }
+            let d = (dy * nw + dx) * 4;
+            if cnt > 0 {
+                out[d] = (sb / cnt) as u8;
+                out[d + 1] = (sg / cnt) as u8;
+                out[d + 2] = (sr / cnt) as u8;
+                out[d + 3] = (sa / cnt) as u8;
+            }
         }
     }
     (new_w, new_h, out)
@@ -1445,7 +1561,14 @@ fn decode_jxl_bytes(bytes: &[u8]) -> Result<JxlDecoded, String> {
     let exif = match image.aux_boxes().first_exif() {
         Ok(AuxBoxData::Data(raw_exif)) => {
             let off = raw_exif.tiff_header_offset() as usize;
-            parse_exif_from_raw_tiff(&raw_exif.payload()[off..])
+            if off < raw_exif.payload().len() {
+                parse_exif_from_raw_tiff(&raw_exif.payload()[off..])
+            } else {
+                ExifSummary {
+                    orientation: 1,
+                    ..Default::default()
+                }
+            }
         }
         _ => ExifSummary {
             orientation: 1,
@@ -1470,8 +1593,13 @@ fn decode_jxl_bytes(bytes: &[u8]) -> Result<JxlDecoded, String> {
     let width = stream.width();
     let height = stream.height();
     let channels = stream.channels() as usize;
-    let pixel_count = (width as usize) * (height as usize);
-    let mut raw = vec![0u8; pixel_count * channels];
+    let pixel_count = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| "JXL image dimensions overflow".to_string())?;
+    let raw_len = pixel_count
+        .checked_mul(channels)
+        .ok_or_else(|| "JXL pixel buffer overflow".to_string())?;
+    let mut raw = vec![0u8; raw_len];
     stream.write_to_buffer(&mut raw);
 
     let (bgra_straight, has_alpha) = match channels {
@@ -1531,8 +1659,48 @@ fn format_label(fmt: image::ImageFormat) -> &'static str {
         image::ImageFormat::Ico => "ICO",
         image::ImageFormat::Tga => "TGA",
         image::ImageFormat::Qoi => "QOI",
+        image::ImageFormat::Dds => "DDS",
+        image::ImageFormat::Hdr => "HDR",
+        image::ImageFormat::Pnm => "PNM",
+        image::ImageFormat::Farbfeld => "Farbfeld",
         _ => "Image",
     }
+}
+
+fn is_cur_magic(bytes: &[u8]) -> bool {
+    bytes.len() >= 6
+        && bytes[0] == 0
+        && bytes[1] == 0
+        && bytes[2] == 2
+        && bytes[3] == 0
+        && u16::from_le_bytes([bytes[4], bytes[5]]) > 0
+}
+
+fn is_psd_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("psd") || e.eq_ignore_ascii_case("psb"))
+}
+
+fn is_cur_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("cur"))
+}
+
+fn decode_cur_bytes(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>, bool), String> {
+    if !is_cur_magic(bytes) {
+        return Err("Invalid CUR cursor header".to_string());
+    }
+    // Windows CUR containers are identical to ICO except bytes[2..4] == 2 (cursor) instead of 1 (icon).
+    let mut patched = bytes.to_vec();
+    patched[2] = 1;
+    patched[3] = 0;
+    let decoder = image::codecs::ico::IcoDecoder::new(Cursor::new(&patched))
+        .map_err(|e| format!("CUR decode failed: {e}"))?;
+    let dyn_img =
+        image::DynamicImage::from_decoder(decoder).map_err(|e| format!("CUR decode failed: {e}"))?;
+    Ok(dyn_image_to_bgra(dyn_img))
 }
 
 fn format_file_mtime(path: &Path) -> Option<String> {
@@ -1664,7 +1832,30 @@ pub fn decode_file_with_mode(path: &Path, mode: DecodeMode) -> Result<DecodedIma
     Ok(decoded)
 }
 
-/// Checks quickly whether a file header represents a potentially animated GIF or WebP.
+fn png_has_actl_chunk(bytes: &[u8]) -> bool {
+    if bytes.len() < 8 || &bytes[0..8] != b"\x89PNG\r\n\x1a\n" {
+        return false;
+    }
+    let mut pos = 8usize;
+    while pos + 12 <= bytes.len() {
+        let len = u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
+            as usize;
+        let ctype = &bytes[pos + 4..pos + 8];
+        if ctype == b"acTL" {
+            return true;
+        }
+        if ctype == b"IDAT" || ctype == b"IEND" {
+            return false;
+        }
+        let Some(next) = pos.checked_add(12).and_then(|v| v.checked_add(len)) else {
+            return false;
+        };
+        pos = next;
+    }
+    false
+}
+
+/// Checks quickly whether a file header represents a potentially animated GIF, WebP, APNG, or JXL.
 pub fn might_be_animated(path: &Path, header: &[u8]) -> bool {
     let ext = path
         .extension()
@@ -1674,10 +1865,20 @@ pub fn might_be_animated(path: &Path, header: &[u8]) -> bool {
     if ext == "gif" || header.starts_with(b"GIF89a") || header.starts_with(b"GIF87a") {
         return true;
     }
-    (ext == "webp" || (header.len() >= 12 && &header[0..4] == b"RIFF" && &header[8..12] == b"WEBP"))
+    if (ext == "webp"
+        || (header.len() >= 12 && &header[0..4] == b"RIFF" && &header[8..12] == b"WEBP"))
         && header.len() >= 21
         && &header[12..16] == b"VP8X"
         && (header[20] & 0x02) != 0
+    {
+        return true;
+    }
+    if (ext == "png" || ext == "apng" || header.starts_with(b"\x89PNG\r\n\x1a\n"))
+        && png_has_actl_chunk(header)
+    {
+        return true;
+    }
+    ext == "jxl" || is_jxl_magic(header)
 }
 
 fn collect_animation_frames<I>(path: &Path, iter: I) -> Option<DecodedAnimation>
@@ -1728,7 +1929,90 @@ where
     })
 }
 
-/// Decodes multi-frame GIF or animated WebP on a background thread (returns `None` for stills).
+fn decode_jxl_animation(path: &Path, bytes: &[u8]) -> Option<DecodedAnimation> {
+    const MAX_ANIM_RAM_BYTES: usize = 256 * 1024 * 1024;
+    let mut image = JxlImage::builder().read(Cursor::new(bytes)).ok()?;
+    let (tps_num, tps_den) = {
+        let anim = image.image_header().metadata.animation.as_ref()?;
+        (anim.tps_numerator, anim.tps_denominator)
+    };
+    let num_frames = image.num_loaded_keyframes();
+    if num_frames <= 1 || tps_num == 0 {
+        return None;
+    }
+    image.request_color_encoding(EnumColourEncoding::srgb(RenderingIntent::Perceptual));
+    let rendered_icc = image.rendered_icc();
+    let icc_to_apply = (!rendered_icc.is_empty() && !is_standard_srgb_icc(&rendered_icc))
+        .then_some(rendered_icc);
+
+    let mut frames = Vec::with_capacity(num_frames);
+    let mut total_bytes = 0usize;
+    let mut anim_w = 0u32;
+    let mut anim_h = 0u32;
+
+    for idx in 0..num_frames {
+        let Ok(render) = image.render_frame(idx) else {
+            break;
+        };
+        let dur_ticks = u64::from(render.duration());
+        let raw_ms = if dur_ticks == 0 {
+            100u32
+        } else {
+            ((dur_ticks * 1000 * u64::from(tps_den)) / u64::from(tps_num)).clamp(16, 60_000) as u32
+        };
+
+        let mut stream = render.stream();
+        let w = stream.width();
+        let h = stream.height();
+        let channels = stream.channels() as usize;
+        let Some(pixel_count) = (w as usize).checked_mul(h as usize) else {
+            break;
+        };
+        let Some(raw_len) = pixel_count.checked_mul(channels) else {
+            break;
+        };
+        let mut raw = vec![0u8; raw_len];
+        stream.write_to_buffer(&mut raw);
+        let (mut bgra, has_alpha) = match channels {
+            1 => (luma8_to_bgrx8(&raw), false),
+            2 => lumaa8_to_bgra8(&raw),
+            3 => (rgb8_to_bgrx8(&raw), false),
+            4 => {
+                let ha = rgba8_to_bgra8_in_place(&mut raw);
+                (raw, ha)
+            }
+            _ => continue,
+        };
+        if let Some(ref icc_bytes) = icc_to_apply {
+            apply_icc_to_bgra8_in_place(&mut bgra, icc_bytes);
+        }
+        if has_alpha {
+            premultiply_bgra8_in_place(&mut bgra);
+        }
+        let (tw, th, bgra) = downscale_bgra_if_oversized(w, h, bgra);
+        if total_bytes + bgra.len() > MAX_ANIM_RAM_BYTES && !frames.is_empty() {
+            break;
+        }
+        anim_w = tw;
+        anim_h = th;
+        total_bytes += bgra.len();
+        frames.push(AnimFrame {
+            bgra,
+            delay_ms: raw_ms,
+            has_alpha,
+        });
+    }
+
+    (frames.len() > 1).then(|| DecodedAnimation {
+        path: path.to_path_buf(),
+        width: anim_w,
+        height: anim_h,
+        frames,
+    })
+}
+
+/// Decodes multi-frame GIF, animated WebP, APNG, or animated JPEG XL on a background thread
+/// (returns `None` for still images).
 pub fn decode_animation(path: &Path) -> Option<DecodedAnimation> {
     let bytes = fs::read(path).ok()?;
     if !might_be_animated(path, &bytes) {
@@ -1743,6 +2027,15 @@ pub fn decode_animation(path: &Path) -> Option<DecodedAnimation> {
             return None;
         }
         collect_animation_frames(path, dec.into_frames())
+    } else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") && png_has_actl_chunk(&bytes) {
+        let dec = image::codecs::png::PngDecoder::new(Cursor::new(&bytes)).ok()?;
+        if !dec.is_apng().unwrap_or(false) {
+            return None;
+        }
+        let apng = dec.apng().ok()?;
+        collect_animation_frames(path, apng.into_frames())
+    } else if is_jxl_magic(&bytes) {
+        decode_jxl_animation(path, &bytes)
     } else {
         None
     }
@@ -1780,8 +2073,8 @@ pub fn decode_for_thumbnail_fallback(path: &Path, max_dim: u32) -> Option<(u32, 
                 avif.height,
                 avif.bgra_straight,
                 avif.has_alpha,
-                None,
-                ViewTransform::IDENTITY,
+                avif.icc_profile,
+                avif.orientation,
             )
         } else if is_heic_extension(path) || is_heic_magic(&bytes) {
             let heic = decode_heic_bytes(&bytes).ok()?;
@@ -1793,6 +2086,24 @@ pub fn decode_for_thumbnail_fallback(path: &Path, max_dim: u32) -> Option<(u32, 
                 heic.icc,
                 ViewTransform::IDENTITY,
             )
+        } else if is_psd_extension(path) || crate::core::psd::is_psd_magic(&bytes) {
+            let psd = crate::core::psd::decode_psd_bytes(&bytes).ok()?;
+            let orient = psd
+                .exif_tiff
+                .as_deref()
+                .map(parse_exif_from_raw_tiff)
+                .map_or(ViewTransform::IDENTITY, |e| ViewTransform::from_exif(e.orientation));
+            (
+                psd.width,
+                psd.height,
+                psd.bgra_straight,
+                psd.has_alpha,
+                psd.icc_profile,
+                orient,
+            )
+        } else if is_cur_extension(path) || is_cur_magic(&bytes) {
+            let (w, h, bgra_straight, has_alpha) = decode_cur_bytes(&bytes).ok()?;
+            (w, h, bgra_straight, has_alpha, None, ViewTransform::IDENTITY)
         } else if is_jpeg_magic(&bytes) {
             let exif_summary = parse_exif_from_container(&bytes);
             let (w, h, bgra_straight, icc) = decode_jpeg_direct_bgra(&bytes).ok()?;
@@ -1845,20 +2156,26 @@ fn is_jpeg_magic(bytes: &[u8]) -> bool {
 
 /// Direct SIMD `zune-jpeg` -> BGRA8 fast path: decodes YCbCr straight into BGRA8
 /// with zero intermediate RGB8 buffer and zero R<->B swizzle pass!
+/// Falls back cleanly to `image`'s decoder for CMYK/YCCK JPEGs that don't support BGRA output.
 fn decode_jpeg_direct_bgra(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>, Option<Vec<u8>>), String> {
     let opts = ZuneOptions::default().jpeg_set_out_colorspace(ZuneColorSpace::BGRA);
     let mut decoder = JpegDecoder::new_with_options(ZCursor::new(bytes), opts);
-    decoder
-        .decode_headers()
-        .map_err(|e| format!("JPEG header decode failed: {e:?}"))?;
-    let icc = decoder.icc_profile();
-    let info = decoder
-        .info()
-        .ok_or_else(|| "JPEG missing header info".to_string())?;
-    let bgra = decoder
-        .decode()
-        .map_err(|e| format!("JPEG decode failed: {e:?}"))?;
-    Ok((u32::from(info.width), u32::from(info.height), bgra, icc))
+    if decoder.decode_headers().is_ok() {
+        let icc = decoder.icc_profile();
+        if let Some(info) = decoder.info()
+            && let Ok(bgra) = decoder.decode()
+        {
+            return Ok((u32::from(info.width), u32::from(info.height), bgra, icc));
+        }
+    }
+    // Fallback for CMYK/YCCK or unusual JPEGs via `image` crate.
+    let mut img_dec = image::codecs::jpeg::JpegDecoder::new(Cursor::new(bytes))
+        .map_err(|e| format!("JPEG decode failed: {e}"))?;
+    let icc = img_dec.icc_profile().ok().flatten();
+    let dyn_img = image::DynamicImage::from_decoder(img_dec)
+        .map_err(|e| format!("JPEG decode failed: {e}"))?;
+    let (w, h, bgra, _) = dyn_image_to_bgra(dyn_img);
+    Ok((w, h, bgra, icc))
 }
 
 pub fn decode_bytes(
@@ -1898,15 +2215,20 @@ pub fn decode_bytes(
         )
     } else if is_avif_extension(path) || is_avif_magic(bytes) {
         let avif = crate::core::avif::decode_avif_bytes(bytes)?;
+        let color_space = if let Some(ref icc_bytes) = avif.icc_profile {
+            friendly_icc_label(icc_bytes)
+        } else {
+            "sRGB".to_string()
+        };
         (
             avif.width,
             avif.height,
             avif.bgra_straight,
             avif.has_alpha,
-            None,
-            "sRGB".to_string(),
+            avif.icc_profile,
+            color_space,
             "AVIF",
-            ViewTransform::IDENTITY,
+            avif.orientation,
             None,
             ExifDetails::default(),
         )
@@ -1930,6 +2252,49 @@ pub fn decode_bytes(
             ViewTransform::IDENTITY,
             heic.exif.date_taken,
             heic.exif.details,
+        )
+    } else if is_psd_extension(path) || crate::core::psd::is_psd_magic(bytes) {
+        let psd = crate::core::psd::decode_psd_bytes(bytes)?;
+        let exif_summary = psd
+            .exif_tiff
+            .as_deref()
+            .map(parse_exif_from_raw_tiff)
+            .unwrap_or(ExifSummary {
+                orientation: 1,
+                ..Default::default()
+            });
+        let color_space = if let Some(ref icc_bytes) = psd.icc_profile {
+            friendly_icc_label(icc_bytes)
+        } else {
+            exif_summary
+                .exif_color_space
+                .unwrap_or_else(|| "sRGB".to_string())
+        };
+        (
+            psd.width,
+            psd.height,
+            psd.bgra_straight,
+            psd.has_alpha,
+            psd.icc_profile,
+            color_space,
+            "PSD",
+            ViewTransform::from_exif(exif_summary.orientation),
+            exif_summary.date_taken,
+            exif_summary.details,
+        )
+    } else if is_cur_extension(path) || is_cur_magic(bytes) {
+        let (w, h, bgra_straight, has_alpha) = decode_cur_bytes(bytes)?;
+        (
+            w,
+            h,
+            bgra_straight,
+            has_alpha,
+            None,
+            "sRGB".to_string(),
+            "CUR",
+            ViewTransform::IDENTITY,
+            None,
+            ExifDetails::default(),
         )
     } else if is_jpeg_magic(bytes) {
         let exif_summary = parse_exif_from_container(bytes);
@@ -2475,5 +2840,68 @@ mod tests {
         assert!(decode_bytes(bad_avif, bad_avif.len() as u64, Path::new("bad.avif")).is_err());
         let bad_heic = b"\x00\x00\x00\x10ftypheic\x00\x00\x00\x00";
         assert!(decode_bytes(bad_heic, bad_heic.len() as u64, Path::new("bad.heic")).is_err());
+    }
+
+    #[test]
+    fn decodes_pnm_hdr_farbfeld_cur_and_psd_formats() {
+        // 1. PNM (binary P6 PPM)
+        let ppm = b"P6\n2 1\n255\n\xC8\x64\x32\x0A\x14\x1E";
+        let dec_ppm = decode_bytes(ppm, ppm.len() as u64, Path::new("sample.ppm"))
+            .expect("PPM should decode");
+        assert_eq!(dec_ppm.meta.format_name, "PNM");
+        assert_eq!((dec_ppm.meta.natural_width, dec_ppm.meta.natural_height), (2, 1));
+        assert_eq!(&dec_ppm.bgra[0..4], &[0x32, 0x64, 0xC8, 255]);
+
+        // 2. Radiance HDR with Reinhard tone-mapping (high linear radiance stays smooth, not wrapped)
+        let mut hdr_bytes = Vec::new();
+        {
+            let enc = image::codecs::hdr::HdrEncoder::new(&mut hdr_bytes);
+            enc.encode(
+                &[
+                    image::Rgb([0.0f32, 0.5, 1.0]),
+                    image::Rgb([10.0f32, 10.0, 10.0]),
+                ],
+                2,
+                1,
+            )
+            .unwrap();
+        }
+        let dec_hdr = decode_bytes(&hdr_bytes, hdr_bytes.len() as u64, Path::new("env.hdr"))
+            .expect("HDR should decode");
+        assert_eq!(dec_hdr.meta.format_name, "HDR");
+        assert_eq!((dec_hdr.meta.natural_width, dec_hdr.meta.natural_height), (2, 1));
+        // Second bright pixel (10.0 linear -> 10/11 = 0.909 -> sRGB ~244) must be bright & valid
+        assert!(dec_hdr.bgra[4] > 230 && dec_hdr.bgra[5] > 230 && dec_hdr.bgra[6] > 230);
+
+        // 3. Farbfeld (.ff — natively 16-bit RGBA)
+        let mut ff_bytes = Vec::new();
+        let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([40, 180, 220, 255]));
+        image::DynamicImage::ImageRgba16(image::DynamicImage::ImageRgba8(img.clone()).to_rgba16())
+            .write_to(&mut Cursor::new(&mut ff_bytes), image::ImageFormat::Farbfeld)
+            .unwrap();
+        let dec_ff = decode_bytes(&ff_bytes, ff_bytes.len() as u64, Path::new("sample.ff"))
+            .expect("Farbfeld should decode");
+        assert_eq!(dec_ff.meta.format_name, "Farbfeld");
+        assert_eq!(&dec_ff.bgra[0..4], &[220, 180, 40, 255]);
+
+        // 4. Windows CUR (ICO container with type = 2)
+        let mut cur_bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut Cursor::new(&mut cur_bytes), image::ImageFormat::Ico)
+            .unwrap();
+        cur_bytes[2] = 2;
+        cur_bytes[3] = 0;
+        let dec_cur = decode_bytes(&cur_bytes, cur_bytes.len() as u64, Path::new("arrow.cur"))
+            .expect("CUR should decode");
+        assert_eq!(dec_cur.meta.format_name, "CUR");
+        assert_eq!((dec_cur.meta.natural_width, dec_cur.meta.natural_height), (2, 2));
+
+        // 5. Supported extensions include new formats & RAW additions
+        for ext in [
+            "a.psd", "a.psb", "a.dds", "a.hdr", "a.ppm", "a.pgm", "a.pbm", "a.pam", "a.pnm",
+            "a.ff", "a.cur", "a.apng", "a.rwl", "a.fff", "a.mef", "a.mos", "a.x3f",
+        ] {
+            assert!(is_supported_extension(Path::new(ext)), "expected {ext} to be supported");
+        }
     }
 }

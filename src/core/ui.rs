@@ -1,6 +1,7 @@
 use crate::core::canvas::ViewTransform;
 use crate::core::config::{
-    Action, AppConfig, DoubleClickAction, FileManagerPreference, TitlebarField, WheelBehavior,
+    Action, AppConfig, DoubleClickAction, FileManagerPreference, TitlebarField,
+    TrackpadZoomModifier, WheelBehavior,
 };
 use crate::core::decode::ImageMeta;
 use crate::core::metadata::ImageRatingMeta;
@@ -58,7 +59,12 @@ pub enum GalleryDragState {
 pub fn is_anim_candidate(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("gif") || e.eq_ignore_ascii_case("webp"))
+        .is_some_and(|e| {
+            matches!(
+                e.to_ascii_lowercase().as_str(),
+                "gif" | "webp" | "png" | "apng" | "jxl"
+            )
+        })
 }
 
 pub fn find_sidecar_if_exists(path: &Path) -> Option<PathBuf> {
@@ -643,6 +649,18 @@ pub fn settings_tooltip(hit: &SettingsHit) -> Option<&'static str> {
         SettingsHit::SetWheelBehavior(WheelBehavior::Navigate) => {
             Some("Scroll wheel steps Prev/Next (Ctrl+Wheel always zooms)")
         }
+        SettingsHit::ToggleTrackpadPan => {
+            Some("Pan the image with two-finger trackpad scroll (mouse wheel unchanged)")
+        }
+        SettingsHit::SetTrackpadZoomModifier(TrackpadZoomModifier::Ctrl) => {
+            Some("Hold Ctrl while scrolling on trackpad to zoom (pinch always zooms)")
+        }
+        SettingsHit::SetTrackpadZoomModifier(TrackpadZoomModifier::Alt) => {
+            Some("Hold Alt while scrolling on trackpad to zoom (pinch always zooms)")
+        }
+        SettingsHit::SetTrackpadZoomModifier(TrackpadZoomModifier::Shift) => {
+            Some("Hold Shift while scrolling on trackpad to zoom (pinch always zooms)")
+        }
         SettingsHit::SetSlideshowInterval(_) => {
             Some("Interval between slideshow images (press S to start/stop)")
         }
@@ -781,6 +799,8 @@ pub enum SettingsHit {
     ToggleAutoAdvance,
     SetDoubleClick(DoubleClickAction),
     SetWheelBehavior(WheelBehavior),
+    ToggleTrackpadPan,
+    SetTrackpadZoomModifier(TrackpadZoomModifier),
     SetSlideshowInterval(u32),
     #[cfg_attr(not(windows), allow(dead_code))]
     SetFileManager(FileManagerPreference),
@@ -905,6 +925,26 @@ pub fn compute_settings_layout(
                 hits.push(SettingsHitBox {
                     rect: DipRect::new(inner_x + (i as f32) * (wh_w + 8.0), y + 22.0, wh_w, 28.0),
                     hit: SettingsHit::SetWheelBehavior(mode),
+                });
+            }
+            y += 60.0;
+            hits.push(SettingsHitBox {
+                rect: DipRect::new(inner_x, y, inner_w, 34.0),
+                hit: SettingsHit::ToggleTrackpadPan,
+            });
+            y += 44.0;
+            let mod_w = 92.0;
+            for (i, modifier) in [
+                TrackpadZoomModifier::Ctrl,
+                TrackpadZoomModifier::Alt,
+                TrackpadZoomModifier::Shift,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                hits.push(SettingsHitBox {
+                    rect: DipRect::new(inner_x + (i as f32) * (mod_w + 8.0), y + 22.0, mod_w, 28.0),
+                    hit: SettingsHit::SetTrackpadZoomModifier(modifier),
                 });
             }
             y += 60.0;
@@ -1049,6 +1089,73 @@ pub fn hit_test_settings(layout: &SettingsLayout, x_dip: f32, y_dip: f32) -> Opt
     None
 }
 
+/// Classifies Win32 `WM_MOUSEWHEEL` / `WM_MOUSEHWHEEL` events as coming from a laptop
+/// trackpad vs. a physical mouse wheel by correlating Raw Input events (`RIM_TYPEHID`
+/// Precision Touchpad reports and `RIM_TYPEMOUSE` wheel packets), kinetic inertia
+/// coasting, and sub-`WHEEL_DELTA` increments.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, Default)]
+pub struct TrackpadScrollDetector {
+    last_physical_mouse_wheel: Option<Instant>,
+    last_touchpad_hid: Option<Instant>,
+    last_touchpad_wheel: Option<Instant>,
+    active_touchpad_scroll: bool,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl TrackpadScrollDetector {
+    const MOUSE_WINDOW: Duration = Duration::from_millis(80);
+    const TOUCHPAD_HID_WINDOW: Duration = Duration::from_millis(250);
+    const TOUCHPAD_INERTIA_WINDOW: Duration = Duration::from_millis(450);
+
+    pub fn on_physical_mouse_wheel(&mut self, now: Instant) {
+        self.last_physical_mouse_wheel = Some(now);
+        self.active_touchpad_scroll = false;
+    }
+
+    pub fn on_touchpad_hid(&mut self, now: Instant) {
+        self.last_touchpad_hid = Some(now);
+    }
+
+    /// Returns `true` if the wheel message should be treated as a trackpad scroll.
+    pub fn classify_wheel(&mut self, now: Instant, raw_z_delta: i16, is_horizontal: bool) -> bool {
+        if let Some(mouse_ts) = self.last_physical_mouse_wheel
+            && now.saturating_duration_since(mouse_ts) <= Self::MOUSE_WINDOW
+        {
+            let hid_is_newer = self.last_touchpad_hid.is_some_and(|hid_ts| hid_ts > mouse_ts);
+            if !hid_is_newer {
+                self.active_touchpad_scroll = false;
+                return false;
+            }
+        }
+
+        if let Some(hid_ts) = self.last_touchpad_hid
+            && now.saturating_duration_since(hid_ts) <= Self::TOUCHPAD_HID_WINDOW
+        {
+            self.active_touchpad_scroll = true;
+            self.last_touchpad_wheel = Some(now);
+            return true;
+        }
+
+        if self.active_touchpad_scroll
+            && let Some(tp_ts) = self.last_touchpad_wheel
+            && now.saturating_duration_since(tp_ts) <= Self::TOUCHPAD_INERTIA_WINDOW
+        {
+            self.last_touchpad_wheel = Some(now);
+            return true;
+        }
+
+        if (raw_z_delta != 0 && (raw_z_delta % 120) != 0) || is_horizontal {
+            self.active_touchpad_scroll = true;
+            self.last_touchpad_wheel = Some(now);
+            return true;
+        }
+
+        self.active_touchpad_scroll = false;
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1133,5 +1240,83 @@ mod tests {
                 .iter()
                 .any(|hb| hb.hit == SettingsHit::ToggleGalleryOverflow)
         );
+    }
+
+    #[test]
+    fn general_settings_includes_trackpad_controls_without_overlap() {
+        let cfg = AppConfig::default();
+        let st = SettingsState {
+            open: true,
+            tab: SettingsTab::General,
+            ..Default::default()
+        };
+        let layout = compute_settings_layout(1280.0, 800.0, &st, &cfg);
+        assert!(
+            layout
+                .hits
+                .iter()
+                .any(|hb| hb.hit == SettingsHit::ToggleTrackpadPan)
+        );
+        for modifier in [
+            TrackpadZoomModifier::Ctrl,
+            TrackpadZoomModifier::Alt,
+            TrackpadZoomModifier::Shift,
+        ] {
+            assert!(
+                layout
+                    .hits
+                    .iter()
+                    .any(|hb| hb.hit == SettingsHit::SetTrackpadZoomModifier(modifier))
+            );
+        }
+
+        // Verify no two hitboxes overlap.
+        for (i, a) in layout.hits.iter().enumerate() {
+            for b in &layout.hits[i + 1..] {
+                let overlap_x = a.rect.left < b.rect.right && a.rect.right > b.rect.left;
+                let overlap_y = a.rect.top < b.rect.bottom && a.rect.bottom > b.rect.top;
+                assert!(
+                    !(overlap_x && overlap_y),
+                    "settings hitboxes overlap: {:?} ({:?}) vs {:?} ({:?})",
+                    a.hit,
+                    a.rect,
+                    b.hit,
+                    b.rect
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn trackpad_scroll_detector_classifies_all_scenarios() {
+        let t0 = Instant::now();
+
+        // 1. Standard notched mouse (+/-120)
+        let mut det = TrackpadScrollDetector::default();
+        assert!(!det.classify_wheel(t0, 120, false));
+        assert!(!det.classify_wheel(t0 + Duration::from_millis(10), -120, false));
+
+        // 2. High-res physical mouse (sub-120 delta with physical mouse Raw Input)
+        let mut det = TrackpadScrollDetector::default();
+        det.on_physical_mouse_wheel(t0);
+        assert!(!det.classify_wheel(t0 + Duration::from_millis(5), 30, false));
+
+        // 3. Precision Touchpad active scroll (HID report before wheel event)
+        let mut det = TrackpadScrollDetector::default();
+        det.on_touchpad_hid(t0);
+        assert!(det.classify_wheel(t0 + Duration::from_millis(10), 120, false));
+
+        // 4. Precision Touchpad inertia coasting 300ms after HID stops
+        assert!(det.classify_wheel(t0 + Duration::from_millis(300), 120, false));
+
+        // 5. Immediate switch from touchpad to physical mouse
+        let t_mouse = t0 + Duration::from_millis(320);
+        det.on_physical_mouse_wheel(t_mouse);
+        assert!(!det.classify_wheel(t_mouse + Duration::from_millis(5), 120, false));
+
+        // 6. Legacy non-PTP smooth touchpad (sub-120 without physical mouse event)
+        let mut det = TrackpadScrollDetector::default();
+        assert!(det.classify_wheel(t0, 24, false));
+        assert!(det.classify_wheel(t0 + Duration::from_millis(100), 120, false));
     }
 }

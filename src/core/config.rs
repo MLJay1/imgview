@@ -212,6 +212,24 @@ pub enum WheelBehavior {
     Navigate,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum TrackpadZoomModifier {
+    #[default]
+    Ctrl,
+    Alt,
+    Shift,
+}
+
+impl TrackpadZoomModifier {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ctrl => "Ctrl",
+            Self::Alt => "Alt",
+            Self::Shift => "Shift",
+        }
+    }
+}
+
 pub fn default_rustyfiles_path() -> String {
     #[cfg(windows)]
     {
@@ -245,6 +263,8 @@ pub struct AppConfig {
     pub auto_advance_on_rate: bool,
     pub double_click_action: DoubleClickAction,
     pub wheel_behavior: WheelBehavior,
+    pub trackpad_pan: bool,
+    pub trackpad_zoom_modifier: TrackpadZoomModifier,
     pub slideshow_interval_ms: u32,
     pub window_x: Option<i32>,
     pub window_y: Option<i32>,
@@ -273,6 +293,8 @@ impl Default for AppConfig {
             auto_advance_on_rate: false,
             double_click_action: DoubleClickAction::ToggleFullscreen,
             wheel_behavior: WheelBehavior::Zoom,
+            trackpad_pan: true,
+            trackpad_zoom_modifier: TrackpadZoomModifier::Ctrl,
             slideshow_interval_ms: 3000,
             window_x: None,
             window_y: None,
@@ -521,6 +543,12 @@ impl AppConfig {
         load_field(map, "auto_advance_on_rate", &mut cfg.auto_advance_on_rate);
         load_field(map, "double_click_action", &mut cfg.double_click_action);
         load_field(map, "wheel_behavior", &mut cfg.wheel_behavior);
+        load_field(map, "trackpad_pan", &mut cfg.trackpad_pan);
+        load_field(
+            map,
+            "trackpad_zoom_modifier",
+            &mut cfg.trackpad_zoom_modifier,
+        );
         load_field(map, "slideshow_interval_ms", &mut cfg.slideshow_interval_ms);
         load_field(map, "window_x", &mut cfg.window_x);
         load_field(map, "window_y", &mut cfg.window_y);
@@ -744,5 +772,27 @@ mod tests {
         assert_eq!(reloaded.keybinds[&Action::ToggleFullscreen], KeyChord::new("F11"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trackpad_config_defaults_round_trip_and_resilient_fallback() {
+        let defaults = AppConfig::default();
+        assert!(defaults.trackpad_pan);
+        assert_eq!(defaults.trackpad_zoom_modifier, TrackpadZoomModifier::Ctrl);
+
+        let mut custom = defaults.clone();
+        custom.trackpad_pan = false;
+        custom.trackpad_zoom_modifier = TrackpadZoomModifier::Shift;
+        let json = serde_json::to_string_pretty(&custom).unwrap();
+        let parsed = AppConfig::parse_resilient(&json).unwrap();
+        assert!(!parsed.trackpad_pan);
+        assert_eq!(parsed.trackpad_zoom_modifier, TrackpadZoomModifier::Shift);
+
+        let fallback = AppConfig::parse_resilient(
+            r#"{"trackpad_pan": false, "trackpad_zoom_modifier": "UnknownMod"}"#,
+        )
+        .unwrap();
+        assert!(!fallback.trackpad_pan);
+        assert_eq!(fallback.trackpad_zoom_modifier, TrackpadZoomModifier::Ctrl);
     }
 }

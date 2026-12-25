@@ -1,4 +1,5 @@
 use crate::core::config::{Action, AppConfig};
+use crate::core::decode::{RAW_EXTENSIONS, STANDARD_EXTENSIONS};
 pub use crate::core::ui::{ContextMenuFlags, DipRect, MenuCommand};
 use std::path::PathBuf;
 
@@ -239,19 +240,15 @@ pub fn build_hamburger_menu(
 }
 
 pub fn open_image_dialog() -> Option<PathBuf> {
+    let all_exts: Vec<&str> = STANDARD_EXTENSIONS
+        .iter()
+        .chain(RAW_EXTENSIONS.iter())
+        .copied()
+        .collect();
     rfd::FileDialog::new()
-        .add_filter(
-            "All Supported Images & RAW",
-            &[
-                "jpg", "jpeg", "jpe", "jfif", "png", "webp", "jxl", "heic", "heif", "hif", "avif",
-                "gif", "bmp", "tif", "tiff", "ico", "tga", "qoi", "cr2", "cr3", "crw", "nef",
-                "nrw", "arw", "dng", "raf", "orf", "rw2", "pef", "srw",
-            ],
-        )
-        .add_filter(
-            "Camera RAW Files",
-            &["cr2", "cr3", "crw", "nef", "nrw", "arw", "dng", "raf", "orf", "rw2", "pef", "srw"],
-        )
+        .add_filter("All Supported Images & RAW", &all_exts)
+        .add_filter("Camera RAW Files", RAW_EXTENSIONS)
+        .add_filter("All Files", &["*"])
         .pick_file()
 }
 
