@@ -1,7 +1,7 @@
 use crate::core::canvas::ViewTransform;
 use crate::core::config::{
-    Action, AppConfig, DoubleClickAction, FileManagerPreference, TitlebarField,
-    TrackpadZoomModifier, WheelBehavior,
+    AccentColor, Action, AppConfig, CanvasBackground, DoubleClickAction, FileManagerPreference,
+    TitlebarField, TrackpadZoomModifier, WheelBehavior,
 };
 use crate::core::decode::ImageMeta;
 use crate::core::folder::FilterOption;
@@ -74,6 +74,48 @@ pub fn fit_rect_inside(bounds: DipRect, w: u32, h: u32) -> DipRect {
         return bounds;
     }
     let scale = (bounds.width() / w as f32).min(bounds.height() / h as f32);
+    let dw = w as f32 * scale;
+    let dh = h as f32 * scale;
+    DipRect::new(
+        bounds.left + (bounds.width() - dw) * 0.5,
+        bounds.top + (bounds.height() - dh) * 0.5,
+        dw,
+        dh,
+    )
+}
+
+/// Computes the center-cropped texture source rectangle `(left, top, right, bottom)` in
+/// texture pixels so drawing into `bounds` fills the box without distortion or letterbox bars.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn fill_src_rect_for_bounds(bounds: DipRect, w: u32, h: u32) -> (f32, f32, f32, f32) {
+    let tw = w as f32;
+    let th = h as f32;
+    let bw = bounds.width();
+    let bh = bounds.height();
+    if w == 0 || h == 0 || bw <= 0.0 || bh <= 0.0 {
+        return (0.0, 0.0, tw, th);
+    }
+    let tex_aspect = tw / th;
+    let box_aspect = bw / bh;
+    if tex_aspect > box_aspect {
+        let crop_w = (th * box_aspect).min(tw);
+        let sx = (tw - crop_w) * 0.5;
+        (sx, 0.0, sx + crop_w, th)
+    } else {
+        let crop_h = (tw / box_aspect).min(th);
+        let sy = (th - crop_h) * 0.5;
+        (0.0, sy, tw, sy + crop_h)
+    }
+}
+
+/// Computes an aspect-preserving destination rect centered over `bounds` that completely
+/// covers `bounds` (used with scissor/fragment clipping to render center-cropped fill thumbnails).
+#[cfg_attr(windows, allow(dead_code))]
+pub fn fill_rect_cover(bounds: DipRect, w: u32, h: u32) -> DipRect {
+    if w == 0 || h == 0 {
+        return bounds;
+    }
+    let scale = (bounds.width() / w as f32).max(bounds.height() / h as f32);
     let dw = w as f32 * scale;
     let dh = h as f32 * scale;
     DipRect::new(
@@ -685,6 +727,33 @@ pub fn settings_tooltip(hit: &SettingsHit) -> Option<&'static str> {
         }
         SettingsHit::ToggleToolbar => Some("Show or hide the top control bar"),
         SettingsHit::ToggleCheckerboard => Some("Show checkerboard behind transparent images"),
+        SettingsHit::ToggleAcceptedBorder => {
+            Some("Draw a green border around Accepted images in the gallery strip")
+        }
+        SettingsHit::ToggleRejectedDim => {
+            Some("Dim Rejected thumbnails in the gallery strip")
+        }
+        SettingsHit::ToggleFlagDots => {
+            Some("Show green/red Accept and Reject status dots on gallery thumbnails")
+        }
+        SettingsHit::ToggleStarBadges => {
+            Some("Show gold star rating pills on rated gallery thumbnails")
+        }
+        SettingsHit::ToggleGalleryFilenames => {
+            Some("Show filenames underneath thumbnails in the gallery strip")
+        }
+        SettingsHit::ToggleGalleryThumbnailFill => {
+            Some("Scale gallery thumbnails to fill each box (center-cropped) instead of fitting with empty space")
+        }
+        SettingsHit::ToggleShowToasts => {
+            Some("Show subtle bottom status confirmations for ratings, flags, and actions")
+        }
+        SettingsHit::SetCanvasBackground(_) => {
+            Some("Change the image canvas background color")
+        }
+        SettingsHit::SetAccentColor(_) => {
+            Some("Change the highlight accent color used for buttons and selections")
+        }
         SettingsHit::ToggleSidecars => Some("Write .xmp sidecars for RAW and unsupported formats"),
         SettingsHit::TogglePreserveMtime => {
             Some("Keep original Date Modified when rating or flagging")
@@ -773,14 +842,16 @@ impl ToastState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
     General,
+    Personalize,
     Titlebar,
     Keybinds,
     Backup,
 }
 
 impl SettingsTab {
-    pub const ALL: [SettingsTab; 4] = [
+    pub const ALL: [SettingsTab; 5] = [
         SettingsTab::General,
+        SettingsTab::Personalize,
         SettingsTab::Titlebar,
         SettingsTab::Keybinds,
         SettingsTab::Backup,
@@ -789,6 +860,7 @@ impl SettingsTab {
     pub fn label(self) -> &'static str {
         match self {
             Self::General => "General",
+            Self::Personalize => "Personalize",
             Self::Titlebar => "Titlebar",
             Self::Keybinds => "Keybinds",
             Self::Backup => "Backup",
@@ -850,6 +922,15 @@ pub enum SettingsHit {
     ToggleGalleryOverflow,
     ToggleToolbar,
     ToggleCheckerboard,
+    ToggleAcceptedBorder,
+    ToggleRejectedDim,
+    ToggleFlagDots,
+    ToggleStarBadges,
+    ToggleGalleryFilenames,
+    ToggleGalleryThumbnailFill,
+    ToggleShowToasts,
+    SetCanvasBackground(CanvasBackground),
+    SetAccentColor(AccentColor),
     ToggleSidecars,
     TogglePreserveMtime,
     ToggleAutoAdvance,
@@ -892,7 +973,7 @@ pub const SEPARATORS: &[(&str, &str)] = &[
 pub struct SettingsLayout {
     pub card: DipRect,
     pub close_rect: DipRect,
-    pub tab_rects: [(SettingsTab, DipRect); 4],
+    pub tab_rects: [(SettingsTab, DipRect); 5],
     pub content_clip: DipRect,
     pub titlebar_list_top_dip: f32,
     pub hits: Vec<SettingsHitBox>,
@@ -913,12 +994,12 @@ pub fn compute_settings_layout(
     let card = DipRect::new(card_x, card_y, card_w, card_h);
 
     let close_rect = DipRect::new(card.right - 38.0, card.top + 10.0, 28.0, 28.0);
-    let mut tab_rects = [(SettingsTab::General, DipRect::new(0.0, 0.0, 0.0, 0.0)); 4];
+    let mut tab_rects = [(SettingsTab::General, DipRect::new(0.0, 0.0, 0.0, 0.0)); 5];
     let mut tx = card.left + 20.0;
     for (idx, tab) in SettingsTab::ALL.into_iter().enumerate() {
-        let r = DipRect::new(tx, card.top + 48.0, 92.0, 28.0);
+        let r = DipRect::new(tx, card.top + 48.0, 96.0, 28.0);
         tab_rects[idx] = (tab, r);
-        tx += 98.0;
+        tx += 102.0;
     }
 
     let content_clip = DipRect::new(card.left + 16.0, card.top + 88.0, card_w - 32.0, card_h - 104.0);
@@ -1044,6 +1125,39 @@ pub fn compute_settings_layout(
                 hit: SettingsHit::UnregisterDefaultApp,
             });
             y += 64.0;
+        }
+        SettingsTab::Personalize => {
+            let toggles = [
+                SettingsHit::ToggleAcceptedBorder,
+                SettingsHit::ToggleRejectedDim,
+                SettingsHit::ToggleFlagDots,
+                SettingsHit::ToggleStarBadges,
+                SettingsHit::ToggleGalleryFilenames,
+                SettingsHit::ToggleGalleryThumbnailFill,
+                SettingsHit::ToggleShowToasts,
+            ];
+            for hit in toggles {
+                let row = DipRect::new(inner_x, y, inner_w, 34.0);
+                hits.push(SettingsHitBox { rect: row, hit });
+                y += 38.0;
+            }
+            y += 6.0;
+            let bg_w = 118.0;
+            for (i, bg) in CanvasBackground::ALL.into_iter().enumerate() {
+                hits.push(SettingsHitBox {
+                    rect: DipRect::new(inner_x + (i as f32) * (bg_w + 8.0), y + 20.0, bg_w, 28.0),
+                    hit: SettingsHit::SetCanvasBackground(bg),
+                });
+            }
+            y += 56.0;
+            let acc_w = 96.0;
+            for (i, acc) in AccentColor::ALL.into_iter().enumerate() {
+                hits.push(SettingsHitBox {
+                    rect: DipRect::new(inner_x + (i as f32) * (acc_w + 8.0), y + 20.0, acc_w, 28.0),
+                    hit: SettingsHit::SetAccentColor(acc),
+                });
+            }
+            y += 52.0;
         }
         SettingsTab::Titlebar => {
             let sep_w = 104.0;
@@ -1678,11 +1792,62 @@ mod tests {
         };
         let layout = compute_settings_layout(1280.0, 800.0, &st, &cfg);
         assert_eq!(hit_test_settings(&layout, 5.0, 5.0), Some(SettingsHit::BackdropClose));
-        let kb_tab = layout.tab_rects[2].1;
+        let kb_tab = layout.tab_rects[3].1;
         assert_eq!(
             hit_test_settings(&layout, kb_tab.left + 10.0, kb_tab.top + 10.0),
             Some(SettingsHit::Tab(SettingsTab::Keybinds))
         );
+    }
+
+    #[test]
+    fn personalize_settings_controls_do_not_overlap() {
+        let cfg = AppConfig::default();
+        let st = SettingsState {
+            open: true,
+            tab: SettingsTab::Personalize,
+            ..Default::default()
+        };
+        let layout = compute_settings_layout(1280.0, 800.0, &st, &cfg);
+        assert!(layout.hits.iter().any(|hb| hb.hit == SettingsHit::ToggleAcceptedBorder));
+        assert!(layout.hits.iter().any(|hb| hb.hit == SettingsHit::ToggleRejectedDim));
+        assert!(layout.hits.iter().any(|hb| hb.hit == SettingsHit::ToggleGalleryThumbnailFill));
+        assert!(
+            layout
+                .hits
+                .iter()
+                .any(|hb| hb.hit == SettingsHit::SetCanvasBackground(CanvasBackground::PureBlack))
+        );
+        assert!(
+            layout
+                .hits
+                .iter()
+                .any(|hb| hb.hit == SettingsHit::SetAccentColor(AccentColor::Emerald))
+        );
+        for (i, a) in layout.hits.iter().enumerate() {
+            for b in &layout.hits[i + 1..] {
+                let overlap_x = a.rect.left < b.rect.right && a.rect.right > b.rect.left;
+                let overlap_y = a.rect.top < b.rect.bottom && a.rect.bottom > b.rect.top;
+                assert!(
+                    !(overlap_x && overlap_y),
+                    "personalize hitboxes overlap: {:?} vs {:?}",
+                    a.hit,
+                    b.hit
+                );
+            }
+        }
+
+        // Verify center-crop aspect-fill math for both portrait and panoramic images
+        let box_r = DipRect::new(10.0, 20.0, 80.0, 60.0); // 4:3
+        let (sl, st, sr, sb) = fill_src_rect_for_bounds(box_r, 120, 60); // 2:1 wide
+        assert!((sl - 20.0).abs() < 0.01 && (sr - 100.0).abs() < 0.01);
+        assert!((st - 0.0).abs() < 0.01 && (sb - 60.0).abs() < 0.01);
+
+        let (pl, pt, pr, pb) = fill_src_rect_for_bounds(box_r, 60, 120); // 1:2 portrait
+        assert!((pl - 0.0).abs() < 0.01 && (pr - 60.0).abs() < 0.01);
+        assert!((pt - 37.5).abs() < 0.01 && (pb - 82.5).abs() < 0.01);
+
+        let cov = fill_rect_cover(box_r, 60, 120);
+        assert!((cov.width() - 80.0).abs() < 0.01 && (cov.height() - 160.0).abs() < 0.01);
     }
 
     #[test]

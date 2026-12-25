@@ -151,6 +151,21 @@ pub fn register_default_app() -> Result<(), String> {
         r"Software\imgview\Capabilities",
     )?;
 
+    // 4. App Paths registration (enables `Win+R -> imgview` and Windows Search command lookup)
+    set_hkcu_sz(
+        r"Software\Microsoft\Windows\CurrentVersion\App Paths\imgview.exe",
+        None,
+        &exe_str,
+    )?;
+    if let Some(parent) = exe.parent() {
+        let parent_str = clean_exe_path(parent);
+        set_hkcu_sz(
+            r"Software\Microsoft\Windows\CurrentVersion\App Paths\imgview.exe",
+            Some("Path"),
+            &parent_str,
+        )?;
+    }
+
     unsafe {
         SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
     }
@@ -164,6 +179,7 @@ pub fn unregister_default_app() -> Result<(), String> {
             r"Software\imgview",
             r"Software\Classes\ImgView.Image",
             r"Software\Classes\Applications\imgview.exe",
+            r"Software\Microsoft\Windows\CurrentVersion\App Paths\imgview.exe",
         ] {
             let w = to_wide_null(key);
             let _ = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(w.as_ptr()));

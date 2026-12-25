@@ -245,6 +245,92 @@ impl TrackpadZoomModifier {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum CanvasBackground {
+    PureBlack,
+    #[default]
+    Dark,
+    NeutralGray,
+    MidGray,
+}
+
+impl CanvasBackground {
+    pub const ALL: [Self; 4] = [
+        Self::PureBlack,
+        Self::Dark,
+        Self::NeutralGray,
+        Self::MidGray,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::PureBlack => "Pure Black",
+            Self::Dark => "Dark",
+            Self::NeutralGray => "Neutral Gray",
+            Self::MidGray => "Mid Gray",
+        }
+    }
+
+    pub fn rgba(self) -> [f32; 4] {
+        match self {
+            Self::PureBlack => [0.0, 0.0, 0.0, 1.0],
+            Self::Dark => [0.118, 0.120, 0.135, 1.0],
+            Self::NeutralGray => [0.22, 0.22, 0.23, 1.0],
+            Self::MidGray => [0.46, 0.46, 0.46, 1.0],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum AccentColor {
+    #[default]
+    Blue,
+    Emerald,
+    Amber,
+    Violet,
+    Rose,
+}
+
+impl AccentColor {
+    pub const ALL: [Self; 5] = [
+        Self::Blue,
+        Self::Emerald,
+        Self::Amber,
+        Self::Violet,
+        Self::Rose,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Blue => "Blue",
+            Self::Emerald => "Emerald",
+            Self::Amber => "Amber",
+            Self::Violet => "Violet",
+            Self::Rose => "Rose",
+        }
+    }
+
+    pub fn fill_rgba(self) -> [f32; 4] {
+        match self {
+            Self::Blue => [0.14, 0.33, 0.52, 0.85],
+            Self::Emerald => [0.11, 0.39, 0.28, 0.85],
+            Self::Amber => [0.46, 0.32, 0.10, 0.85],
+            Self::Violet => [0.30, 0.20, 0.50, 0.85],
+            Self::Rose => [0.48, 0.16, 0.26, 0.85],
+        }
+    }
+
+    pub fn border_rgba(self) -> [f32; 4] {
+        match self {
+            Self::Blue => [0.28, 0.58, 0.88, 1.0],
+            Self::Emerald => [0.22, 0.76, 0.50, 1.0],
+            Self::Amber => [0.92, 0.66, 0.20, 1.0],
+            Self::Violet => [0.62, 0.44, 0.94, 1.0],
+            Self::Rose => [0.92, 0.34, 0.48, 1.0],
+        }
+    }
+}
+
 pub fn default_rustyfiles_path() -> String {
     #[cfg(windows)]
     {
@@ -273,6 +359,15 @@ pub struct AppConfig {
     pub gallery_overflow: bool,
     pub toolbar_visible: bool,
     pub checkerboard_transparency: bool,
+    pub gallery_accepted_border: bool,
+    pub gallery_rejected_dim: bool,
+    pub gallery_flag_dots: bool,
+    pub gallery_star_badges: bool,
+    pub gallery_filenames: bool,
+    pub gallery_thumbnail_fill: bool,
+    pub show_toasts: bool,
+    pub canvas_background: CanvasBackground,
+    pub accent_color: AccentColor,
     pub enable_xmp_sidecars: bool,
     pub preserve_mtime_on_rate: bool,
     pub auto_advance_on_rate: bool,
@@ -303,6 +398,15 @@ impl Default for AppConfig {
             gallery_overflow: true,
             toolbar_visible: true,
             checkerboard_transparency: true,
+            gallery_accepted_border: true,
+            gallery_rejected_dim: true,
+            gallery_flag_dots: true,
+            gallery_star_badges: true,
+            gallery_filenames: true,
+            gallery_thumbnail_fill: false,
+            show_toasts: true,
+            canvas_background: CanvasBackground::Dark,
+            accent_color: AccentColor::Blue,
             enable_xmp_sidecars: false,
             preserve_mtime_on_rate: true,
             auto_advance_on_rate: false,

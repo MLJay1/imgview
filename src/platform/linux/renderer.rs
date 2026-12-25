@@ -1,6 +1,9 @@
 use crate::core::cache::CacheKey;
 use crate::core::canvas::{CanvasCamera, ViewTransform, ViewportRect};
-use crate::core::config::{AppConfig, DoubleClickAction, TrackpadZoomModifier, WheelBehavior};
+use crate::core::config::{
+    AccentColor, AppConfig, CanvasBackground, DoubleClickAction, TrackpadZoomModifier,
+    WheelBehavior,
+};
 use crate::core::decode::{downscale_bgra_box, DecodeMode, ImageMeta, MAX_GPU_TEXTURE_DIM};
 use crate::core::folder::{FilterOption, GalleryFilter};
 use crate::core::histogram::HistogramData;
@@ -8,10 +11,11 @@ use crate::core::metadata::{ImageRatingMeta, PICK_ACCEPTED, PICK_REJECTED};
 use crate::core::thumbnails::DecodedThumbnail;
 use crate::core::ui::{
     compute_filter_menu_layout, compute_search_bar_layout, compute_settings_layout,
-    fit_rect_inside, format_exposure_summary, ordered_titlebar_fields, truncate_middle, DipRect,
-    FilterMenuHit, FilterMenuState, GalleryState, SearchBarState, SettingsState, SettingsTab,
-    ToolbarIcon, ToolbarLayout, TooltipState, GALLERY_HEIGHT_DIP, SEARCH_BAR_HEIGHT_DIP,
-    SEPARATORS, TITLEBAR_ROW_H_DIP, TITLEBAR_ROW_PITCH_DIP, TOOLBAR_HEIGHT_DIP,
+    fill_rect_cover, fit_rect_inside, format_exposure_summary, ordered_titlebar_fields,
+    truncate_middle, DipRect, FilterMenuHit, FilterMenuState, GalleryState, SearchBarState,
+    SettingsState, SettingsTab, ToolbarIcon, ToolbarLayout, TooltipState, GALLERY_HEIGHT_DIP,
+    SEARCH_BAR_HEIGHT_DIP, SEPARATORS, TITLEBAR_ROW_H_DIP, TITLEBAR_ROW_PITCH_DIP,
+    TOOLBAR_HEIGHT_DIP,
 };
 use crate::platform::linux::menu::{PopupMenu, PopupMenuItem};
 use bytemuck::{Pod, Zeroable};
@@ -1489,8 +1493,8 @@ impl WgpuRenderer {
         let col_bar = [0.145, 0.148, 0.168, 1.0];
         let col_border = [0.225, 0.230, 0.260, 1.0];
         let col_hover = [0.24, 0.25, 0.29, 1.0];
-        let col_accent_fill = [0.14, 0.33, 0.52, 0.85];
-        let col_accent_border = [0.28, 0.58, 0.88, 1.0];
+        let col_accent_fill = p.config.accent_color.fill_rgba();
+        let col_accent_border = p.config.accent_color.border_rgba();
         let col_icon = [0.86, 0.88, 0.92, 1.0];
         let col_icon_dim = [0.42, 0.44, 0.49, 1.0];
         let col_modal_backdrop = [0.0, 0.0, 0.0, 0.52];
@@ -1635,6 +1639,7 @@ impl WgpuRenderer {
                 };
                 let is_active = p.active_folder_index == Some(item.index);
                 let is_hovered = p.gallery_state.hovered_index == Some(item.index);
+                let rating_meta = p.ratings.get(path).copied().unwrap_or_default();
                 if is_active {
                     push_rect(
                         &mut rects,
@@ -1645,54 +1650,101 @@ impl WgpuRenderer {
                         6.0,
                         1.5,
                     );
-                } else if is_hovered {
-                    push_rect(
-                        &mut rects,
-                        item.card_rect,
-                        strip_clip,
-                        col_hover,
-                        col_border,
-                        6.0,
-                        1.0,
-                    );
                 } else {
+                    let border_col = if p.config.gallery_accepted_border
+                        && rating_meta.pick_label == PICK_ACCEPTED
+                    {
+                        col_green
+                    } else {
+                        col_border
+                    };
+                    let border_w = if p.config.gallery_accepted_border
+                        && rating_meta.pick_label == PICK_ACCEPTED
+                    {
+                        1.25
+                    } else if is_hovered {
+                        1.0
+                    } else {
+                        0.75
+                    };
+                    let fill_col = if is_hovered {
+                        col_hover
+                    } else {
+                        [0.18, 0.19, 0.21, 0.9]
+                    };
                     push_rect(
                         &mut rects,
                         item.card_rect,
                         strip_clip,
-                        [0.18, 0.19, 0.21, 0.9],
-                        col_border,
+                        fill_col,
+                        border_col,
                         6.0,
-                        0.75,
+                        border_w,
                     );
                 }
 
+                let thumb_rect = if p.config.gallery_filenames {
+                    item.thumb_rect
+                } else {
+                    DipRect {
+                        bottom: item.label_rect.bottom,
+                        ..item.thumb_rect
+                    }
+                };
+
                 if let Some(thumb) = self.thumb_cache.get(path) {
-                    let dst = fit_rect_inside(item.thumb_rect, thumb.width, thumb.height);
+                    let (dst, thumb_clip, dim_rect) = if p.config.gallery_thumbnail_fill {
+                        let clipped = DipRect {
+                            left: thumb_rect.left.max(strip_clip.left),
+                            top: thumb_rect.top.max(strip_clip.top),
+                            right: thumb_rect.right.min(strip_clip.right),
+                            bottom: thumb_rect.bottom.min(strip_clip.bottom),
+                        };
+                        (
+                            fill_rect_cover(thumb_rect, thumb.width, thumb.height),
+                            clipped,
+                            thumb_rect,
+                        )
+                    } else {
+                        let fit = fit_rect_inside(thumb_rect, thumb.width, thumb.height);
+                        (fit, strip_clip, fit)
+                    };
                     let u = ThumbUniforms {
                         surface: [self.width_px as f32, self.height_px as f32, 0.0, 0.0],
                         rect: [dst.left * s, dst.top * s, dst.width() * s, dst.height() * s],
                         clip: [
-                            strip_clip.left * s,
-                            strip_clip.top * s,
-                            strip_clip.right * s,
-                            strip_clip.bottom * s,
+                            thumb_clip.left * s,
+                            thumb_clip.top * s,
+                            thumb_clip.right * s,
+                            thumb_clip.bottom * s,
                         ],
                         flags: [is_srgb, 0.0, 0.0, 0.0],
                     };
                     thumb_draws.push((path.clone(), u));
+                    if p.config.gallery_rejected_dim && rating_meta.pick_label == PICK_REJECTED {
+                        push_rect(
+                            &mut overlay_rects,
+                            dim_rect,
+                            strip_clip,
+                            [0.08, 0.08, 0.10, 0.54],
+                            [0.0; 4],
+                            2.0,
+                            0.0,
+                        );
+                    }
                 }
 
-                let rating_meta = p.ratings.get(path).copied().unwrap_or_default();
-                if rating_meta.pick_label == PICK_ACCEPTED {
-                    let dot = DipRect::new(item.thumb_rect.right - 10.0, item.thumb_rect.top + 2.0, 8.0, 8.0);
-                    push_rect(&mut overlay_rects, dot, strip_clip, col_green, [0.0; 4], 4.0, 0.0);
-                } else if rating_meta.pick_label == PICK_REJECTED {
-                    let dot = DipRect::new(item.thumb_rect.right - 10.0, item.thumb_rect.top + 2.0, 8.0, 8.0);
-                    push_rect(&mut overlay_rects, dot, strip_clip, col_red, [0.0; 4], 4.0, 0.0);
+                if p.config.gallery_flag_dots {
+                    if rating_meta.pick_label == PICK_ACCEPTED {
+                        let dot = DipRect::new(thumb_rect.right - 10.0, thumb_rect.top + 2.0, 8.0, 8.0);
+                        push_rect(&mut overlay_rects, dot, strip_clip, col_green, [0.0; 4], 4.0, 0.0);
+                    } else if rating_meta.pick_label == PICK_REJECTED {
+                        let dot = DipRect::new(thumb_rect.right - 10.0, thumb_rect.top + 2.0, 8.0, 8.0);
+                        push_rect(&mut overlay_rects, dot, strip_clip, col_red, [0.0; 4], 4.0, 0.0);
+                    }
                 }
-                if rating_meta.rating > 0 {
-                    let pill = DipRect::new(item.thumb_rect.left + 2.0, item.thumb_rect.bottom - 13.0, 26.0, 12.0);
+                if p.config.gallery_star_badges && rating_meta.rating > 0 {
+                    let pill = DipRect::new(thumb_rect.left + 2.0, thumb_rect.bottom - 13.0, 26.0, 12.0);
                     push_rect(&mut overlay_rects, pill, strip_clip, col_badge_bg, [0.0; 4], 3.0, 0.0);
                     texts.push(TextSpec {
                         text: format!("{}★", rating_meta.rating),
@@ -1706,20 +1758,22 @@ impl WgpuRenderer {
                     });
                 }
 
-                let name = path
-                    .file_name()
-                    .map(|n| truncate_middle(&n.to_string_lossy(), 11))
-                    .unwrap_or_default();
-                texts.push(TextSpec {
-                    text: name,
-                    rect: item.label_rect,
-                    clip: strip_clip,
-                    font_size_dip: 10.0,
-                    color: if is_active { txt_primary } else { txt_muted },
-                    bold: false,
-                    center_h: true,
-                    center_v: true,
-                });
+                if p.config.gallery_filenames {
+                    let name = path
+                        .file_name()
+                        .map(|n| truncate_middle(&n.to_string_lossy(), 11))
+                        .unwrap_or_default();
+                    texts.push(TextSpec {
+                        text: name,
+                        rect: item.label_rect,
+                        clip: strip_clip,
+                        font_size_dip: 10.0,
+                        color: if is_active { txt_primary } else { txt_muted },
+                        bold: false,
+                        center_h: true,
+                        center_v: true,
+                    });
+                }
             }
 
             if let Some((track, thumb)) =
@@ -2453,6 +2507,86 @@ impl WgpuRenderer {
                     push_rect(&mut rects, unreg, clip, col_pill_bg, col_border, 5.0, 1.0);
                     texts.push(TextSpec { text: "Unregister".to_string(), rect: unreg, clip, font_size_dip: 11.5, color: txt_primary, bold: false, center_h: true, center_v: true });
                 }
+                SettingsTab::Personalize => {
+                    let toggles = [
+                        ("Accepted image green border (gallery)", p.config.gallery_accepted_border),
+                        ("Dim rejected images (gallery)", p.config.gallery_rejected_dim),
+                        ("Show accept / reject dots (gallery)", p.config.gallery_flag_dots),
+                        ("Show star rating badges (gallery)", p.config.gallery_star_badges),
+                        ("Show filenames under thumbnails", p.config.gallery_filenames),
+                        ("Fill gallery thumbnail boxes (crop to fill)", p.config.gallery_thumbnail_fill),
+                        ("Show bottom status toasts", p.config.show_toasts),
+                    ];
+                    for (label, on) in toggles {
+                        let row = DipRect::new(inner_x, y, inner_w, 34.0);
+                        push_rect(&mut rects, row, clip, col_pill_bg, col_border, 6.0, 0.75);
+                        texts.push(TextSpec {
+                            text: label.to_string(),
+                            rect: DipRect::new(row.left + 12.0, row.top, row.width() - 70.0, row.height()),
+                            clip,
+                            font_size_dip: 12.0,
+                            color: txt_primary,
+                            bold: false,
+                            center_h: false,
+                            center_v: true,
+                        });
+                        let sw = DipRect::new(row.right - 52.0, row.top + 7.0, 40.0, 20.0);
+                        push_rect(
+                            &mut rects,
+                            sw,
+                            clip,
+                            if on { col_accent_fill } else { [0.14, 0.15, 0.17, 1.0] },
+                            if on { col_accent_border } else { col_border },
+                            10.0,
+                            1.0,
+                        );
+                        let knob_x = if on { sw.right - 17.0 } else { sw.left + 3.0 };
+                        push_rect(
+                            &mut rects,
+                            DipRect::new(knob_x, sw.top + 3.0, 14.0, 14.0),
+                            clip,
+                            if on { [1.0, 1.0, 1.0, 0.95] } else { [0.65, 0.68, 0.74, 0.9] },
+                            [0.0; 4],
+                            7.0,
+                            0.0,
+                        );
+                        y += 38.0;
+                    }
+                    y += 6.0;
+                    texts.push(TextSpec {
+                        text: "Canvas background".to_string(),
+                        rect: DipRect::new(inner_x, y, inner_w, 18.0),
+                        clip,
+                        font_size_dip: 11.5,
+                        color: txt_muted,
+                        bold: false,
+                        center_h: false,
+                        center_v: true,
+                    });
+                    for (i, bg) in CanvasBackground::ALL.into_iter().enumerate() {
+                        let r = DipRect::new(inner_x + i as f32 * 126.0, y + 20.0, 118.0, 28.0);
+                        let sel = p.config.canvas_background == bg;
+                        push_rect(&mut rects, r, clip, if sel { col_accent_fill } else { col_pill_bg }, if sel { col_accent_border } else { col_border }, 5.0, 1.0);
+                        texts.push(TextSpec { text: bg.label().to_string(), rect: r, clip, font_size_dip: 11.5, color: txt_primary, bold: sel, center_h: true, center_v: true });
+                    }
+                    y += 56.0;
+                    texts.push(TextSpec {
+                        text: "UI accent color".to_string(),
+                        rect: DipRect::new(inner_x, y, inner_w, 18.0),
+                        clip,
+                        font_size_dip: 11.5,
+                        color: txt_muted,
+                        bold: false,
+                        center_h: false,
+                        center_v: true,
+                    });
+                    for (i, acc) in AccentColor::ALL.into_iter().enumerate() {
+                        let r = DipRect::new(inner_x + i as f32 * 104.0, y + 20.0, 96.0, 28.0);
+                        let sel = p.config.accent_color == acc;
+                        push_rect(&mut rects, r, clip, if sel { col_accent_fill } else { col_pill_bg }, if sel { col_accent_border } else { col_border }, 5.0, 1.0);
+                        texts.push(TextSpec { text: acc.label().to_string(), rect: r, clip, font_size_dip: 11.5, color: txt_primary, bold: sel, center_h: true, center_v: true });
+                    }
+                }
                 SettingsTab::Titlebar => {
                     texts.push(TextSpec {
                         text: "Separator".to_string(),
@@ -2753,18 +2887,27 @@ impl WgpuRenderer {
             &mut self.swash_cache,
         );
 
+        let srgb_to_lin = |c: f32| -> f64 {
+            let c = f64::from(c);
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        let bg = p.config.canvas_background.rgba();
         let clear_rgb = if self.surface_is_srgb {
             wgpu::Color {
-                r: 0.013,
-                g: 0.013,
-                b: 0.016,
+                r: srgb_to_lin(bg[0]),
+                g: srgb_to_lin(bg[1]),
+                b: srgb_to_lin(bg[2]),
                 a: 1.0,
             }
         } else {
             wgpu::Color {
-                r: 0.118,
-                g: 0.120,
-                b: 0.135,
+                r: f64::from(bg[0]),
+                g: f64::from(bg[1]),
+                b: f64::from(bg[2]),
                 a: 1.0,
             }
         };

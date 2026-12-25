@@ -1,10 +1,52 @@
+param(
+    [switch]$NoBuild,
+    [switch]$ForceBuild
+)
+
 $ErrorActionPreference = 'Stop'
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $srcExe = Join-Path $repoRoot "target\release\imgview.exe"
 
+# Automatically build the latest release binary if missing, forced, or older than source files.
+$needsBuild = $ForceBuild -or (-not (Test-Path $srcExe))
+if (-not $needsBuild -and -not $NoBuild) {
+    $exeTime = (Get-Item $srcExe).LastWriteTimeUtc
+    $watchFiles = @()
+    foreach ($f in @("Cargo.toml", "Cargo.lock", "build.rs")) {
+        $p = Join-Path $repoRoot $f
+        if (Test-Path $p) { $watchFiles += Get-Item $p }
+    }
+    $srcDir = Join-Path $repoRoot "src"
+    if (Test-Path $srcDir) {
+        $watchFiles += Get-ChildItem -Path $srcDir -Recurse -File -Filter "*.rs"
+    }
+    $newer = $watchFiles | Where-Object { $_.LastWriteTimeUtc -gt $exeTime } | Select-Object -First 1
+    if ($newer) {
+        $needsBuild = $true
+    }
+}
+
+if ($needsBuild) {
+    if ($NoBuild) {
+        Write-Host "Release binary not found at $srcExe. Run 'cargo build --release' first (or omit -NoBuild)." -ForegroundColor Red
+        exit 1
+    }
+    Write-Host "Building latest release binary (cargo build --release)..." -ForegroundColor Cyan
+    Push-Location $repoRoot
+    try {
+        & cargo build --release
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "cargo build --release failed with exit code $LASTEXITCODE." -ForegroundColor Red
+            exit $LASTEXITCODE
+        }
+    } finally {
+        Pop-Location
+    }
+}
+
 if (-not (Test-Path $srcExe)) {
-    Write-Host "Release binary not found at $srcExe. Run 'cargo build --release' first." -ForegroundColor Red
+    Write-Host "Release binary not found at $srcExe." -ForegroundColor Red
     exit 1
 }
 
@@ -52,11 +94,9 @@ if ($hadConfig) {
 }
 
 New-Item -ItemType Directory -Force -Path $installDir | Out-Null
-$copied = $false
 for ($attempt = 1; $attempt -le 5; $attempt++) {
     try {
         Copy-Item -Path $srcExe -Destination $dstExe -Force
-        $copied = $true
         break
     } catch {
         if ($attempt -eq 5) { throw }
@@ -65,12 +105,74 @@ for ($attempt = 1; $attempt -le 5; $attempt++) {
 }
 
 Write-Host "Installed imgview to: $dstExe" -ForegroundColor Green
-Write-Host "Registering file associations in Windows 11 (per-user, no admin required)..." -ForegroundColor Cyan
 
+# Create/refresh Start Menu shortcut so searching "imgview" in Windows Search opens the latest installed app.
+$programsDir = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs"
+$shortcutPath = Join-Path $programsDir "imgview.lnk"
+New-Item -ItemType Directory -Force -Path $programsDir | Out-Null
+
+# Clean up any stale duplicate shortcuts in Start Menu so Windows Search only indexes the latest app.
+$staleSubdir = Join-Path $programsDir "imgview"
+if (Test-Path $staleSubdir) {
+    Remove-Item -Path $staleSubdir -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+$wsh = New-Object -ComObject WScript.Shell
+$shortcut = $wsh.CreateShortcut($shortcutPath)
+$shortcut.TargetPath = $dstExe
+$shortcut.WorkingDirectory = $installDir
+$shortcut.IconLocation = "$dstExe,0"
+$shortcut.Description = "imgview - Ultra-fast, lightweight image viewer"
+$shortcut.Save()
+# Touch timestamp to nudge Windows Search indexer to refresh immediately.
+(Get-Item $shortcutPath).LastWriteTime = Get-Date
+Write-Host "Updated Start Menu shortcut for Windows Search: $shortcutPath" -ForegroundColor Green
+
+# Register HKCU App Paths so Win+R ("imgview") and Windows Search resolve directly to the installed exe.
+$appPathsKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\App Paths\imgview.exe"
+New-Item -Path $appPathsKey -Force | Out-Null
+Set-ItemProperty -Path $appPathsKey -Name "(Default)" -Value $dstExe
+Set-ItemProperty -Path $appPathsKey -Name "Path" -Value $installDir
+
+# Ensure %LOCALAPPDATA%\imgview is on the user's PATH for CLI/Search launch parity.
+$userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+$normInstall = $installDir.TrimEnd('\').ToLowerInvariant()
+$pathEntries = @()
+if (-not [string]::IsNullOrWhiteSpace($userPath)) {
+    $pathEntries = @($userPath -split ';' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+}
+$hasInstallDir = $false
+foreach ($entry in $pathEntries) {
+    if ($entry.Trim().TrimEnd('\').ToLowerInvariant() -eq $normInstall) {
+        $hasInstallDir = $true
+        break
+    }
+}
+if (-not $hasInstallDir) {
+    $newUserPath = if ($pathEntries.Count -gt 0) {
+        ($pathEntries + $installDir) -join ';'
+    } else {
+        $installDir
+    }
+    [Environment]::SetEnvironmentVariable("Path", $newUserPath, "User")
+    Write-Host "Added $installDir to your user PATH." -ForegroundColor Cyan
+}
+
+Write-Host "Registering file associations in Windows 11 (per-user, no admin required)..." -ForegroundColor Cyan
 $regProc = Start-Process -FilePath $dstExe -ArgumentList "--register" -Wait -PassThru -NoNewWindow
 if ($regProc.ExitCode -ne 0) {
     Write-Host "Warning: imgview --register exited with code $($regProc.ExitCode)." -ForegroundColor Yellow
 }
+
+# Notify Windows Shell & Start Menu indexer that shortcuts and environment changed.
+try {
+    Add-Type -Namespace ImgViewShell -Name Notify -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("shell32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+public static extern void SHChangeNotify(uint wEventId, uint uFlags, string dwItem1, string dwItem2);
+'@ -ErrorAction SilentlyContinue
+    # SHCNE_UPDATEDIR (0x1000) | SHCNF_PATHW (0x0005)
+    [ImgViewShell.Notify]::SHChangeNotify(0x1000, 0x0005, $programsDir, $null)
+} catch {}
 
 if ($hadConfig) {
     $migProc = Start-Process -FilePath $dstExe -ArgumentList "--migrate-config" -Wait -PassThru -NoNewWindow
@@ -85,7 +187,7 @@ if ($hadConfig) {
 }
 
 if ($regProc.ExitCode -eq 0) {
-    Write-Host "Done! imgview is registered. You can assign your preferred image extensions in Windows 11 Settings -> Apps -> Default apps." -ForegroundColor Green
+    Write-Host "Done! You can now search 'imgview' in Windows Search (or Win+R) to launch the latest version, and assign default file types in Windows Settings -> Apps -> Default apps." -ForegroundColor Green
 } else {
     Write-Host "Installed imgview to $dstExe, but file association registration returned exit code $($regProc.ExitCode)." -ForegroundColor Yellow
 }

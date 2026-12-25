@@ -310,6 +310,9 @@ impl LinuxState {
     }
 
     fn show_toast(&mut self, msg: impl Into<String>) {
+        if !self.config.show_toasts {
+            return;
+        }
         self.toast = Some(ToastState::show(msg));
         self.timer_toast_expire = Some(Instant::now() + Duration::from_millis(TOAST_DURATION_MS));
         self.request_redraw();
@@ -1051,6 +1054,45 @@ impl LinuxState {
                 self.refit_if_needed();
             }
             SettingsHit::ToggleCheckerboard => self.handle_action(Action::ToggleCheckerboard),
+            SettingsHit::ToggleAcceptedBorder => {
+                self.config.gallery_accepted_border = !self.config.gallery_accepted_border;
+                self.save_config();
+            }
+            SettingsHit::ToggleRejectedDim => {
+                self.config.gallery_rejected_dim = !self.config.gallery_rejected_dim;
+                self.save_config();
+            }
+            SettingsHit::ToggleFlagDots => {
+                self.config.gallery_flag_dots = !self.config.gallery_flag_dots;
+                self.save_config();
+            }
+            SettingsHit::ToggleStarBadges => {
+                self.config.gallery_star_badges = !self.config.gallery_star_badges;
+                self.save_config();
+            }
+            SettingsHit::ToggleGalleryFilenames => {
+                self.config.gallery_filenames = !self.config.gallery_filenames;
+                self.save_config();
+            }
+            SettingsHit::ToggleGalleryThumbnailFill => {
+                self.config.gallery_thumbnail_fill = !self.config.gallery_thumbnail_fill;
+                self.save_config();
+            }
+            SettingsHit::ToggleShowToasts => {
+                self.config.show_toasts = !self.config.show_toasts;
+                if !self.config.show_toasts {
+                    self.toast = None;
+                }
+                self.save_config();
+            }
+            SettingsHit::SetCanvasBackground(bg) => {
+                self.config.canvas_background = bg;
+                self.save_config();
+            }
+            SettingsHit::SetAccentColor(acc) => {
+                self.config.accent_color = acc;
+                self.save_config();
+            }
             SettingsHit::ToggleSidecars => {
                 self.config.enable_xmp_sidecars = !self.config.enable_xmp_sidecars;
                 self.save_config();

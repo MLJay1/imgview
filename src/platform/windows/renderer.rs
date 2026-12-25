@@ -1,7 +1,8 @@
 use crate::core::cache::CacheKey;
 use crate::core::canvas::{CanvasCamera, ViewTransform, ViewportRect};
 use crate::core::config::{
-    AppConfig, DoubleClickAction, FileManagerPreference, TrackpadZoomModifier, WheelBehavior,
+    AccentColor, AppConfig, CanvasBackground, DoubleClickAction, FileManagerPreference,
+    TrackpadZoomModifier, WheelBehavior,
 };
 use crate::core::decode::{DecodeMode, ImageMeta};
 use crate::core::folder::{FilterOption, GalleryFilter};
@@ -10,11 +11,11 @@ use crate::core::metadata::{ImageRatingMeta, PICK_ACCEPTED, PICK_REJECTED};
 use crate::core::thumbnails::DecodedThumbnail;
 use crate::core::ui::{
     compute_filter_menu_layout, compute_search_bar_layout, compute_settings_layout,
-    fit_rect_inside, format_exposure_summary, format_file_size, ordered_titlebar_fields,
-    truncate_middle, DipRect, FilterMenuHit, FilterMenuState, GalleryState, SearchBarState,
-    SettingsState, SettingsTab, ToolbarIcon, ToolbarLayout, TooltipState, GALLERY_HEIGHT_DIP,
-    SEARCH_BAR_HEIGHT_DIP, SEPARATORS, TITLEBAR_ROW_H_DIP, TITLEBAR_ROW_PITCH_DIP,
-    TOOLBAR_HEIGHT_DIP,
+    fill_src_rect_for_bounds, fit_rect_inside, format_exposure_summary, format_file_size,
+    ordered_titlebar_fields, truncate_middle, DipRect, FilterMenuHit, FilterMenuState,
+    GalleryState, SearchBarState, SettingsState, SettingsTab, ToolbarIcon, ToolbarLayout,
+    TooltipState, GALLERY_HEIGHT_DIP, SEARCH_BAR_HEIGHT_DIP, SEPARATORS, TITLEBAR_ROW_H_DIP,
+    TITLEBAR_ROW_PITCH_DIP, TOOLBAR_HEIGHT_DIP,
 };
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -1134,12 +1135,25 @@ impl D2DRenderer {
 
         unsafe {
             let ctx = &self.dev.d2d_context;
+            let acc_fill = p.config.accent_color.fill_rgba();
+            let acc_border = p.config.accent_color.border_rgba();
+            self.dev
+                .accent_fill_brush
+                .SetColor(&rgba(acc_fill[0], acc_fill[1], acc_fill[2], acc_fill[3]));
+            self.dev.accent_border_brush.SetColor(&rgba(
+                acc_border[0],
+                acc_border[1],
+                acc_border[2],
+                acc_border[3],
+            ));
+
             ctx.BeginDraw();
 
             // --- Pass 1: Physical-pixel space for razor-sharp 1:1 image canvas ---
             ctx.SetDpi(96.0, 96.0);
             ctx.SetTransform(&Matrix3x2::identity());
-            ctx.Clear(Some(&rgba(0.118, 0.120, 0.135, 1.0)));
+            let bg = p.config.canvas_background.rgba();
+            ctx.Clear(Some(&rgba(bg[0], bg[1], bg[2], bg[3])));
 
             let clip_px = D2D_RECT_F {
                 left: viewport_px.x,
@@ -1237,6 +1251,7 @@ impl D2DRenderer {
                     p.active_folder_index,
                     p.gallery_state,
                     p.ratings,
+                    p.config,
                     p.gallery_filter.is_active() || !p.search_bar.query.trim().is_empty(),
                 );
             }
@@ -1428,6 +1443,7 @@ impl D2DRenderer {
         active_index: Option<usize>,
         gallery: &GalleryState,
         ratings: &HashMap<PathBuf, ImageRatingMeta>,
+        config: &AppConfig,
         filtered_or_searched: bool,
     ) {
         let ctx = &self.dev.d2d_context;
@@ -1496,31 +1512,58 @@ impl D2DRenderer {
                     if is_hovered {
                         ctx.FillRoundedRectangle(&rr, &self.dev.hover_brush);
                     }
-                    if rating_meta.pick_label == PICK_ACCEPTED {
+                    if config.gallery_accepted_border && rating_meta.pick_label == PICK_ACCEPTED {
                         ctx.DrawRoundedRectangle(&rr, &self.dev.pick_green_brush, 1.0, None);
                     }
                 }
 
+                // Expand thumbnail into label area cleanly when gallery filenames are hidden.
+                let thumb_rect = if config.gallery_filenames {
+                    card.thumb_rect
+                } else {
+                    DipRect {
+                        bottom: card.label_rect.bottom,
+                        ..card.thumb_rect
+                    }
+                };
+
                 // Thumbnail box backdrop
-                let thumb_rr = to_rounded(card.thumb_rect, 3.0);
+                let thumb_rr = to_rounded(thumb_rect, 3.0);
                 ctx.FillRoundedRectangle(&thumb_rr, &self.dev.pill_bg_brush);
 
                 if let Some(entry) = self.thumb_cache.get(path) {
                     let tick = self.thumb_use_tick.get().wrapping_add(1);
                     self.thumb_use_tick.set(tick);
                     entry.last_used.set(tick);
-                    let dst = fit_rect_inside(card.thumb_rect, entry.width, entry.height);
-                    let src = D2D_RECT_F {
-                        left: 0.0,
-                        top: 0.0,
-                        right: entry.width as f32,
-                        bottom: entry.height as f32,
-                    };
-                    let opacity = if rating_meta.pick_label == PICK_REJECTED {
-                        0.46
+                    let (dst, src) = if config.gallery_thumbnail_fill {
+                        let (sl, st, sr, sb) =
+                            fill_src_rect_for_bounds(thumb_rect, entry.width, entry.height);
+                        (
+                            thumb_rect,
+                            D2D_RECT_F {
+                                left: sl,
+                                top: st,
+                                right: sr,
+                                bottom: sb,
+                            },
+                        )
                     } else {
-                        1.0
+                        (
+                            fit_rect_inside(thumb_rect, entry.width, entry.height),
+                            D2D_RECT_F {
+                                left: 0.0,
+                                top: 0.0,
+                                right: entry.width as f32,
+                                bottom: entry.height as f32,
+                            },
+                        )
                     };
+                    let opacity =
+                        if config.gallery_rejected_dim && rating_meta.pick_label == PICK_REJECTED {
+                            0.46
+                        } else {
+                            1.0
+                        };
                     ctx.DrawBitmap(
                         &entry.bitmap,
                         Some(&to_d2d_rect(dst)),
@@ -1532,7 +1575,9 @@ impl D2DRenderer {
                 }
 
                 // Culling badges: emerald/red Pick/Reject dot (top-right) and gold ★N pill (bottom-left)
-                if rating_meta.pick_label == PICK_ACCEPTED || rating_meta.pick_label == PICK_REJECTED
+                if config.gallery_flag_dots
+                    && (rating_meta.pick_label == PICK_ACCEPTED
+                        || rating_meta.pick_label == PICK_REJECTED)
                 {
                     let dot_brush = if rating_meta.pick_label == PICK_ACCEPTED {
                         &self.dev.pick_green_brush
@@ -1541,20 +1586,21 @@ impl D2DRenderer {
                     };
                     let dot = D2D1_ELLIPSE {
                         point: D2D_POINT_2F {
-                            x: card.thumb_rect.right - 6.0,
-                            y: card.thumb_rect.top + 6.0,
+                            x: thumb_rect.right - 6.0,
+                            y: thumb_rect.top + 6.0,
                         },
                         radiusX: 3.5,
                         radiusY: 3.5,
                     };
                     ctx.FillEllipse(&dot, dot_brush);
                 }
-                if rating_meta.rating > 0
+                if config.gallery_star_badges
+                    && rating_meta.rating > 0
                     && let Some(tr) = &self.text_res
                 {
                     let pill = DipRect::new(
-                        card.thumb_rect.left + 2.0,
-                        card.thumb_rect.bottom - 14.0,
+                        thumb_rect.left + 2.0,
+                        thumb_rect.bottom - 14.0,
                         24.0,
                         12.5,
                     );
@@ -1571,7 +1617,9 @@ impl D2DRenderer {
                     );
                 }
 
-                if let Some(tr) = &self.text_res {
+                if config.gallery_filenames
+                    && let Some(tr) = &self.text_res
+                {
                     let name = path
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
@@ -2484,6 +2532,49 @@ impl D2DRenderer {
                         false,
                     );
                 }
+                SettingsTab::Personalize => {
+                    let toggles = [
+                        ("Accepted Image Green Border (Gallery)", config.gallery_accepted_border),
+                        ("Dim Rejected Images (Gallery)", config.gallery_rejected_dim),
+                        ("Show Accept / Reject Dots (Gallery)", config.gallery_flag_dots),
+                        ("Show Star Rating Badges (Gallery)", config.gallery_star_badges),
+                        ("Show Filenames Under Thumbnails", config.gallery_filenames),
+                        ("Fill Gallery Thumbnail Boxes (Crop to Fill)", config.gallery_thumbnail_fill),
+                        ("Show Bottom Status Toasts", config.show_toasts),
+                    ];
+                    for (label, enabled) in toggles {
+                        self.draw_toggle_row(tr, inner_x, y, inner_w, label, enabled);
+                        y += 38.0;
+                    }
+                    y += 6.0;
+                    draw_text(
+                        ctx,
+                        "Canvas Background",
+                        &tr.ui_left,
+                        DipRect::new(inner_x, y, inner_w, 18.0),
+                        &self.dev.text_muted_brush,
+                        true,
+                    );
+                    let bg_w = 118.0;
+                    for (i, bg) in CanvasBackground::ALL.into_iter().enumerate() {
+                        let r = DipRect::new(inner_x + (i as f32) * (bg_w + 8.0), y + 20.0, bg_w, 28.0);
+                        self.draw_pill_button(tr, r, bg.label(), config.canvas_background == bg);
+                    }
+                    y += 56.0;
+                    draw_text(
+                        ctx,
+                        "UI Accent Color",
+                        &tr.ui_left,
+                        DipRect::new(inner_x, y, inner_w, 18.0),
+                        &self.dev.text_muted_brush,
+                        true,
+                    );
+                    let acc_w = 96.0;
+                    for (i, acc) in AccentColor::ALL.into_iter().enumerate() {
+                        let r = DipRect::new(inner_x + (i as f32) * (acc_w + 8.0), y + 20.0, acc_w, 28.0);
+                        self.draw_pill_button(tr, r, acc.label(), config.accent_color == acc);
+                    }
+                }
                 SettingsTab::Titlebar => {
                     draw_text(
                         ctx,
@@ -3371,6 +3462,109 @@ mod tests {
                 staging.Unmap().unwrap();
                 let img = image::RgbaImage::from_raw(w_px, h_px, rgba_out).unwrap();
                 img.save(&out_path).expect("save UI snapshot png");
+            }
+
+            // Also render & optionally snapshot the Personalize tab + toggled gallery styles!
+            if let Ok(pers_path) = std::env::var("IMGVIEW_PERSONALIZE_SNAPSHOT") {
+                let mut cfg_p = AppConfig::default();
+                cfg_p.gallery_accepted_border = false;
+                cfg_p.gallery_rejected_dim = false;
+                cfg_p.gallery_thumbnail_fill = true;
+                cfg_p.canvas_background = CanvasBackground::PureBlack;
+                cfg_p.accent_color = AccentColor::Emerald;
+                // Upload a tall portrait thumbnail on card 2 to visually verify crop-to-fill removes side bars!
+                let mut portrait_bgra = vec![0u8; 36 * 80 * 4];
+                for px in portrait_bgra.chunks_exact_mut(4) {
+                    px[0] = 175;
+                    px[1] = 120;
+                    px[2] = 65;
+                    px[3] = 255;
+                }
+                let _ = renderer.upload_thumbnail(&DecodedThumbnail {
+                    path: items[2].clone(),
+                    width: 36,
+                    height: 80,
+                    bgra: portrait_bgra,
+                    has_alpha: false,
+                });
+                let settings_p = SettingsState {
+                    open: true,
+                    tab: SettingsTab::Personalize,
+                    ..Default::default()
+                };
+                let filter_closed = FilterMenuState::default();
+                let search_closed = SearchBarState::default();
+                let outcome_p = renderer
+                    .render(&RenderFrameParams {
+                        camera: &cam,
+                        transform: ViewTransform::IDENTITY,
+                        img_tex_size: Some((640, 400)),
+                        img_has_alpha: false,
+                        config: &cfg_p,
+                        show_toolbar: true,
+                        show_gallery: true,
+                        toolbar: &toolbar,
+                        hovered_toolbar: None,
+                        gallery_items: &items,
+                        gallery_total_count: 3,
+                        gallery_filter: &GalleryFilter::default(),
+                        filter_menu: &filter_closed,
+                        search_bar: &search_closed,
+                        active_folder_index: Some(0),
+                        ratings: &ratings,
+                        gallery_state: &gallery_state,
+                        settings: &settings_p,
+                        info_hud_visible: false,
+                        current_path: Some(&items[0]),
+                        current_meta: None,
+                        anim_frame_info: None,
+                        histogram: None,
+                        toast_message: None,
+                        tooltip: None,
+                        interactive_motion: false,
+                        status_hint: None,
+                        suppress_empty_prompt: true,
+                    })
+                    .expect("headless personalize UI render");
+                assert_eq!(outcome_p, RenderOutcome::Ok);
+
+                if let Some(parent) = Path::new(&pers_path).parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let staging_props = D2D1_BITMAP_PROPERTIES1 {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    dpiX: dpi,
+                    dpiY: dpi,
+                    bitmapOptions: D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                    colorContext: std::mem::ManuallyDrop::new(None),
+                };
+                let staging = renderer
+                    .dev
+                    .d2d_context
+                    .CreateBitmap(D2D_SIZE_U { width: w_px, height: h_px }, None, 0, &staging_props)
+                    .unwrap();
+                staging.CopyFromBitmap(None, &target, None).unwrap();
+                let mapped = staging.Map(D2D1_MAP_OPTIONS_READ).unwrap();
+                let mut rgba_out = vec![0u8; (w_px as usize) * (h_px as usize) * 4];
+                for y in 0..(h_px as usize) {
+                    let src_row = std::slice::from_raw_parts(
+                        mapped.bits.add(y * mapped.pitch as usize),
+                        (w_px as usize) * 4,
+                    );
+                    let dst_row = &mut rgba_out[y * (w_px as usize) * 4..(y + 1) * (w_px as usize) * 4];
+                    for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                        d[0] = s[2];
+                        d[1] = s[1];
+                        d[2] = s[0];
+                        d[3] = 255;
+                    }
+                }
+                staging.Unmap().unwrap();
+                let img = image::RgbaImage::from_raw(w_px, h_px, rgba_out).unwrap();
+                img.save(&pers_path).expect("save personalize UI snapshot png");
             }
         }
     }

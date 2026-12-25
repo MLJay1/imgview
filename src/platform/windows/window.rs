@@ -575,6 +575,9 @@ impl WindowState {
     }
 
     fn show_toast(&mut self, msg: impl Into<String>) {
+        if !self.config.show_toasts {
+            return;
+        }
         self.toast = Some(ToastState::show(msg));
         unsafe {
             let _ = SetTimer(Some(self.hwnd), TIMER_TOAST_EXPIRE, TOAST_DURATION_MS, None);
@@ -1556,6 +1559,63 @@ impl WindowState {
             }
             SettingsHit::ToggleCheckerboard => {
                 self.config.checkerboard_transparency = !self.config.checkerboard_transparency;
+                self.save_config();
+                self.invalidate();
+                DeferredOp::None
+            }
+            SettingsHit::ToggleAcceptedBorder => {
+                self.config.gallery_accepted_border = !self.config.gallery_accepted_border;
+                self.save_config();
+                self.invalidate();
+                DeferredOp::None
+            }
+            SettingsHit::ToggleRejectedDim => {
+                self.config.gallery_rejected_dim = !self.config.gallery_rejected_dim;
+                self.save_config();
+                self.invalidate();
+                DeferredOp::None
+            }
+            SettingsHit::ToggleFlagDots => {
+                self.config.gallery_flag_dots = !self.config.gallery_flag_dots;
+                self.save_config();
+                self.invalidate();
+                DeferredOp::None
+            }
+            SettingsHit::ToggleStarBadges => {
+                self.config.gallery_star_badges = !self.config.gallery_star_badges;
+                self.save_config();
+                self.invalidate();
+                DeferredOp::None
+            }
+            SettingsHit::ToggleGalleryFilenames => {
+                self.config.gallery_filenames = !self.config.gallery_filenames;
+                self.save_config();
+                self.invalidate();
+                DeferredOp::None
+            }
+            SettingsHit::ToggleGalleryThumbnailFill => {
+                self.config.gallery_thumbnail_fill = !self.config.gallery_thumbnail_fill;
+                self.save_config();
+                self.invalidate();
+                DeferredOp::None
+            }
+            SettingsHit::ToggleShowToasts => {
+                self.config.show_toasts = !self.config.show_toasts;
+                if !self.config.show_toasts {
+                    self.toast = None;
+                }
+                self.save_config();
+                self.invalidate();
+                DeferredOp::None
+            }
+            SettingsHit::SetCanvasBackground(bg) => {
+                self.config.canvas_background = bg;
+                self.save_config();
+                self.invalidate();
+                DeferredOp::None
+            }
+            SettingsHit::SetAccentColor(acc) => {
+                self.config.accent_color = acc;
                 self.save_config();
                 self.invalidate();
                 DeferredOp::None
