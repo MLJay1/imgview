@@ -51,10 +51,13 @@ const ID_FULLSCREEN: usize = 1024;
 const ID_ALWAYS_ON_TOP: usize = 1025;
 const ID_INFO_HUD: usize = 1026;
 const ID_SLIDESHOW: usize = 1027;
-const ID_CYCLE_FILTER: usize = 1028;
+const ID_FILTER_MENU: usize = 1028;
 const ID_COPY_IMAGE: usize = 1029;
 const ID_DELETE_RECYCLE: usize = 1030;
 const ID_PROPERTIES: usize = 1031;
+const ID_OPEN_WITH: usize = 1032;
+const ID_SEARCH: usize = 1033;
+const ID_CLEAR_FILTERS: usize = 1034;
 
 fn fmt_menu_label(config: &AppConfig, text: &str, action: Option<Action>) -> Vec<u16> {
     let full = match action.and_then(|a| config.keybinds.get(&a)) {
@@ -114,8 +117,10 @@ pub fn show_canvas_context_menu(
             flags.is_raw,
         );
         add(ID_GALLERY, "Show Gallery Strip", Some(Action::ToggleGallery), flags.gallery_visible, true);
-        add(ID_CYCLE_FILTER, "Cycle Gallery Filter", Some(Action::CycleGalleryFilter), false, true);
-        add(ID_TOOLBAR, "Show Top Toolbar", None, flags.toolbar_visible, true);
+        add(ID_SEARCH, "Search Files…", Some(Action::ToggleSearch), false, true);
+        add(ID_FILTER_MENU, "Filter Gallery…", Some(Action::ToggleFilterMenu), false, true);
+        add(ID_CLEAR_FILTERS, "Clear Filters", Some(Action::ClearFilters), false, true);
+        add(ID_TOOLBAR, "Show Top Toolbar", Some(Action::ToggleToolbar), flags.toolbar_visible, true);
         add(
             ID_CHECKER,
             "Transparency Checkerboard",
@@ -155,6 +160,7 @@ pub fn show_canvas_context_menu(
         sep();
         add(ID_COPY_IMAGE, "Copy Image", Some(Action::CopyImage), false, flags.has_image);
         add(ID_COPY_PATH, "Copy File Path", Some(Action::CopyPath), false, flags.has_image);
+        add(ID_OPEN_WITH, "Open with…", None, false, flags.has_image);
         add(ID_REVEAL, "Reveal in File Manager", Some(Action::RevealInExplorer), false, flags.has_image);
         add(ID_PROPERTIES, "Properties…", Some(Action::FileProperties), false, flags.has_image);
         add(ID_DELETE_RECYCLE, "Move to Recycle Bin", Some(Action::DeleteToRecycleBin), false, flags.has_image);
@@ -205,8 +211,10 @@ pub fn show_hamburger_menu(
         add(ID_OPEN, "Open File…", Some(Action::OpenFile), false);
         sep();
         add(ID_GALLERY, "Show Gallery Strip", Some(Action::ToggleGallery), gallery_visible);
-        add(ID_CYCLE_FILTER, "Cycle Gallery Filter", Some(Action::CycleGalleryFilter), false);
-        add(ID_TOOLBAR, "Show Top Toolbar", None, toolbar_visible);
+        add(ID_SEARCH, "Search Files…", Some(Action::ToggleSearch), false);
+        add(ID_FILTER_MENU, "Filter Gallery…", Some(Action::ToggleFilterMenu), false);
+        add(ID_CLEAR_FILTERS, "Clear Filters", Some(Action::ClearFilters), false);
+        add(ID_TOOLBAR, "Show Top Toolbar", Some(Action::ToggleToolbar), toolbar_visible);
         add(ID_INFO_HUD, "EXIF & Histogram HUD", Some(Action::ToggleInfoHud), info_hud_visible);
         add(ID_FULLSCREEN, "Fullscreen", Some(Action::ToggleFullscreen), fullscreen);
         add(ID_ALWAYS_ON_TOP, "Always on Top", Some(Action::ToggleAlwaysOnTop), always_on_top);
@@ -244,8 +252,9 @@ fn decode_menu_cmd(id: usize) -> Option<MenuCommand> {
         ID_FLIP_V => Some(MenuCommand::Action(Action::FlipVertical)),
         ID_RAW_DEMOSAIC => Some(MenuCommand::Action(Action::ToggleRawDemosaic)),
         ID_GALLERY => Some(MenuCommand::Action(Action::ToggleGallery)),
-        ID_TOOLBAR => Some(MenuCommand::ToggleToolbar),
+        ID_TOOLBAR => Some(MenuCommand::Action(Action::ToggleToolbar)),
         ID_CHECKER => Some(MenuCommand::Action(Action::ToggleCheckerboard)),
+        ID_OPEN_WITH => Some(MenuCommand::OpenWith),
         ID_REVEAL => Some(MenuCommand::Action(Action::RevealInExplorer)),
         ID_COPY_PATH => Some(MenuCommand::CopyPath),
         ID_OPEN => Some(MenuCommand::Action(Action::OpenFile)),
@@ -261,7 +270,9 @@ fn decode_menu_cmd(id: usize) -> Option<MenuCommand> {
         ID_ALWAYS_ON_TOP => Some(MenuCommand::Action(Action::ToggleAlwaysOnTop)),
         ID_INFO_HUD => Some(MenuCommand::Action(Action::ToggleInfoHud)),
         ID_SLIDESHOW => Some(MenuCommand::Action(Action::ToggleSlideshow)),
-        ID_CYCLE_FILTER => Some(MenuCommand::Action(Action::CycleGalleryFilter)),
+        ID_FILTER_MENU => Some(MenuCommand::Action(Action::ToggleFilterMenu)),
+        ID_CLEAR_FILTERS => Some(MenuCommand::Action(Action::ClearFilters)),
+        ID_SEARCH => Some(MenuCommand::Action(Action::ToggleSearch)),
         ID_COPY_IMAGE => Some(MenuCommand::Action(Action::CopyImage)),
         ID_DELETE_RECYCLE => Some(MenuCommand::Action(Action::DeleteToRecycleBin)),
         ID_PROPERTIES => Some(MenuCommand::Action(Action::FileProperties)),

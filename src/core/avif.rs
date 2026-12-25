@@ -1,4 +1,5 @@
 use crate::core::canvas::ViewTransform;
+use crate::core::cr3::next_isom_box;
 use rav1d::include::dav1d::data::Dav1dData;
 use rav1d::include::dav1d::dav1d::{Dav1dContext, Dav1dSettings};
 use rav1d::include::dav1d::headers::*;
@@ -7,6 +8,7 @@ use rav1d::src::lib::{
     dav1d_close, dav1d_data_create, dav1d_data_unref, dav1d_default_settings, dav1d_get_picture,
     dav1d_open, dav1d_picture_unref, dav1d_send_data,
 };
+use std::borrow::Cow;
 use std::io::Cursor;
 use std::mem::MaybeUninit;
 use std::ptr::{self, NonNull};
@@ -27,71 +29,22 @@ struct AvifContainerMeta {
     orientation: ViewTransform,
 }
 
-#[derive(Clone, Copy)]
-struct BoxView<'a> {
-    typ: [u8; 4],
-    payload: &'a [u8],
-    next: usize,
-}
-
-fn next_isom_box(buf: &[u8], pos: usize) -> Option<BoxView<'_>> {
-    if pos + 8 > buf.len() {
-        return None;
-    }
-    let size32 = u32::from_be_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]) as u64;
-    let typ = [buf[pos + 4], buf[pos + 5], buf[pos + 6], buf[pos + 7]];
-    let (hdr_len, total_len) = if size32 == 1 {
-        if pos + 16 > buf.len() {
-            return None;
-        }
-        let size64 = u64::from_be_bytes([
-            buf[pos + 8],
-            buf[pos + 9],
-            buf[pos + 10],
-            buf[pos + 11],
-            buf[pos + 12],
-            buf[pos + 13],
-            buf[pos + 14],
-            buf[pos + 15],
-        ]);
-        if size64 < 16 {
-            return None;
-        }
-        (16usize, usize::try_from(size64).ok()?)
-    } else if size32 == 0 {
-        (8usize, buf.len() - pos)
-    } else {
-        if size32 < 8 {
-            return None;
-        }
-        (8usize, size32 as usize)
-    };
-    let end = pos.checked_add(total_len)?;
-    if end > buf.len() || pos + hdr_len > end {
-        return None;
-    }
-    Some(BoxView {
-        typ,
-        payload: &buf[pos + hdr_len..end],
-        next: end,
-    })
-}
-
 /// Parses primary-item `colr` (ICC profile), `irot` (rotation), and `imir` (mirror) properties
 /// from the AVIF ISOBMFF `meta -> pitm / iprp -> ipco + ipma` structure.
 fn parse_avif_container_meta(bytes: &[u8]) -> AvifContainerMeta {
     let mut meta_payload = None;
     let mut pos = 0usize;
-    while let Some(bx) = next_isom_box(bytes, pos) {
-        if &bx.typ == b"meta" && bx.payload.len() >= 4 {
+    while let Some(bx) = next_isom_box(bytes, pos, bytes.len()) {
+        let payload = &bytes[bx.payload_start..bx.end];
+        if &bx.typ == b"meta" && payload.len() >= 4 {
             // `meta` is a FullBox: 4-byte version+flags followed by child boxes.
-            meta_payload = Some(&bx.payload[4..]);
+            meta_payload = Some(&payload[4..]);
             break;
         }
-        if bx.next <= pos {
+        if bx.end <= pos {
             break;
         }
-        pos = bx.next;
+        pos = bx.end;
     }
     let Some(meta_children) = meta_payload else {
         return AvifContainerMeta::default();
@@ -100,28 +53,29 @@ fn parse_avif_container_meta(bytes: &[u8]) -> AvifContainerMeta {
     let mut primary_id: Option<u32> = None;
     let mut iprp_payload: Option<&[u8]> = None;
     let mut mpos = 0usize;
-    while let Some(bx) = next_isom_box(meta_children, mpos) {
-        if &bx.typ == b"pitm" && bx.payload.len() >= 6 {
-            let version = bx.payload[0];
+    while let Some(bx) = next_isom_box(meta_children, mpos, meta_children.len()) {
+        let payload = &meta_children[bx.payload_start..bx.end];
+        if &bx.typ == b"pitm" && payload.len() >= 6 {
+            let version = payload[0];
             primary_id = if version == 0 {
-                Some(u32::from(u16::from_be_bytes([bx.payload[4], bx.payload[5]])))
-            } else if bx.payload.len() >= 8 {
+                Some(u32::from(u16::from_be_bytes([payload[4], payload[5]])))
+            } else if payload.len() >= 8 {
                 Some(u32::from_be_bytes([
-                    bx.payload[4],
-                    bx.payload[5],
-                    bx.payload[6],
-                    bx.payload[7],
+                    payload[4],
+                    payload[5],
+                    payload[6],
+                    payload[7],
                 ]))
             } else {
                 None
             };
         } else if &bx.typ == b"iprp" {
-            iprp_payload = Some(bx.payload);
+            iprp_payload = Some(payload);
         }
-        if bx.next <= mpos {
+        if bx.end <= mpos {
             break;
         }
-        mpos = bx.next;
+        mpos = bx.end;
     }
 
     let Some(iprp) = iprp_payload else {
@@ -131,18 +85,18 @@ fn parse_avif_container_meta(bytes: &[u8]) -> AvifContainerMeta {
     let mut properties: Vec<([u8; 4], &[u8])> = Vec::new();
     let mut primary_prop_indices: Vec<usize> = Vec::new();
     let mut ipos = 0usize;
-    while let Some(bx) = next_isom_box(iprp, ipos) {
+    while let Some(bx) = next_isom_box(iprp, ipos, iprp.len()) {
+        let p = &iprp[bx.payload_start..bx.end];
         if &bx.typ == b"ipco" {
             let mut cpos = 0usize;
-            while let Some(prop) = next_isom_box(bx.payload, cpos) {
-                properties.push((prop.typ, prop.payload));
-                if prop.next <= cpos {
+            while let Some(prop) = next_isom_box(p, cpos, p.len()) {
+                properties.push((prop.typ, &p[prop.payload_start..prop.end]));
+                if prop.end <= cpos {
                     break;
                 }
-                cpos = prop.next;
+                cpos = prop.end;
             }
-        } else if &bx.typ == b"ipma" && bx.payload.len() >= 8 {
-            let p = bx.payload;
+        } else if &bx.typ == b"ipma" && p.len() >= 8 {
             let version = p[0];
             let flags = u32::from_be_bytes([0, p[1], p[2], p[3]]);
             let entry_count = u32::from_be_bytes([p[4], p[5], p[6], p[7]]) as usize;
@@ -191,10 +145,10 @@ fn parse_avif_container_meta(bytes: &[u8]) -> AvifContainerMeta {
                 }
             }
         }
-        if bx.next <= ipos {
+        if bx.end <= ipos {
             break;
         }
-        ipos = bx.next;
+        ipos = bx.end;
     }
 
     let mut out = AvifContainerMeta::default();
@@ -361,11 +315,13 @@ fn pic_matrix(pic: &Dav1dPicture) -> MatrixKind {
     }
 }
 
-/// Extracts plane `plane_idx` as tightly-packed 8-bit rows (downshifting 10/12/16-bit samples cleanly).
-fn extract_plane_u8(
-    pic: &Dav1dPicture,
+/// Extracts plane `plane_idx` as 8-bit rows — zero-copy borrowing directly from `Dav1dPicture`
+/// for 8-bit images (eliminating 3 full-plane heap allocations & copies!), or packing/downshifting
+/// 10/12/16-bit samples cleanly.
+fn extract_plane_u8<'a>(
+    pic: &'a Dav1dPicture,
     plane_idx: usize,
-) -> Result<(Vec<u8>, u32, u32, usize), String> {
+) -> Result<(Cow<'a, [u8]>, u32, u32, usize), String> {
     let ptr = pic.data[plane_idx].ok_or_else(|| "AVIF missing pixel plane".to_string())?;
     let (ss_hor, ss_ver) = match (plane_idx != 0, pic.p.layout) {
         (false, _) | (true, DAV1D_PIXEL_LAYOUT_I444) => (0u32, 0u32),
@@ -393,23 +349,18 @@ fn extract_plane_u8(
     let total_src = stride
         .checked_mul(h as usize)
         .ok_or_else(|| "AVIF plane buffer overflow".to_string())?;
-    let total_dst = (w as usize)
-        .checked_mul(h as usize)
-        .ok_or_else(|| "AVIF output buffer overflow".to_string())?;
 
+    let slice = unsafe { std::slice::from_raw_parts(ptr.as_ptr().cast::<u8>(), total_src) };
     if bpc <= 8 {
-        let slice = unsafe { std::slice::from_raw_parts(ptr.as_ptr().cast::<u8>(), total_src) };
-        let mut packed = Vec::with_capacity(total_dst);
-        for row in 0..(h as usize) {
-            let start = row * stride;
-            packed.extend_from_slice(&slice[start..start + (w as usize)]);
-        }
-        Ok((packed, w, h, w as usize))
+        // Zero-copy borrow with native dav1d stride!
+        Ok((Cow::Borrowed(slice), w, h, stride))
     } else {
+        let total_dst = (w as usize)
+            .checked_mul(h as usize)
+            .ok_or_else(|| "AVIF output buffer overflow".to_string())?;
         let shift = (bpc - 8) as u32;
         let max_val = (1u32 << bpc) - 1;
         let round = 1u32 << (shift.saturating_sub(1));
-        let slice = unsafe { std::slice::from_raw_parts(ptr.as_ptr().cast::<u8>(), total_src) };
         let mut packed = Vec::with_capacity(total_dst);
         for row in 0..(h as usize) {
             let start = row * stride;
@@ -420,7 +371,7 @@ fn extract_plane_u8(
                 packed.push(v8);
             }
         }
-        Ok((packed, w, h, w as usize))
+        Ok((Cow::Owned(packed), w, h, w as usize))
     }
 }
 
@@ -520,23 +471,28 @@ pub fn decode_avif_bytes(bytes: &[u8]) -> Result<AvifDecoded, String> {
     if let Some(alpha_data) = avif.alpha_item.take() {
         let alpha_pic = decoder.decode_item(&alpha_data)?;
         let alpha_range = pic_range(alpha_pic);
-        let (a_buf, aw, ah, _) = extract_plane_u8(alpha_pic, 0)?;
+        let (a_buf, aw, ah, a_stride) = extract_plane_u8(alpha_pic, 0)?;
         if aw == width && ah == height {
-            for (px, &a_raw) in bgra.chunks_exact_mut(4).zip(a_buf.iter()) {
-                let a = if matches!(alpha_range, YuvRange::Limited) {
-                    limited_luma_to_full_u8(a_raw)
-                } else {
-                    a_raw
-                };
-                if a != 255 {
-                    has_alpha = true;
-                }
-                px[3] = a;
-                if avif.premultiplied_alpha && a > 0 && a < 255 {
-                    let a32 = u32::from(a);
-                    px[0] = ((u32::from(px[0]) * 255 + a32 / 2) / a32).min(255) as u8;
-                    px[1] = ((u32::from(px[1]) * 255 + a32 / 2) / a32).min(255) as u8;
-                    px[2] = ((u32::from(px[2]) * 255 + a32 / 2) / a32).min(255) as u8;
+            let row_px = width as usize;
+            for y in 0..(height as usize) {
+                let a_row = &a_buf[y * a_stride..y * a_stride + row_px];
+                let dst_row = &mut bgra[y * row_px * 4..(y + 1) * row_px * 4];
+                for (px, &a_raw) in dst_row.chunks_exact_mut(4).zip(a_row.iter()) {
+                    let a = if matches!(alpha_range, YuvRange::Limited) {
+                        limited_luma_to_full_u8(a_raw)
+                    } else {
+                        a_raw
+                    };
+                    if a != 255 {
+                        has_alpha = true;
+                    }
+                    px[3] = a;
+                    if avif.premultiplied_alpha && a > 0 && a < 255 {
+                        let a32 = u32::from(a);
+                        px[0] = ((u32::from(px[0]) * 255 + a32 / 2) / a32).min(255) as u8;
+                        px[1] = ((u32::from(px[1]) * 255 + a32 / 2) / a32).min(255) as u8;
+                        px[2] = ((u32::from(px[2]) * 255 + a32 / 2) / a32).min(255) as u8;
+                    }
                 }
             }
         }

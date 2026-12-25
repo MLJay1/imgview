@@ -4,16 +4,19 @@ use std::path::Path;
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
 use windows::Win32::Graphics::Gdi::{BITMAPINFOHEADER, BI_RGB};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, RegisterClipboardFormatW,
+    SetClipboardData,
 };
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::UI::Shell::{
-    SHFileOperationW, SHObjectProperties, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_WANTNUKEWARNING,
-    FO_DELETE, SHFILEOPSTRUCTW, SHOP_FILEPATH,
+    SHFileOperationW, SHObjectProperties, SHOpenWithDialog, FOF_ALLOWUNDO, FOF_NOCONFIRMATION,
+    FOF_WANTNUKEWARNING, FO_DELETE, OAIF_ALLOW_REGISTRATION, OAIF_EXEC, OPENASINFO,
+    SHFILEOPSTRUCTW, SHOP_FILEPATH,
 };
 use windows::core::{w, PCWSTR};
 
 const CF_DIB_ID: u32 = 8;
+const CF_UNICODETEXT_ID: u32 = 13;
 
 fn clean_windows_path(path: &Path) -> String {
     let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
@@ -95,6 +98,56 @@ pub fn show_file_properties(hwnd: HWND, path: &Path) -> Result<(), String> {
         Ok(())
     } else {
         Err("Failed to open Windows File Properties".into())
+    }
+}
+
+/// Opens the native Windows "Open with" app chooser dialog for `path`.
+pub fn open_with_dialog(hwnd: HWND, path: &Path) -> Result<(), String> {
+    if !path.exists() {
+        return Err("File no longer exists on disk".into());
+    }
+    let clean = clean_windows_path(path);
+    let wide: Vec<u16> = std::ffi::OsStr::new(&clean)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let info = OPENASINFO {
+        pcszFile: PCWSTR(wide.as_ptr()),
+        pcszClass: PCWSTR::null(),
+        oaifInFlags: OAIF_ALLOW_REGISTRATION | OAIF_EXEC,
+    };
+    match unsafe { SHOpenWithDialog(Some(hwnd), &info) } {
+        Ok(()) => Ok(()),
+        // HRESULT_FROM_WIN32(ERROR_CANCELLED) == 0x800704C7 — user cancelling is not an error.
+        Err(err) if err.code().0 == 0x800704C7u32 as i32 => Ok(()),
+        Err(err) => Err(format!("Open With dialog failed: {err}")),
+    }
+}
+
+/// Reads plain UTF-16 text from the Windows clipboard (for Ctrl+V paste in the search bar).
+pub fn read_text_from_clipboard(hwnd: HWND) -> Option<String> {
+    unsafe {
+        if OpenClipboard(Some(hwnd)).is_err() {
+            return None;
+        }
+        let result = (|| -> Option<String> {
+            let handle = GetClipboardData(CF_UNICODETEXT_ID).ok()?;
+            let hmem = HGLOBAL(handle.0);
+            let ptr = GlobalLock(hmem) as *const u16;
+            if ptr.is_null() {
+                return None;
+            }
+            let mut len = 0usize;
+            while len < 1024 && *ptr.add(len) != 0 {
+                len += 1;
+            }
+            let slice = std::slice::from_raw_parts(ptr, len);
+            let text = String::from_utf16_lossy(slice);
+            let _ = GlobalUnlock(hmem);
+            Some(text)
+        })();
+        let _ = CloseClipboard();
+        result
     }
 }
 

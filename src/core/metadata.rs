@@ -1,3 +1,4 @@
+use crate::core::cr3::{read_tiff_u16 as read_u16_e, read_tiff_u32 as read_u32_e};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -342,26 +343,6 @@ pub fn patch_xmp_packet(existing: Option<&str>, meta: ImageRatingMeta) -> String
 const TAG_EXIF_RATING: u16 = 0x4746;
 const TAG_EXIF_RATING_PERCENT: u16 = 0x4749;
 const TIFF_TYPE_SHORT: u16 = 3;
-
-#[inline]
-fn read_u16_e(buf: &[u8], off: usize, le: bool) -> u16 {
-    let b = [buf[off], buf[off + 1]];
-    if le {
-        u16::from_le_bytes(b)
-    } else {
-        u16::from_be_bytes(b)
-    }
-}
-
-#[inline]
-fn read_u32_e(buf: &[u8], off: usize, le: bool) -> u32 {
-    let b = [buf[off], buf[off + 1], buf[off + 2], buf[off + 3]];
-    if le {
-        u32::from_le_bytes(b)
-    } else {
-        u32::from_be_bytes(b)
-    }
-}
 
 #[inline]
 fn write_u16_e(buf: &mut [u8], off: usize, val: u16, le: bool) {

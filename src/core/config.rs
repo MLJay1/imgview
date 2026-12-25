@@ -77,7 +77,10 @@ pub enum Action {
     ToggleReject,
     ToggleRawDemosaic,
     ToggleGallery,
-    CycleGalleryFilter,
+    ToggleToolbar,
+    ToggleSearch,
+    ToggleFilterMenu,
+    ClearFilters,
     ToggleCheckerboard,
     ToggleFullscreen,
     ToggleAlwaysOnTop,
@@ -122,7 +125,10 @@ impl Action {
             Self::ToggleReject => "Reject (DigiKam Reject)",
             Self::ToggleRawDemosaic => "Toggle RAW Direct Demosaic",
             Self::ToggleGallery => "Toggle Gallery Strip",
-            Self::CycleGalleryFilter => "Cycle Gallery Filter",
+            Self::ToggleToolbar => "Show / Hide Top Toolbar",
+            Self::ToggleSearch => "Search Files in Folder",
+            Self::ToggleFilterMenu => "Toggle Filter Dropdown",
+            Self::ClearFilters => "Clear All Filters",
             Self::ToggleCheckerboard => "Toggle Transparency Checkerboard",
             Self::ToggleFullscreen => "Toggle Fullscreen",
             Self::ToggleAlwaysOnTop => "Always on Top",
@@ -168,6 +174,15 @@ impl KeyChord {
         Self {
             ctrl: true,
             shift: false,
+            alt: false,
+            key: key.to_string(),
+        }
+    }
+
+    pub fn ctrl_shift(key: &str) -> Self {
+        Self {
+            ctrl: true,
+            shift: true,
             alt: false,
             key: key.to_string(),
         }
@@ -337,7 +352,10 @@ pub fn default_keybinds() -> BTreeMap<Action, KeyChord> {
     map.insert(Action::ToggleReject, KeyChord::new("R"));
     map.insert(Action::ToggleRawDemosaic, KeyChord::new("D"));
     map.insert(Action::ToggleGallery, KeyChord::new("G"));
-    map.insert(Action::CycleGalleryFilter, KeyChord::ctrl("F"));
+    map.insert(Action::ToggleToolbar, KeyChord::ctrl("T"));
+    map.insert(Action::ToggleSearch, KeyChord::ctrl("F"));
+    map.insert(Action::ToggleFilterMenu, KeyChord::ctrl_shift("F"));
+    map.insert(Action::ClearFilters, KeyChord::ctrl_shift("X"));
     map.insert(Action::ToggleCheckerboard, KeyChord::new("B"));
     map.insert(Action::ToggleFullscreen, KeyChord::new("F11"));
     map.insert(Action::ToggleAlwaysOnTop, KeyChord::new("T"));

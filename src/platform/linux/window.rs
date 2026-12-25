@@ -7,10 +7,10 @@ use crate::core::config::{
     Action, AppConfig, DoubleClickAction, KeyChord, TrackpadZoomModifier, WheelBehavior,
 };
 use crate::core::decode::{
-    decode_animation, decode_file, is_cr3_extension, is_raw_extension, DecodedAnimation, DecodeMode,
-    DecodedImage, ImageMeta,
+    decode_animation, decode_file, has_fast_scrub_preview, is_cr3_extension, is_raw_extension,
+    DecodedAnimation, DecodeMode, DecodedImage, ImageMeta,
 };
-use crate::core::folder::{FolderIndex, GalleryFilter};
+use crate::core::folder::FolderIndex;
 use crate::core::histogram::{compute_histogram, HistogramData};
 use crate::core::metadata::{
     record_self_write, supports_embedded_metadata, ImageRatingMeta, MetadataEvent, MetadataWorker,
@@ -20,11 +20,13 @@ use crate::core::thumbnails::{
     recommended_thumb_max_dim, thumbnail_from_decoded, ThumbnailScheduler,
 };
 use crate::core::ui::{
-    compute_settings_layout, compute_toolbar_layout, find_sidecar_if_exists, format_titlebar,
-    hit_test_settings, is_anim_candidate, ordered_titlebar_fields, prioritize_thumbnail_indices,
-    settings_tooltip, titlebar_insert_index, toolbar_tooltip, ContextMenuFlags, GalleryDragState,
-    GalleryState, MenuCommand, SettingsHit, SettingsState, TitlebarDragState, ToastState,
-    ToolbarIcon, ToolbarLayout, TooltipState, GALLERY_HEIGHT_DIP, TOOLBAR_HEIGHT_DIP,
+    compute_filter_menu_layout, compute_search_bar_layout, compute_settings_layout,
+    compute_toolbar_layout, directional_scrub_thumb_indices, find_sidecar_if_exists,
+    format_titlebar, hit_test_filter_menu, hit_test_settings, ordered_titlebar_fields,
+    prioritize_thumbnail_indices, settings_tooltip, titlebar_insert_index, toolbar_tooltip,
+    ContextMenuFlags, FilterMenuHit, FilterMenuState, GalleryDragState, GalleryState, MenuCommand,
+    SearchBarState, SettingsHit, SettingsState, TitlebarDragState, ToastState, ToolbarIcon,
+    ToolbarLayout, TooltipState, GALLERY_HEIGHT_DIP, TOOLBAR_HEIGHT_DIP,
 };
 use crate::platform::linux::folder_watch::{scan_folder_natural, FolderWatcher};
 use crate::platform::linux::menu::{
@@ -36,7 +38,7 @@ use crate::platform::linux::register::{register_default_app, unregister_default_
 use crate::platform::linux::renderer::{RenderFrameParams, RenderOutcome, WgpuRenderer};
 use crate::platform::linux::reveal::reveal_in_file_manager;
 use crate::platform::linux::shell_ops::{
-    move_to_recycle_bin, show_file_properties, LinuxClipboard,
+    move_to_recycle_bin, open_with_dialog, show_file_properties, LinuxClipboard,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -49,13 +51,13 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy}
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{Fullscreen, Icon, Window, WindowAttributes, WindowId, WindowLevel};
 
-const SETTLE_HQ_DELAY_MS: u64 = 80;
-const PREFETCH_PROMOTE_DELAY_MS: u64 = 100;
-const RAPID_SCRUB_WINDOW_MS: u64 = 240;
+const SETTLE_HQ_DELAY_MS: u64 = 60;
+const PREFETCH_PROMOTE_DELAY_MS: u64 = 50;
+const RAPID_SCRUB_WINDOW_MS: u64 = 180;
 const TOAST_DURATION_MS: u64 = 2450;
 const TOOLTIP_DELAY_MS: u64 = 450;
 const TITLEBAR_THROTTLE_MS: u64 = 50;
-const PREFETCH_AHEAD: usize = 3;
+const PREFETCH_AHEAD: usize = 6;
 const MAX_UNDO_PER_IMAGE: usize = 64;
 const DOUBLE_CLICK_MS: u64 = 400;
 
@@ -171,6 +173,7 @@ struct LinuxState {
     demosaicing_current: bool,
     last_nav_dir: i8,
     last_open_time: Instant,
+    key_auto_repeat: bool,
     decode_generation: u64,
     loading_initial: bool,
     status_hint: Option<String>,
@@ -178,6 +181,8 @@ struct LinuxState {
     gallery_state: GalleryState,
     gallery_drag: Option<GalleryDragState>,
     last_synced_gallery_index: Option<usize>,
+    filter_menu: FilterMenuState,
+    search_bar: SearchBarState,
     settings: SettingsState,
     popup_menu: Option<PopupMenu>,
     info_hud_visible: bool,
@@ -220,11 +225,14 @@ impl LinuxState {
 
     fn is_gallery_shown(&self) -> bool {
         let visible = if self.fullscreen {
-            self.fullscreen_gallery_override
+            self.fullscreen_gallery_override || self.search_bar.open
         } else {
-            self.config.gallery_visible
+            self.config.gallery_visible || self.search_bar.open
         };
-        visible && !self.folder_index.items.is_empty()
+        visible
+            && (!self.folder_index.items.is_empty()
+                || (!self.folder_index.all_items.is_empty()
+                    && (self.folder_index.has_active_filter_or_search() || self.search_bar.open)))
     }
 
     fn viewport_px(&self) -> ViewportRect {
@@ -287,6 +295,7 @@ impl LinuxState {
             self.current_is_raw(),
             self.current_raw_demosaiced(),
             self.is_gallery_shown(),
+            self.filter_menu.open || self.folder_index.filter.is_active(),
         )
     }
 
@@ -452,22 +461,32 @@ impl LinuxState {
     }
 
     fn request_visible_thumbnails(&self) {
-        if !self.is_gallery_shown() {
+        let count = self.folder_index.items.len();
+        if count == 0 {
             return;
         }
-        let (cw_dip, ch_dip) = self.renderer.client_size_dip();
-        let visible = self
-            .gallery_state
-            .visible_items(self.folder_index.items.len(), cw_dip, ch_dip);
-        let (Some(first), Some(last)) = (visible.first(), visible.last()) else {
+        let ordered = if self.is_gallery_shown() {
+            let (cw_dip, ch_dip) = self.renderer.client_size_dip();
+            let visible = self.gallery_state.visible_items(count, cw_dip, ch_dip);
+            let (Some(first), Some(last)) = (visible.first(), visible.last()) else {
+                return;
+            };
+            prioritize_thumbnail_indices(
+                count,
+                first.index,
+                last.index + 1,
+                self.folder_index.current_index,
+            )
+        } else if let Some(cur) = self.folder_index.current_index {
+            directional_scrub_thumb_indices(
+                count,
+                cur,
+                self.last_nav_dir,
+                self.config.gallery_overflow,
+            )
+        } else {
             return;
         };
-        let ordered = prioritize_thumbnail_indices(
-            self.folder_index.items.len(),
-            first.index,
-            last.index + 1,
-            self.folder_index.current_index,
-        );
         let missing: Vec<PathBuf> = ordered
             .into_iter()
             .filter_map(|i| self.folder_index.items.get(i))
@@ -480,25 +499,52 @@ impl LinuxState {
     }
 
     fn sync_gallery_to_active(&mut self) {
-        if !self.is_gallery_shown() {
-            return;
-        }
-        let Some(cur) = self.folder_index.current_index else {
-            return;
-        };
-        if self.last_synced_gallery_index == Some(cur) {
-            return;
-        }
         let (cw_dip, _) = self.renderer.client_size_dip();
-        if self.last_synced_gallery_index.is_none() {
-            self.gallery_state
-                .center_on(cur, self.folder_index.items.len(), cw_dip);
+        let count = self.folder_index.items.len();
+        if let Some(cur) = self.folder_index.current_index {
+            if self.last_synced_gallery_index != Some(cur) {
+                if self.last_synced_gallery_index.is_none() {
+                    self.gallery_state.center_on(cur, count, cw_dip);
+                } else {
+                    self.gallery_state.ensure_visible(cur, count, cw_dip);
+                }
+                self.last_synced_gallery_index = Some(cur);
+            }
         } else {
-            self.gallery_state
-                .ensure_visible(cur, self.folder_index.items.len(), cw_dip);
+            self.gallery_state.clamp_scroll(count, cw_dip);
+            self.last_synced_gallery_index = None;
         }
-        self.last_synced_gallery_index = Some(cur);
         self.request_visible_thumbnails();
+    }
+
+    fn prefetch_missing_folder_metadata(&self) {
+        let missing: Vec<PathBuf> = self
+            .folder_index
+            .all_items
+            .iter()
+            .filter(|p| !self.rating_cache.contains_key(*p))
+            .cloned()
+            .collect();
+        if !missing.is_empty() {
+            self.meta_worker.request_read_batch(missing);
+        }
+    }
+
+    fn rebuild_gallery_filter_and_search(&mut self) {
+        if self.folder_index.filter.needs_metadata() {
+            self.prefetch_missing_folder_metadata();
+        }
+        let was_shown = self.is_gallery_shown();
+        let active = self.current_path.clone();
+        self.folder_index
+            .rebuild_filtered_items(&self.rating_cache, active.as_deref());
+        if was_shown != self.is_gallery_shown() {
+            self.refit_if_needed();
+        }
+        self.last_synced_gallery_index = None;
+        self.sync_gallery_to_active();
+        self.update_title(true);
+        self.request_redraw();
     }
 
     fn ensure_folder_loaded(&mut self, path: &Path) {
@@ -515,7 +561,11 @@ impl LinuxState {
             self.sync_gallery_to_active();
             return;
         }
-        self.folder_index.filter = GalleryFilter::All;
+        self.folder_index.filter.clear();
+        self.folder_index.search_query.clear();
+        self.search_bar.close_and_clear();
+        self.filter_menu.open = false;
+        self.filter_menu.hovered_hit = None;
         self.folder_index.clear(parent.clone());
         self.last_synced_gallery_index = None;
         spawn_folder_scan(self.proxy.clone(), parent.clone());
@@ -537,11 +587,19 @@ impl LinuxState {
     }
 
     fn schedule_neighbor_prefetch(&mut self, promote_next_to_vram: bool, rapid_scrub: bool) {
+        let lookahead = if rapid_scrub { 8 } else { PREFETCH_AHEAD };
         let neighbors = self.folder_index.prefetch_neighbors_directional(
-            PREFETCH_AHEAD,
+            lookahead,
             self.last_nav_dir,
             self.config.gallery_overflow,
         );
+        if promote_next_to_vram {
+            let mut keep = neighbors.clone();
+            if let Some(ref cur) = self.current_path {
+                keep.push(cur.clone());
+            }
+            self.ram_cache.retain_neighbors(&keep);
+        }
         if neighbors.is_empty() {
             return;
         }
@@ -560,9 +618,15 @@ impl LinuxState {
             if self.renderer.has_vram_cached(&key) || self.ram_cache.contains_full(&key) {
                 continue;
             }
+            let want_compact = mode == DecodeMode::FastPreview
+                && has_fast_scrub_preview(p)
+                && (rapid_scrub || (is_cr3_extension(p) && idx > 0) || idx >= 2);
+            if want_compact && self.ram_cache.contains(&key) {
+                continue;
+            }
             reqs.push(PrefetchRequest {
                 key,
-                compact_cr3: rapid_scrub && is_cr3_extension(p) && mode == DecodeMode::FastPreview,
+                compact_cr3: want_compact,
             });
         }
         if !reqs.is_empty() {
@@ -578,8 +642,9 @@ impl LinuxState {
         }
         let now = Instant::now();
         let rapid_scrub = !same_path
-            && now.duration_since(self.last_open_time)
-                < Duration::from_millis(RAPID_SCRUB_WINDOW_MS);
+            && (self.key_auto_repeat
+                || now.duration_since(self.last_open_time)
+                    < Duration::from_millis(RAPID_SCRUB_WINDOW_MS));
         self.last_open_time = now;
 
         self.decode_generation = self.decode_generation.wrapping_add(1);
@@ -589,6 +654,9 @@ impl LinuxState {
         self.demosaicing_current = false;
         self.ensure_folder_loaded(&path);
         self.request_metadata_if_needed(&path);
+        if !preserve_camera_for_same_path {
+            self.schedule_hq_settle();
+        }
 
         let prev_effective_w = if preserve_camera_for_same_path && same_path {
             self.effective_texture_size().map(|(w, _)| w)
@@ -599,6 +667,7 @@ impl LinuxState {
         let key = CacheKey::new(path.clone(), mode);
 
         if let Some(meta) = self.renderer.activate_vram_cached(&key) {
+            let is_animated = meta.is_animated;
             self.current_meta = Some(meta);
             self.loading_initial = false;
             self.apply_camera_after_switch(prev_effective_w);
@@ -606,7 +675,7 @@ impl LinuxState {
             self.schedule_neighbor_prefetch(false, rapid_scrub);
             self.timer_prefetch_promote =
                 Some(Instant::now() + Duration::from_millis(PREFETCH_PROMOTE_DELAY_MS));
-            if is_anim_candidate(&path) && self.active_anim.is_none() {
+            if is_animated && self.active_anim.is_none() {
                 spawn_anim_decode(self.proxy.clone(), path, self.decode_generation);
             }
             self.update_title(true);
@@ -616,11 +685,11 @@ impl LinuxState {
 
         if let Some(decoded) = self.ram_cache.take(&key) {
             let is_prog = decoded.meta.is_progressive_preview;
+            let is_animated = decoded.meta.is_animated;
             self.current_meta = Some(decoded.meta.clone());
             self.loading_initial = false;
             if is_prog {
                 self.renderer.upload_progressive_frame(
-                    key.clone(),
                     decoded.meta.texture_width,
                     decoded.meta.texture_height,
                     &decoded.bgra,
@@ -650,7 +719,7 @@ impl LinuxState {
             self.schedule_neighbor_prefetch(false, rapid_scrub);
             self.timer_prefetch_promote =
                 Some(Instant::now() + Duration::from_millis(PREFETCH_PROMOTE_DELAY_MS));
-            if is_anim_candidate(&path) {
+            if is_animated {
                 spawn_anim_decode(self.proxy.clone(), path, self.decode_generation);
             }
             self.update_title(true);
@@ -663,9 +732,19 @@ impl LinuxState {
             self.demosaicing_current = true;
             self.show_toast("Demosaicing RAW…");
         }
-        if rapid_scrub && is_cr3_extension(&path) && mode == DecodeMode::FastPreview {
-            self.scheduler
-                .request_target_compact(key, self.decode_generation);
+        if rapid_scrub && mode == DecodeMode::FastPreview {
+            let showed_thumb = self.renderer.activate_thumbnail_as_preview(&path);
+            if let Some((tw, th, has_alpha)) = showed_thumb {
+                self.loading_initial = false;
+                self.current_meta = Some(ImageMeta::thumbnail_preview(&path, tw, th, has_alpha));
+                self.apply_camera_after_switch(None);
+            }
+            if has_fast_scrub_preview(&path) {
+                self.scheduler
+                    .request_target_compact(key, self.decode_generation);
+            } else if showed_thumb.is_none() {
+                self.scheduler.request_target(key, self.decode_generation);
+            }
         } else {
             self.scheduler.request_target(key, self.decode_generation);
         }
@@ -727,11 +806,11 @@ impl LinuxState {
 
                 if is_prog {
                     self.renderer.upload_progressive_frame(
-                        event.key.clone(),
                         decoded.meta.texture_width,
                         decoded.meta.texture_height,
                         &decoded.bgra,
                     );
+                    self.schedule_neighbor_prefetch(false, true);
                 } else {
                     self.demosaicing_current = false;
                     self.renderer.upload_and_cache(
@@ -749,7 +828,7 @@ impl LinuxState {
                         self.renderer.upload_thumbnail(&thumb);
                     }
                     self.schedule_neighbor_prefetch(false, false);
-                    if is_anim_candidate(&event.key.path) && self.active_anim.is_none() {
+                    if decoded.meta.is_animated && self.active_anim.is_none() {
                         spawn_anim_decode(
                             self.proxy.clone(),
                             event.key.path.clone(),
@@ -813,15 +892,8 @@ impl LinuxState {
             self.config.enable_xmp_sidecars,
             self.config.preserve_mtime_on_rate,
         );
-        if self.folder_index.filter != GalleryFilter::All {
-            let was_shown = self.is_gallery_shown();
-            let filter = self.folder_index.filter;
-            self.folder_index
-                .apply_filter(filter, &self.rating_cache, Some(&path));
-            if was_shown != self.is_gallery_shown() {
-                self.refit_if_needed();
-            }
-            self.sync_gallery_to_active();
+        if self.folder_index.filter.needs_metadata() {
+            self.rebuild_gallery_filter_and_search();
         }
         self.show_toast(label);
         self.update_title(true);
@@ -849,15 +921,8 @@ impl LinuxState {
             self.config.enable_xmp_sidecars,
             self.config.preserve_mtime_on_rate,
         );
-        if self.folder_index.filter != GalleryFilter::All {
-            let was_shown = self.is_gallery_shown();
-            let filter = self.folder_index.filter;
-            self.folder_index
-                .apply_filter(filter, &self.rating_cache, Some(&path));
-            if was_shown != self.is_gallery_shown() {
-                self.refit_if_needed();
-            }
-            self.sync_gallery_to_active();
+        if self.folder_index.filter.needs_metadata() {
+            self.rebuild_gallery_filter_and_search();
         }
         self.show_toast("Undid metadata edit");
         self.update_title(true);
@@ -891,6 +956,7 @@ impl LinuxState {
             ToolbarIcon::Checkerboard => self.handle_action(Action::ToggleCheckerboard),
             ToolbarIcon::RawDemosaic => self.handle_action(Action::ToggleRawDemosaic),
             ToolbarIcon::Gallery => self.handle_action(Action::ToggleGallery),
+            ToolbarIcon::Filter => self.handle_action(Action::ToggleFilterMenu),
             ToolbarIcon::Reveal => self.handle_action(Action::RevealInExplorer),
             ToolbarIcon::OpenFile => self.handle_action(Action::OpenFile),
             ToolbarIcon::Menu => {
@@ -916,11 +982,12 @@ impl LinuxState {
     fn handle_menu_command(&mut self, cmd: MenuCommand) {
         match cmd {
             MenuCommand::Action(action) => self.handle_action(action),
-            MenuCommand::ToggleToolbar => {
-                self.config.toolbar_visible = !self.config.toolbar_visible;
-                self.save_config();
-                self.refit_if_needed();
-                self.request_redraw();
+            MenuCommand::OpenWith => {
+                if let Some(ref p) = self.current_path
+                    && let Err(e) = open_with_dialog(p)
+                {
+                    self.show_toast(e);
+                }
             }
             MenuCommand::CopyPath => self.handle_action(Action::CopyPath),
             MenuCommand::ExportConfig => {
@@ -1181,36 +1248,52 @@ impl LinuxState {
                 self.sync_gallery_to_active();
                 self.request_redraw();
             }
-            Action::CycleGalleryFilter => {
-                let was_shown = self.is_gallery_shown();
-                let next = self.folder_index.filter.next();
-                if next != GalleryFilter::All {
-                    let missing: Vec<PathBuf> = self
-                        .folder_index
-                        .all_items
-                        .iter()
-                        .filter(|p| !self.rating_cache.contains_key(*p))
-                        .cloned()
-                        .collect();
-                    if !missing.is_empty() {
-                        self.meta_worker.request_read_batch(missing);
-                    }
+            Action::ToggleToolbar => {
+                self.config.toolbar_visible = !self.config.toolbar_visible;
+                if !self.config.toolbar_visible {
+                    self.filter_menu.open = false;
                 }
-                let active = self.current_path.clone();
-                self.folder_index
-                    .apply_filter(next, &self.rating_cache, active.as_deref());
-                if was_shown != self.is_gallery_shown() {
-                    self.refit_if_needed();
-                }
-                self.last_synced_gallery_index = None;
-                self.sync_gallery_to_active();
-                self.show_toast(format!(
-                    "Filter: {} ({}/{})",
-                    next.label(),
-                    self.folder_index.items.len(),
-                    self.folder_index.all_items.len()
-                ));
+                self.save_config();
+                self.refit_if_needed();
                 self.request_redraw();
+            }
+            Action::ToggleSearch => {
+                self.filter_menu.open = false;
+                self.filter_menu.hovered_hit = None;
+                let was_shown = self.is_gallery_shown();
+                if self.search_bar.open && self.search_bar.focused && self.search_bar.query.is_empty()
+                {
+                    self.search_bar.close_and_clear();
+                    self.folder_index.search_query.clear();
+                    self.rebuild_gallery_filter_and_search();
+                } else {
+                    self.search_bar.open_and_focus();
+                    if was_shown != self.is_gallery_shown() {
+                        self.refit_if_needed();
+                    }
+                    self.sync_gallery_to_active();
+                    self.request_redraw();
+                }
+            }
+            Action::ToggleFilterMenu => {
+                self.filter_menu.open = !self.filter_menu.open;
+                self.filter_menu.hovered_hit = None;
+                if self.filter_menu.open {
+                    self.search_bar.focused = false;
+                    self.search_bar.select_all = false;
+                    self.prefetch_missing_folder_metadata();
+                }
+                self.request_redraw();
+            }
+            Action::ClearFilters => {
+                let had_any = self.folder_index.has_active_filter_or_search() || self.search_bar.open;
+                self.folder_index.filter.clear();
+                self.folder_index.search_query.clear();
+                self.search_bar.close_and_clear();
+                self.rebuild_gallery_filter_and_search();
+                if had_any {
+                    self.show_toast("Cleared all filters");
+                }
             }
             Action::ToggleCheckerboard => {
                 self.config.checkerboard_transparency = !self.config.checkerboard_transparency;
@@ -1580,7 +1663,8 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
             raw_demosaic_toggled: HashSet::new(),
             demosaicing_current: false,
             last_nav_dir: 1,
-            last_open_time: Instant::now(),
+            last_open_time: Instant::now() - Duration::from_secs(10),
+            key_auto_repeat: false,
             decode_generation: 1,
             loading_initial: false,
             status_hint: None,
@@ -1588,6 +1672,8 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
             gallery_state: GalleryState::default(),
             gallery_drag: None,
             last_synced_gallery_index: None,
+            filter_menu: FilterMenuState::default(),
+            search_bar: SearchBarState::default(),
             settings: SettingsState::default(),
             popup_menu: None,
             info_hud_visible: false,
@@ -1674,17 +1760,8 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                         &st.rating_cache,
                         active.as_deref(),
                     );
-                    if st.folder_index.filter != GalleryFilter::All {
-                        let missing: Vec<PathBuf> = st
-                            .folder_index
-                            .all_items
-                            .iter()
-                            .filter(|p| !st.rating_cache.contains_key(*p))
-                            .cloned()
-                            .collect();
-                        if !missing.is_empty() {
-                            st.meta_worker.request_read_batch(missing);
-                        }
+                    if st.folder_index.filter.needs_metadata() {
+                        st.prefetch_missing_folder_metadata();
                     }
                     st.last_synced_gallery_index = None;
                     st.sync_gallery_to_active();
@@ -1712,11 +1789,8 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
             AppUserEvent::Metadata(ev) => match ev {
                 MetadataEvent::Read { path, meta } => {
                     st.rating_cache.insert(path.clone(), meta);
-                    if st.folder_index.filter != GalleryFilter::All {
-                        let active = st.current_path.clone();
-                        let filter = st.folder_index.filter;
-                        st.folder_index
-                            .apply_filter(filter, &st.rating_cache, active.as_deref());
+                    if st.folder_index.filter.needs_metadata() {
+                        st.rebuild_gallery_filter_and_search();
                     }
                     if st.current_path.as_deref() == Some(path.as_path()) {
                         st.update_title(true);
@@ -1880,6 +1954,113 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                     }
                     return;
                 }
+                if st.filter_menu.open && code == KeyCode::Escape {
+                    st.filter_menu.open = false;
+                    st.filter_menu.hovered_hit = None;
+                    st.request_redraw();
+                    return;
+                }
+                if st.search_bar.open && st.search_bar.focused {
+                    match code {
+                        KeyCode::Escape => {
+                            st.search_bar.close_and_clear();
+                            st.folder_index.search_query.clear();
+                            st.rebuild_gallery_filter_and_search();
+                            return;
+                        }
+                        KeyCode::Enter => {
+                            st.search_bar.focused = false;
+                            st.search_bar.select_all = false;
+                            if st.folder_index.current_index.is_none()
+                                && let Some(first) = st.folder_index.items.first().cloned()
+                            {
+                                st.open_path(first, false);
+                            } else {
+                                st.request_redraw();
+                            }
+                            return;
+                        }
+                        KeyCode::Backspace => {
+                            let changed = if st.modifiers.control_key() {
+                                st.search_bar.backspace_word()
+                            } else {
+                                st.search_bar.backspace()
+                            };
+                            if changed {
+                                st.folder_index.search_query = st.search_bar.query.clone();
+                                st.rebuild_gallery_filter_and_search();
+                            }
+                            return;
+                        }
+                        KeyCode::Delete => {
+                            if st.search_bar.delete_forward() {
+                                st.folder_index.search_query = st.search_bar.query.clone();
+                                st.rebuild_gallery_filter_and_search();
+                            }
+                            return;
+                        }
+                        KeyCode::ArrowLeft => {
+                            st.search_bar.move_left();
+                            st.request_redraw();
+                            return;
+                        }
+                        KeyCode::ArrowRight => {
+                            st.search_bar.move_right();
+                            st.request_redraw();
+                            return;
+                        }
+                        KeyCode::Home => {
+                            st.search_bar.move_home();
+                            st.request_redraw();
+                            return;
+                        }
+                        KeyCode::End => {
+                            st.search_bar.move_end();
+                            st.request_redraw();
+                            return;
+                        }
+                        KeyCode::ArrowUp => {
+                            st.handle_action(Action::PrevImage);
+                            return;
+                        }
+                        KeyCode::ArrowDown => {
+                            st.handle_action(Action::NextImage);
+                            return;
+                        }
+                        KeyCode::KeyA if st.modifiers.control_key() && !st.modifiers.alt_key() => {
+                            st.search_bar.select_all = !st.search_bar.query.is_empty();
+                            st.request_redraw();
+                            return;
+                        }
+                        _ => {}
+                    }
+                    if let Some(chord) = keycode_to_keychord(code, st.modifiers)
+                        && let Some(
+                            action @ (Action::ToggleSearch
+                            | Action::ToggleFilterMenu
+                            | Action::ClearFilters
+                            | Action::CloseWindow),
+                        ) = st.config.action_for_chord(&chord)
+                    {
+                        st.handle_action(action);
+                        return;
+                    }
+                    if !st.modifiers.control_key()
+                        && !st.modifiers.alt_key()
+                        && let Some(txt) = event.text.as_deref()
+                    {
+                        st.search_bar.insert_str(txt);
+                        st.folder_index.search_query = st.search_bar.query.clone();
+                        st.rebuild_gallery_filter_and_search();
+                    }
+                    return;
+                }
+                if code == KeyCode::Escape && st.search_bar.open {
+                    st.search_bar.close_and_clear();
+                    st.folder_index.search_query.clear();
+                    st.rebuild_gallery_filter_and_search();
+                    return;
+                }
                 if code == KeyCode::Escape && st.fullscreen {
                     st.handle_action(Action::ToggleFullscreen);
                     return;
@@ -1887,7 +2068,9 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                 if let Some(chord) = keycode_to_keychord(code, st.modifiers)
                     && let Some(action) = st.config.action_for_chord(&chord)
                 {
+                    st.key_auto_repeat = event.repeat;
                     st.handle_action(action);
+                    st.key_auto_repeat = false;
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
@@ -1990,6 +2173,25 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                 }
 
                 // Hover states & tooltips
+                if st.filter_menu.open {
+                    let (cw_dip, ch_dip) = st.renderer.client_size_dip();
+                    let tb = st.toolbar_layout();
+                    let fm = compute_filter_menu_layout(&tb, cw_dip, ch_dip, st.is_toolbar_shown());
+                    let next_hov = hit_test_filter_menu(&fm, x_dip, y_dip);
+                    if next_hov != st.filter_menu.hovered_hit {
+                        st.filter_menu.hovered_hit = next_hov;
+                        st.request_redraw();
+                    }
+                }
+                if st.search_bar.open {
+                    let (cw_dip, ch_dip) = st.renderer.client_size_dip();
+                    let sb = compute_search_bar_layout(cw_dip, ch_dip, st.is_gallery_shown());
+                    let next_close = sb.close_rect.contains(x_dip, y_dip);
+                    if next_close != st.search_bar.close_hovered {
+                        st.search_bar.close_hovered = next_close;
+                        st.request_redraw();
+                    }
+                }
 
                 if st.is_toolbar_shown() && y_dip <= TOOLBAR_HEIGHT_DIP {
                     let tb = st.toolbar_layout();
@@ -2092,6 +2294,52 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                         if st.settings.open {
                             st.handle_settings_click(x_dip, y_dip);
                             return;
+                        }
+                        if st.filter_menu.open {
+                            let tb = st.toolbar_layout();
+                            let fm = compute_filter_menu_layout(
+                                &tb,
+                                cw_dip,
+                                ch_dip,
+                                st.is_toolbar_shown(),
+                            );
+                            if let Some(hit) = hit_test_filter_menu(&fm, x_dip, y_dip) {
+                                match hit {
+                                    FilterMenuHit::Toggle(opt) => {
+                                        st.folder_index.filter.toggle(opt);
+                                        st.rebuild_gallery_filter_and_search();
+                                    }
+                                    FilterMenuHit::ClearAll => {
+                                        st.folder_index.filter.clear();
+                                        st.rebuild_gallery_filter_and_search();
+                                    }
+                                }
+                            } else if !fm.card_rect.contains(x_dip, y_dip) {
+                                st.filter_menu.open = false;
+                                st.filter_menu.hovered_hit = None;
+                                st.request_redraw();
+                            }
+                            return;
+                        }
+                        if st.search_bar.open {
+                            let sb = compute_search_bar_layout(cw_dip, ch_dip, st.is_gallery_shown());
+                            if sb.bar_rect.contains(x_dip, y_dip) {
+                                if sb.close_rect.contains(x_dip, y_dip) {
+                                    st.search_bar.close_and_clear();
+                                    st.folder_index.search_query.clear();
+                                    st.rebuild_gallery_filter_and_search();
+                                } else {
+                                    st.search_bar.focused = true;
+                                    st.search_bar.select_all = false;
+                                    st.search_bar.cursor = st.search_bar.query.chars().count();
+                                    st.request_redraw();
+                                }
+                                return;
+                            } else if st.search_bar.focused {
+                                st.search_bar.focused = false;
+                                st.search_bar.select_all = false;
+                                st.request_redraw();
+                            }
                         }
                         if st.is_toolbar_shown() && y_dip <= TOOLBAR_HEIGHT_DIP {
                             let tb = st.toolbar_layout();
@@ -2328,7 +2576,9 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                     hovered_toolbar: st.hovered_toolbar,
                     gallery_items: &st.folder_index.items,
                     gallery_total_count: st.folder_index.all_items.len(),
-                    gallery_filter: st.folder_index.filter,
+                    gallery_filter: &st.folder_index.filter,
+                    filter_menu: &st.filter_menu,
+                    search_bar: &st.search_bar,
                     active_folder_index: st.folder_index.current_index,
                     ratings: &st.rating_cache,
                     gallery_state: &st.gallery_state,

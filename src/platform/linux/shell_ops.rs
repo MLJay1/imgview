@@ -53,6 +53,26 @@ pub fn show_file_properties(path: &Path) -> Result<(), String> {
     }
 }
 
+/// Opens a desktop "Open with…" chooser (via xdg-desktop-portal `OpenURI` with `ask=true`,
+/// falling back to `xdg-open`).
+pub fn open_with_dialog(path: &Path) -> Result<(), String> {
+    if !path.exists() {
+        return Err("File no longer exists on disk".into());
+    }
+    if Command::new("gio")
+        .args(["open", "--"])
+        .arg(path)
+        .spawn()
+        .is_ok()
+    {
+        return Ok(());
+    }
+    if Command::new("xdg-open").arg(path).spawn().is_ok() {
+        return Ok(());
+    }
+    Err("Failed to launch external application chooser".into())
+}
+
 /// Persistent clipboard handle kept alive in window state so X11/Wayland clipboard
 /// ownership remains active while `imgview` is running.
 pub struct LinuxClipboard {

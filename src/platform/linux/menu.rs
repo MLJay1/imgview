@@ -187,8 +187,10 @@ pub fn build_canvas_context_menu(
     b.sep();
     b.add(config, "Direct RAW Demosaic", Some(Action::ToggleRawDemosaic), MenuCommand::Action(Action::ToggleRawDemosaic), flags.raw_demosaiced, flags.is_raw);
     b.add(config, "Show Gallery Strip", Some(Action::ToggleGallery), MenuCommand::Action(Action::ToggleGallery), flags.gallery_visible, true);
-    b.add(config, "Cycle Gallery Filter", Some(Action::CycleGalleryFilter), MenuCommand::Action(Action::CycleGalleryFilter), false, true);
-    b.add(config, "Show Top Toolbar", None, MenuCommand::ToggleToolbar, flags.toolbar_visible, true);
+    b.add(config, "Search Files…", Some(Action::ToggleSearch), MenuCommand::Action(Action::ToggleSearch), false, true);
+    b.add(config, "Filter Gallery…", Some(Action::ToggleFilterMenu), MenuCommand::Action(Action::ToggleFilterMenu), false, true);
+    b.add(config, "Clear Filters", Some(Action::ClearFilters), MenuCommand::Action(Action::ClearFilters), false, true);
+    b.add(config, "Show Top Toolbar", Some(Action::ToggleToolbar), MenuCommand::Action(Action::ToggleToolbar), flags.toolbar_visible, true);
     b.add(config, "Transparency Checkerboard", Some(Action::ToggleCheckerboard), MenuCommand::Action(Action::ToggleCheckerboard), flags.checkerboard, true);
     b.sep();
     b.add(config, "Accept (Pick)", Some(Action::ToggleAccept), MenuCommand::Action(Action::ToggleAccept), flags.pick_label == 3, flags.has_image);
@@ -198,6 +200,7 @@ pub fn build_canvas_context_menu(
     b.sep();
     b.add(config, "Copy Image", Some(Action::CopyImage), MenuCommand::Action(Action::CopyImage), false, flags.has_image);
     b.add(config, "Copy File Path", Some(Action::CopyPath), MenuCommand::CopyPath, false, flags.has_image);
+    b.add(config, "Open with…", None, MenuCommand::OpenWith, false, flags.has_image);
     b.add(config, "Reveal in File Manager", Some(Action::RevealInExplorer), MenuCommand::Action(Action::RevealInExplorer), false, flags.has_image);
     b.add(config, "Properties…", Some(Action::FileProperties), MenuCommand::Action(Action::FileProperties), false, flags.has_image);
     b.add(config, "Move to Trash", Some(Action::DeleteToRecycleBin), MenuCommand::Action(Action::DeleteToRecycleBin), false, flags.has_image);
@@ -224,8 +227,10 @@ pub fn build_hamburger_menu(
     b.add(config, "Open File…", Some(Action::OpenFile), MenuCommand::Action(Action::OpenFile), false, true);
     b.sep();
     b.add(config, "Show Gallery Strip", Some(Action::ToggleGallery), MenuCommand::Action(Action::ToggleGallery), gallery_visible, true);
-    b.add(config, "Cycle Gallery Filter", Some(Action::CycleGalleryFilter), MenuCommand::Action(Action::CycleGalleryFilter), false, true);
-    b.add(config, "Show Top Toolbar", None, MenuCommand::ToggleToolbar, toolbar_visible, true);
+    b.add(config, "Search Files…", Some(Action::ToggleSearch), MenuCommand::Action(Action::ToggleSearch), false, true);
+    b.add(config, "Filter Gallery…", Some(Action::ToggleFilterMenu), MenuCommand::Action(Action::ToggleFilterMenu), false, true);
+    b.add(config, "Clear Filters", Some(Action::ClearFilters), MenuCommand::Action(Action::ClearFilters), false, true);
+    b.add(config, "Show Top Toolbar", Some(Action::ToggleToolbar), MenuCommand::Action(Action::ToggleToolbar), toolbar_visible, true);
     b.add(config, "EXIF & Histogram HUD", Some(Action::ToggleInfoHud), MenuCommand::Action(Action::ToggleInfoHud), info_hud_visible, true);
     b.add(config, "Fullscreen", Some(Action::ToggleFullscreen), MenuCommand::Action(Action::ToggleFullscreen), fullscreen, true);
     b.add(config, "Always on Top", Some(Action::ToggleAlwaysOnTop), MenuCommand::Action(Action::ToggleAlwaysOnTop), always_on_top, true);
