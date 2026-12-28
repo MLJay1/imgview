@@ -37,25 +37,14 @@ const CF_UNICODETEXT_ID: u32 = 13;
 
 fn clean_windows_path(path: &Path) -> String {
     let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let s = resolved.to_string_lossy();
-    if let Some(stripped) = s.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{stripped}")
-    } else if let Some(stripped) = s.strip_prefix(r"\\?\") {
-        stripped.to_string()
-    } else {
-        s.into_owned()
-    }
+    crate::core::folder::strip_verbatim_prefix(&resolved)
 }
 
 /// Absolute path without the verbatim prefix, which the shell does not accept. Links are not followed:
 /// the operation must act on what the user sees in the folder.
 fn shell_path(path: &Path) -> OsString {
     let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    match abs.to_str() {
-        Some(s) if s.starts_with(r"\\?\UNC\") => format!(r"\\{}", &s[8..]).into(),
-        Some(s) if s.starts_with(r"\\?\") => s[4..].into(),
-        _ => abs.into_os_string(),
-    }
+    crate::core::folder::strip_verbatim_prefix(&abs).into()
 }
 
 fn to_wide(s: &std::ffi::OsStr) -> Vec<u16> {

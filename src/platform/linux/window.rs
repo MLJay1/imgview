@@ -1,56 +1,55 @@
-use crate::core::cache::{
-    CacheKey, DecodeEvent, DecodeScheduler, DecodedRamCache, PrefetchCandidate,
-    DEFAULT_RAM_CACHE_BYTES,
+use crate::core::app::{
+    AppCore, OverviewCore, OverviewRatingOutcome, OverviewUndoOutcome, SingleRatingOutcome,
+    UndoSingleOutcome, OVERVIEW_REBUILD_DELAY_MS, PREFETCH_AHEAD, PREFETCH_PROMOTE_DELAY_MS,
+    RAPID_SCRUB_WINDOW_MS, SETTLE_HQ_DELAY_MS, TITLEBAR_THROTTLE_MS, TOAST_DURATION_MS,
+    TOOLTIP_DELAY_MS,
 };
-use crate::core::canvas::{CanvasCamera, ViewTransform, ViewportRect};
+use crate::core::cache::{CacheKey, DecodeEvent, DecodeScheduler, PrefetchCandidate};
+use crate::core::canvas::{ViewTransform, ViewportRect};
 use crate::core::config::{
     Action, AppConfig, DoubleClickAction, KeyChord, SortOrder, TrackpadZoomModifier, WheelBehavior,
 };
 use crate::core::decode::{
-    decode_animation_while, decode_file, has_fast_scrub_preview, is_cr3_extension, is_raw_extension,
-    DecodedAnimation, DecodeMode, DecodedImage, ImageMeta,
+    decode_animation_while, decode_file_progressive, has_fast_scrub_preview, is_cr3_extension,
+    is_raw_extension, DecodedAnimation, DecodeMode, DecodedImage, ImageMeta,
 };
-use crate::core::folder::{apply_sort_order, FolderIndex};
-use crate::core::histogram::{compute_histogram, HistogramData};
+use crate::core::folder::{apply_sort_order, first_image_in_folder as first_image_in_folder_core};
+use crate::core::histogram::compute_histogram;
 use crate::core::metadata::{
-    cached_or_read_rating, record_self_write, supports_embedded_metadata, ImageRatingMeta,
-    MetadataEvent, MetadataWorker,
-    RecentSelfWrite, WriteOutcome, PICK_ACCEPTED, PICK_NONE, PICK_REJECTED,
+    ImageRatingMeta, MetadataEvent, MetadataWorker, RecentSelfWrite, PICK_ACCEPTED, PICK_NONE,
+    PICK_REJECTED,
 };
 use crate::core::overview::{
-    status_text, CursorMove, FileOp, FileOpKind, OverviewBar, OverviewButton, OverviewFrame,
-    OverviewGrid, OverviewHit, OverviewState, RatingEdit, MAX_BLOCKING_RATING_READS,
-    OVERVIEW_BAR_HEIGHT_DIP, OVERVIEW_CARD_WIDTHS,
+    CursorMove, FileOp, FileOpKind, OverviewBar, OverviewButton, OverviewGrid, OverviewHit,
+    OverviewState, RatingEdit,
 };
 use crate::core::thumbnails::{
-    decode_overview_thumbnail, recommended_thumb_max_dim, thumbnail_from_decoded, ThumbnailScheduler,
+    decode_overview_thumbnail, recommended_thumb_max_dim, thumbnail_from_decoded,
+    ThumbnailScheduler,
 };
 use crate::core::ui::{
-    compute_filter_menu_layout, compute_overview_toolbar_layout, compute_search_bar_layout,
-    compute_settings_layout,
-    compute_sort_menu_layout,
-    compute_toolbar_layout, directional_scrub_thumb_indices, find_sidecar_if_exists,
-    format_titlebar, hit_test_filter_menu, hit_test_settings, hit_test_sort_menu,
-    ordered_titlebar_fields, overview_tooltip,
-    prioritize_thumbnail_indices, settings_tooltip, titlebar_insert_index, toolbar_tooltip,
-    ContextMenuFlags, FilterMenuHit, FilterMenuState, GalleryDragState, GalleryState, MenuCommand,
-    OverviewMenuFlags,
-    SearchBarState, SortMenuLayout, SortMenuState, SettingsHit, SettingsState, TitlebarDragState, ToastState, ToolbarIcon,
-    ToolbarLayout, TooltipState, GALLERY_HEIGHT_DIP, TOOLBAR_HEIGHT_DIP,
+    compute_filter_menu_layout, compute_search_bar_layout, compute_settings_layout,
+    directional_scrub_thumb_indices, hit_test_filter_menu, hit_test_settings, hit_test_sort_menu,
+    ordered_titlebar_fields, overview_tooltip, prioritize_thumbnail_indices, settings_tooltip,
+    titlebar_insert_index, toolbar_tooltip, FilterMenuHit, GalleryDragState, GalleryState,
+    MenuCommand, SettingsHit, SortMenuLayout, ToastState, ToolbarIcon, ToolbarLayout, TooltipState,
+    GALLERY_HEIGHT_DIP, TOOLBAR_HEIGHT_DIP,
 };
 use crate::platform::linux::folder_watch::{scan_folder_natural, FolderWatcher};
 use crate::platform::linux::menu::{
     build_canvas_context_menu, build_hamburger_menu, build_overview_context_menu,
-    export_config_dialog, import_config_dialog, open_image_dialog, pick_folder_dialog, PopupMenu, POPUP_ITEM_H_DIP,
+    export_config_dialog, import_config_dialog, open_image_dialog, pick_folder_dialog, PopupMenu,
+    POPUP_ITEM_H_DIP,
 };
 use crate::platform::linux::pipe::SingleInstanceServer;
 use crate::platform::linux::register::{register_default_app_async, unregister_default_app_async};
 use crate::platform::linux::renderer::{RenderFrameParams, RenderOutcome, WgpuRenderer};
 use crate::platform::linux::reveal::reveal_in_file_manager;
 use crate::platform::linux::shell_ops::{
-    move_to_recycle_bin, open_with_dialog, run_file_op, show_file_properties, LinuxClipboard,
+    open_with_dialog, run_file_op, show_file_properties, LinuxClipboard,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -62,17 +61,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy}
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{Fullscreen, Icon, Window, WindowAttributes, WindowId, WindowLevel};
 
-const SETTLE_HQ_DELAY_MS: u64 = 60;
-const PREFETCH_PROMOTE_DELAY_MS: u64 = 50;
-const RAPID_SCRUB_WINDOW_MS: u64 = 180;
-const TOAST_DURATION_MS: u64 = 2450;
-const TOOLTIP_DELAY_MS: u64 = 450;
-const TITLEBAR_THROTTLE_MS: u64 = 50;
-const PREFETCH_AHEAD: usize = 6;
-const MAX_UNDO_PER_IMAGE: usize = 64;
 const DOUBLE_CLICK_MS: u64 = 400;
-/// How often the overview catches up with ratings still being read from disk.
-const OVERVIEW_REBUILD_DELAY_MS: u64 = 200;
 
 pub enum AppUserEvent {
     Decode(DecodeEvent),
@@ -102,6 +91,7 @@ pub struct EarlyDecodeHandle {
 
 enum EarlyDelivery {
     Pending,
+    Progressive(Arc<DecodedImage>),
     Finished(Result<Arc<DecodedImage>, String>),
     Bound {
         proxy: EventLoopProxy<AppUserEvent>,
@@ -109,14 +99,46 @@ enum EarlyDelivery {
     },
 }
 
-/// Spawns Priority-0 decoding on line 1 of `main()` before Wayland/X11/wgpu initialization.
+/// Spawns Priority-0 progressive decoding on line 1 of `main()` before Wayland/X11/wgpu init.
 pub fn start_early_decode(path: PathBuf) -> EarlyDecodeHandle {
     let state = Arc::new(Mutex::new(EarlyDelivery::Pending));
     let state_bg = Arc::clone(&state);
     let path_bg = path.clone();
 
     std::thread::spawn(move || {
-        let result = decode_file(&path_bg).map(Arc::new);
+        let state_prog = Arc::clone(&state_bg);
+        let path_prog = path_bg.clone();
+        let result_opt = decode_file_progressive(
+            &path_bg,
+            DecodeMode::FastPreview,
+            move |prvw| {
+                let prvw_arc = Arc::new(prvw);
+                let mut guard = state_prog.lock().unwrap();
+                match &*guard {
+                    EarlyDelivery::Bound { proxy, generation } => {
+                        let p = proxy.clone();
+                        let gen_id = *generation;
+                        drop(guard);
+                        let _ = p.send_event(AppUserEvent::Decode(DecodeEvent {
+                            key: CacheKey::new(path_prog, DecodeMode::FastPreview),
+                            generation: gen_id,
+                            is_target: true,
+                            is_progressive: true,
+                            result: Ok(prvw_arc),
+                        }));
+                    }
+                    EarlyDelivery::Pending => {
+                        *guard = EarlyDelivery::Progressive(prvw_arc);
+                    }
+                    _ => {}
+                }
+            },
+            || true,
+        );
+        let Some(res) = result_opt else {
+            return;
+        };
+        let result = res.map(Arc::new);
         let mut guard = state_bg.lock().unwrap();
         match &*guard {
             EarlyDelivery::Bound { proxy, generation } => {
@@ -150,9 +172,7 @@ fn load_window_icon() -> Option<Icon> {
 
 /// First image of `dir` in the user's sort order (for opening a folder instead of a file).
 pub fn first_image_in_folder(dir: &Path, config: &AppConfig) -> Option<PathBuf> {
-    let mut items = scan_folder_natural(dir);
-    apply_sort_order(&mut items, config.sort_order());
-    items.into_iter().next()
+    first_image_in_folder_core(dir, config.sort_order(), scan_folder_natural)
 }
 
 fn spawn_folder_scan(
@@ -189,18 +209,6 @@ fn spawn_anim_decode(
         .ok();
 }
 
-/// Exists only while the folder overview is open.
-struct Overview {
-    ui: OverviewState,
-    /// Its own workers and queue, so the gallery strip's thumbnails are left alone.
-    thumbs: ThumbnailScheduler,
-    thumb_dim: u32,
-    /// Images changed by each rating edit made here, for Ctrl+Z.
-    undo: Vec<Vec<PathBuf>>,
-    /// Ratings the active filter still waits for.
-    ratings_left: usize,
-}
-
 struct LinuxState {
     window: Arc<Window>,
     proxy: EventLoopProxy<AppUserEvent>,
@@ -210,57 +218,13 @@ struct LinuxState {
     thumb_scheduler: ThumbnailScheduler,
     meta_worker: MetadataWorker,
     single_instance_server: Option<SingleInstanceServer>,
-    ram_cache: DecodedRamCache,
-    folder_index: FolderIndex,
     folder_watcher: Option<FolderWatcher>,
-    /// Latest started folder scan; results of older scans are ignored.
-    folder_scan_gen: u64,
-    recent_self_write: RecentSelfWrite,
-    config: AppConfig,
-    camera: CanvasCamera,
-    current_path: Option<PathBuf>,
-    current_meta: Option<ImageMeta>,
-    rating_cache: HashMap<PathBuf, ImageRatingMeta>,
-    undo_stacks: HashMap<PathBuf, Vec<ImageRatingMeta>>,
-    user_transforms: HashMap<PathBuf, ViewTransform>,
-    raw_demosaic_toggled: HashSet<PathBuf>,
-    demosaicing_current: bool,
-    last_nav_dir: i8,
-    last_open_time: Instant,
-    key_auto_repeat: bool,
-    decode_generation: u64,
-    loading_initial: bool,
-    status_hint: Option<String>,
-    hovered_toolbar: Option<ToolbarIcon>,
-    gallery_state: GalleryState,
-    gallery_drag: Option<GalleryDragState>,
-    last_synced_gallery_index: Option<usize>,
-    filter_menu: FilterMenuState,
-    sort_menu: SortMenuState,
-    search_bar: SearchBarState,
-    settings: SettingsState,
+    core: AppCore,
     popup_menu: Option<PopupMenu>,
-    info_hud_visible: bool,
-    cached_histogram: Option<(PathBuf, HistogramData)>,
-    fullscreen: bool,
-    fullscreen_gallery_override: bool,
-    always_on_top: bool,
-    slideshow_active: bool,
-    slideshow_paused: bool,
-    active_anim: Option<DecodedAnimation>,
-    anim_frame_idx: usize,
-    anim_paused: bool,
     wheel_nav_accum: f32,
-    toast: Option<ToastState>,
-    pending_tooltip: Option<TooltipState>,
-    active_tooltip: Option<TooltipState>,
     modifiers: ModifiersState,
-    dragging: bool,
-    interactive_motion: bool,
     last_mouse_px: (f64, f64),
     last_left_click: Option<(Instant, (f64, f64))>,
-    last_titlebar_update: Instant,
-    titlebar_dirty: bool,
     scale_factor: f32,
 
     // Deadline-driven timers (0% CPU when idle!)
@@ -274,47 +238,24 @@ struct LinuxState {
     occluded: bool,
     should_close: bool,
 
-    overview: Option<Box<Overview>>,
-    /// Waits until all rating changes are saved.
-    pending_file_op: Option<Box<FileOp>>,
     /// Set while a file operation runs. Joined on exit, so that no file is left half copied.
     file_op_thread: Option<std::thread::JoinHandle<()>>,
-    last_transfer_dir: Option<PathBuf>,
+}
+
+impl Deref for LinuxState {
+    type Target = AppCore;
+    fn deref(&self) -> &Self::Target {
+        &self.core
+    }
+}
+
+impl DerefMut for LinuxState {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.core
+    }
 }
 
 impl LinuxState {
-    fn is_toolbar_shown(&self) -> bool {
-        self.config.toolbar_visible && !self.fullscreen
-    }
-
-    fn is_gallery_shown(&self) -> bool {
-        self.overview.is_none() && self.has_gallery_strip()
-    }
-
-    /// Whether normal viewing shows the strip, even if the overview covers it right now.
-    fn has_gallery_strip(&self) -> bool {
-        let visible = if self.fullscreen {
-            self.fullscreen_gallery_override || self.search_bar.open
-        } else {
-            self.config.gallery_visible || self.search_bar.open
-        };
-        visible
-            && (!self.folder_index.items.is_empty()
-                || (!self.folder_index.all_items.is_empty()
-                    && (self.folder_index.has_active_filter_or_search() || self.search_bar.open)))
-    }
-
-    /// Height of whatever sits below the floating search bar.
-    fn bottom_bar_h_dip(&self) -> f32 {
-        if self.overview.is_some() {
-            OVERVIEW_BAR_HEIGHT_DIP
-        } else if self.is_gallery_shown() {
-            GALLERY_HEIGHT_DIP
-        } else {
-            0.0
-        }
-    }
-
     fn viewport_px(&self) -> ViewportRect {
         self.renderer
             .canvas_viewport_px(self.is_toolbar_shown(), self.has_gallery_strip())
@@ -323,30 +264,6 @@ impl LinuxState {
     fn px_to_dip(&self, x_px: f64, y_px: f64) -> (f32, f32) {
         let s = self.scale_factor.max(0.5);
         ((x_px as f32) / s, (y_px as f32) / s)
-    }
-
-    fn current_is_raw(&self) -> bool {
-        self.current_path.as_deref().is_some_and(is_raw_extension)
-    }
-
-    fn current_raw_demosaiced(&self) -> bool {
-        self.current_path
-            .as_deref()
-            .is_some_and(|p| self.raw_demosaic_toggled.contains(p))
-    }
-
-    fn current_rating_meta(&self) -> ImageRatingMeta {
-        self.current_path
-            .as_ref()
-            .and_then(|p| self.rating_cache.get(p).copied())
-            .unwrap_or_default()
-    }
-
-    fn can_undo_current_meta(&self) -> bool {
-        self.current_path
-            .as_ref()
-            .and_then(|p| self.undo_stacks.get(p))
-            .is_some_and(|s| !s.is_empty())
     }
 
     fn sync_single_instance_server(&mut self) {
@@ -362,35 +279,7 @@ impl LinuxState {
 
     fn toolbar_layout(&self) -> ToolbarLayout {
         let (cw_dip, _) = self.renderer.client_size_dip();
-        if self.overview.is_some() {
-            return compute_overview_toolbar_layout(
-                cw_dip,
-                self.filter_menu.open || self.folder_index.filter.is_active(),
-                self.sort_menu.open,
-            );
-        }
-        let can_prev = self.folder_index.can_step(-1, self.config.gallery_overflow);
-        let can_next = self.folder_index.can_step(1, self.config.gallery_overflow);
-        let zoom_100 = !self.camera.fit_mode && (self.camera.zoom - 1.0).abs() < 0.005;
-        compute_toolbar_layout(
-            cw_dip,
-            can_prev,
-            can_next,
-            self.camera.fit_mode,
-            zoom_100,
-            self.config.checkerboard_transparency,
-            self.current_is_raw(),
-            self.current_raw_demosaiced(),
-            self.is_gallery_shown(),
-            self.filter_menu.open || self.folder_index.filter.is_active(),
-            self.sort_menu.open,
-        )
-    }
-
-    fn save_config(&self) {
-        if let Some(path) = AppConfig::default_config_path() {
-            let _ = self.config.save_to_path(&path);
-        }
+        self.core.toolbar_layout(cw_dip)
     }
 
     fn request_redraw(&self) {
@@ -401,16 +290,14 @@ impl LinuxState {
         if !self.config.show_toasts {
             return;
         }
+        self.show_warning(msg);
+    }
+
+    /// Always shown, even when regular confirmation toasts are turned off.
+    fn show_warning(&mut self, msg: impl Into<String>) {
         self.toast = Some(ToastState::show(msg));
         self.timer_toast_expire = Some(Instant::now() + Duration::from_millis(TOAST_DURATION_MS));
         self.request_redraw();
-    }
-
-    fn active_toast_text(&self) -> Option<&str> {
-        self.toast
-            .as_ref()
-            .filter(|t| t.is_active())
-            .map(|t| t.message.as_str())
     }
 
     fn clear_tooltip(&mut self) {
@@ -444,60 +331,6 @@ impl LinuxState {
         }
     }
 
-    fn decode_mode_for(&self, path: &Path) -> DecodeMode {
-        if is_raw_extension(path) && self.raw_demosaic_toggled.contains(path) {
-            DecodeMode::RawDemosaic
-        } else {
-            DecodeMode::FastPreview
-        }
-    }
-
-    fn current_cache_key(&self) -> Option<CacheKey> {
-        self.current_path
-            .as_ref()
-            .map(|p| CacheKey::new(p.clone(), self.decode_mode_for(p)))
-    }
-
-    fn user_transform(&self) -> ViewTransform {
-        self.current_path
-            .as_ref()
-            .and_then(|p| self.user_transforms.get(p).copied())
-            .unwrap_or(ViewTransform::IDENTITY)
-    }
-
-    fn combined_transform(&self) -> ViewTransform {
-        let base = self
-            .current_meta
-            .as_ref()
-            .map_or(ViewTransform::IDENTITY, |m| m.base_orientation);
-        base.then(self.user_transform())
-    }
-
-    fn effective_texture_size(&self) -> Option<(u32, u32)> {
-        let meta = self.current_meta.as_ref()?;
-        Some(
-            self.combined_transform()
-                .effective_dimensions(meta.texture_width, meta.texture_height),
-        )
-    }
-
-    fn format_current_title(&self) -> String {
-        if self.overview.is_some()
-            && let Some(name) = self.folder_index.folder.as_deref().and_then(Path::file_name)
-        {
-            return format!("{}  —  Folder Overview", name.to_string_lossy());
-        }
-        format_titlebar(
-            &self.config,
-            self.current_path.as_deref(),
-            self.folder_index.display_position(),
-            self.current_meta.as_ref(),
-            self.current_rating_meta(),
-            self.combined_transform(),
-            self.camera.zoom,
-        )
-    }
-
     fn update_title(&mut self, force: bool) {
         if force || self.last_titlebar_update.elapsed() >= Duration::from_millis(TITLEBAR_THROTTLE_MS)
         {
@@ -515,11 +348,8 @@ impl LinuxState {
     }
 
     fn refit_if_needed(&mut self) {
-        if self.camera.fit_mode
-            && let Some((ew, eh)) = self.effective_texture_size()
-        {
-            self.camera.fit_to_viewport(ew, eh, self.viewport_px());
-        }
+        let vp = self.viewport_px();
+        self.core.refit_if_needed(vp);
     }
 
     fn stop_anim_timer(&mut self) {
@@ -558,24 +388,10 @@ impl LinuxState {
     }
 
     fn toggle_star_rating(&mut self, stars: u8) {
-        let Some(path) = self.current_path.clone() else {
-            return;
-        };
-        let Some(cur) = cached_or_read_rating(&mut self.rating_cache, &path) else {
-            self.show_toast("Nothing changed: the current rating could not be read");
-            return;
-        };
-        let cur = cur.rating;
-        let next_rating = if cur == stars { 0 } else { stars };
-        let label = match next_rating {
-            0 => "Cleared rating",
-            1 => "Rated ★☆☆☆☆",
-            2 => "Rated ★★☆☆☆",
-            3 => "Rated ★★★☆☆",
-            4 => "Rated ★★★★☆",
-            _ => "Rated ★★★★★",
-        };
-        self.apply_metadata_edit(|m| m.rating = next_rating, label);
+        self.apply_metadata_edit(|m| ImageRatingMeta {
+            rating: if m.rating == stars { 0 } else { stars },
+            ..m
+        });
     }
 
     fn ensure_histogram_if_hud_open(&mut self) {
@@ -593,16 +409,20 @@ impl LinuxState {
         {
             return;
         }
+        let key = self.renderer.current_key().cloned();
+        if let Some(hist) = self.core.lookup_histogram(key.as_ref()) {
+            let path = path.clone();
+            self.cached_histogram = Some((path, hist));
+            return;
+        }
         if let Some((w, h, bgra)) = self.renderer.read_current_image_bgra() {
             let hist = compute_histogram(&bgra, w, h);
-            self.cached_histogram = Some((path.clone(), hist));
+            let path = path.clone();
+            self.cached_histogram = Some((path, hist.clone()));
+            if let Some(key) = key {
+                self.core.remember_histogram(key, hist);
+            }
         }
-    }
-
-    fn anim_frame_info(&self) -> Option<(usize, usize)> {
-        self.active_anim
-            .as_ref()
-            .map(|a| (self.anim_frame_idx, a.frames.len()))
     }
 
     fn request_visible_thumbnails(&self) {
@@ -641,7 +461,9 @@ impl LinuxState {
                 .iter()
                 .take(36)
                 .filter_map(|&i| self.folder_index.items.get(i))
-                .filter(|p| !self.rating_cache.contains_key(*p))
+                .filter(|p| {
+                    !self.rating_cache.contains_key(*p) && !self.unreadable_ratings.contains(*p)
+                })
                 .cloned()
                 .collect();
             self.meta_worker.request_read_batch(unread);
@@ -681,16 +503,7 @@ impl LinuxState {
     }
 
     fn prefetch_missing_folder_metadata(&self) {
-        let missing: Vec<PathBuf> = self
-            .folder_index
-            .all_items
-            .iter()
-            .filter(|p| !self.rating_cache.contains_key(*p))
-            .cloned()
-            .collect();
-        if !missing.is_empty() {
-            self.meta_worker.request_read_batch(missing);
-        }
+        self.core.prefetch_missing_folder_metadata(&self.meta_worker);
     }
 
     fn rebuild_gallery_filter_and_search(&mut self) {
@@ -699,8 +512,9 @@ impl LinuxState {
         }
         let was_shown = self.is_gallery_shown();
         let active = self.current_path.clone();
-        self.folder_index
-            .rebuild_filtered_items(&self.rating_cache, active.as_deref());
+        let c = &mut self.core;
+        c.folder_index
+            .rebuild_filtered_items(&c.rating_cache, active.as_deref());
         if was_shown != self.is_gallery_shown() {
             self.refit_if_needed();
         }
@@ -713,6 +527,8 @@ impl LinuxState {
     /// Starts a background scan of `folder`; results of any older scan are then ignored.
     fn start_folder_scan(&mut self, folder: PathBuf) {
         self.folder_scan_gen = self.folder_scan_gen.wrapping_add(1);
+        self.folder_scan_in_flight = true;
+        self.folder_scan_pending = false;
         spawn_folder_scan(
             self.proxy.clone(),
             folder,
@@ -723,12 +539,7 @@ impl LinuxState {
 
     fn sort_menu_layout(&self) -> SortMenuLayout {
         let (client_w_dip, client_h_dip) = self.renderer.client_size_dip();
-        compute_sort_menu_layout(
-            &self.toolbar_layout(),
-            client_w_dip,
-            client_h_dip,
-            self.is_toolbar_shown(),
-        )
+        self.core.sort_menu_layout(client_w_dip, client_h_dip)
     }
 
     fn handle_sort_menu_click(&mut self, x_dip: f32, y_dip: f32) {
@@ -758,25 +569,21 @@ impl LinuxState {
     }
 
     /// Drops everything cached for files that another program rewrote, and reloads the image on
-    /// screen if it is one of them.
-    fn reload_changed_files(&mut self, changed: &[PathBuf]) {
-        let current = self
-            .current_path
-            .clone()
-            .filter(|p| changed.contains(p) && p.is_file());
-        for path in changed {
-            self.ram_cache.remove_path(path);
-            self.rating_cache.remove(path);
-            // A deleted image stays on screen; everything else is dropped and decoded again.
-            if self.current_path.as_ref() != Some(path) || current.is_some() {
+    /// screen if it is one of them. Returns whether the folder listing needs rescanning.
+    fn reload_changed_files(&mut self, changed: &[PathBuf]) -> bool {
+        let fx = self.core.process_changed_files(&self.meta_worker, changed);
+        for path in &fx.evict_paths {
+            if self.current_path.as_ref() != Some(path) || fx.reload_current.is_some() {
                 self.renderer.evict_path(path);
             }
         }
-        if let Some(path) = current {
+        if let Some(path) = fx.reload_current {
             self.stop_anim_timer();
-            self.cached_histogram = None;
             self.open_path(path, true);
+        } else if fx.redraw {
+            self.request_redraw();
         }
+        fx.need_folder_rescan
     }
 
     fn ensure_folder_loaded(&mut self, path: &Path) {
@@ -793,14 +600,9 @@ impl LinuxState {
             self.sync_gallery_to_active();
             return;
         }
-        self.folder_index.filter.clear();
-        self.folder_index.search_query.clear();
-        self.search_bar.close_and_clear();
-        self.filter_menu.open = false;
-        self.filter_menu.hovered_hit = None;
-        self.sort_menu.close();
+        self.core.clear_per_folder_state(&self.meta_worker);
+        self.renderer.clear_thumbnails();
         self.folder_index.clear(parent.clone());
-        self.last_synced_gallery_index = None;
         self.start_folder_scan(parent.clone());
 
         let proxy = self.proxy.clone();
@@ -814,9 +616,7 @@ impl LinuxState {
     }
 
     fn request_metadata_if_needed(&self, path: &Path) {
-        if !self.rating_cache.contains_key(path) {
-            self.meta_worker.request_read(path.to_path_buf());
-        }
+        self.core.request_metadata_if_needed(&self.meta_worker, path);
     }
 
     fn schedule_neighbor_prefetch(&mut self, promote_next_to_vram: bool, rapid_scrub: bool) {
@@ -924,13 +724,14 @@ impl LinuxState {
                     &decoded.bgra,
                 );
                 if !rapid_scrub {
-                    self.scheduler.request_target_full(key, self.decode_generation);
+                    self.scheduler
+                        .request_target_full(key.clone(), self.decode_generation);
                 }
                 dims
             } else {
                 let dims = self
                     .renderer
-                    .upload_and_cache(key, &decoded.meta, &decoded.bgra, true);
+                    .upload_and_cache(key.clone(), &decoded.meta, &decoded.bgra, true);
                 if !self.renderer.has_thumbnail(&path) {
                     let thumb = thumbnail_from_decoded(&path, &decoded, self.thumb_scheduler.max_dim());
                     self.renderer.upload_thumbnail(&thumb);
@@ -942,14 +743,15 @@ impl LinuxState {
             meta.texture_height = uh;
             self.current_meta = Some(meta);
             if self.info_hud_visible {
-                self.cached_histogram = Some((
-                    path.clone(),
-                    compute_histogram(
-                        &decoded.bgra,
-                        decoded.meta.texture_width,
-                        decoded.meta.texture_height,
-                    ),
-                ));
+                let hist = compute_histogram(
+                    &decoded.bgra,
+                    decoded.meta.texture_width,
+                    decoded.meta.texture_height,
+                );
+                self.cached_histogram = Some((path.clone(), hist.clone()));
+                if !is_prog {
+                    self.core.remember_histogram(key, hist);
+                }
             }
             self.apply_camera_after_switch(prev_effective_w);
             self.schedule_neighbor_prefetch(false, rapid_scrub);
@@ -996,23 +798,8 @@ impl LinuxState {
     }
 
     fn apply_camera_after_switch(&mut self, prev_effective_w: Option<u32>) {
-        let Some((ew, eh)) = self.effective_texture_size() else {
-            return;
-        };
         let vp = self.viewport_px();
-        if let Some(old_w) = prev_effective_w
-            && !self.camera.fit_mode
-            && old_w > 0
-            && ew > 0
-        {
-            let ratio = f64::from(old_w) / f64::from(ew);
-            self.camera.zoom =
-                (self.camera.zoom * ratio).clamp(CanvasCamera::MIN_ZOOM, CanvasCamera::MAX_ZOOM);
-            self.camera.center_x /= ratio;
-            self.camera.center_y /= ratio;
-        } else {
-            self.camera.fit_to_viewport(ew, eh, vp);
-        }
+        self.core.apply_camera_after_switch(prev_effective_w, vp);
     }
 
     fn handle_decode_event(&mut self, event: DecodeEvent) {
@@ -1102,14 +889,15 @@ impl LinuxState {
                 meta.texture_height = uh;
                 self.current_meta = Some(meta);
                 if self.info_hud_visible {
-                    self.cached_histogram = Some((
-                        event.key.path.clone(),
-                        compute_histogram(
-                            &decoded.bgra,
-                            decoded.meta.texture_width,
-                            decoded.meta.texture_height,
-                        ),
-                    ));
+                    let hist = compute_histogram(
+                        &decoded.bgra,
+                        decoded.meta.texture_width,
+                        decoded.meta.texture_height,
+                    );
+                    self.cached_histogram = Some((event.key.path.clone(), hist.clone()));
+                    if !is_prog {
+                        self.core.remember_histogram(event.key, hist);
+                    }
                 }
                 self.apply_camera_after_switch(prev_effective_w);
                 self.update_title(true);
@@ -1127,82 +915,53 @@ impl LinuxState {
         }
     }
 
-    fn apply_metadata_edit(&mut self, mutate: impl FnOnce(&mut ImageRatingMeta), label: &str) {
-        if self.file_op_thread.is_some() {
-            self.show_toast("Another file operation is still running");
-            return;
+    fn apply_metadata_edit(&mut self, mutate: impl FnOnce(ImageRatingMeta) -> ImageRatingMeta) {
+        let busy = self.file_op_thread.is_some();
+        match self
+            .core
+            .apply_single_rating_edit(&self.meta_worker, mutate, busy)
+        {
+            SingleRatingOutcome::NoChange => {}
+            SingleRatingOutcome::Toast(msg) => self.show_toast(msg),
+            SingleRatingOutcome::Warning(msg) => self.show_warning(msg),
+            SingleRatingOutcome::Applied {
+                next,
+                rebuild_filter,
+                auto_advance,
+            } => {
+                if rebuild_filter {
+                    self.rebuild_gallery_filter_and_search();
+                }
+                self.show_toast(AppCore::format_rating_toast("", next));
+                self.update_title(true);
+                if auto_advance {
+                    self.handle_action(Action::NextImage);
+                }
+                self.request_redraw();
+            }
         }
-        let Some(path) = self.current_path.clone() else {
-            return;
-        };
-        if !supports_embedded_metadata(&path) && !self.config.enable_xmp_sidecars {
-            self.show_toast("Enable XMP sidecars in Settings to rate this format");
-            return;
-        }
-        let Some(prev) = cached_or_read_rating(&mut self.rating_cache, &path) else {
-            self.show_toast("Nothing changed: the current rating could not be read");
-            return;
-        };
-        let mut next = prev;
-        mutate(&mut next);
-        if next == prev {
-            return;
-        }
-        let stack = self.undo_stacks.entry(path.clone()).or_default();
-        if stack.len() >= MAX_UNDO_PER_IMAGE {
-            stack.remove(0);
-        }
-        stack.push(prev);
-
-        self.rating_cache.insert(path.clone(), next);
-        if let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) {
-            record_self_write(&self.recent_self_write, &name);
-        }
-        self.meta_worker.enqueue_write(
-            path.clone(),
-            next,
-            self.config.enable_xmp_sidecars,
-            self.config.preserve_mtime_on_rate,
-        );
-        if self.folder_index.filter.needs_metadata() {
-            self.rebuild_gallery_filter_and_search();
-        }
-        self.show_toast(label);
-        self.update_title(true);
-        if self.config.auto_advance_on_rate {
-            self.handle_action(Action::NextImage);
-        }
-        self.request_redraw();
     }
 
     fn undo_current_metadata(&mut self) {
-        if self.file_op_thread.is_some() {
-            self.show_toast("Another file operation is still running");
-            return;
+        let busy = self.file_op_thread.is_some();
+        match self.core.undo_single_rating(&self.meta_worker, busy) {
+            UndoSingleOutcome::NoChange => {
+                if !busy && self.pending_file_op.is_none() && self.current_path.is_some() {
+                    self.show_toast("Nothing to undo");
+                }
+            }
+            UndoSingleOutcome::Undone {
+                prev,
+                rebuild_filter,
+            } => {
+                if rebuild_filter {
+                    self.rebuild_gallery_filter_and_search();
+                }
+                self.show_toast(AppCore::format_rating_toast("Undone: ", prev));
+                self.update_title(true);
+                self.request_redraw();
+            }
         }
-        let Some(path) = self.current_path.clone() else {
-            return;
-        };
-        let Some(prev) = self.undo_stacks.get_mut(&path).and_then(Vec::pop) else {
-            self.show_toast("Nothing to undo");
-            return;
-        };
-        self.rating_cache.insert(path.clone(), prev);
-        if let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) {
-            record_self_write(&self.recent_self_write, &name);
-        }
-        self.meta_worker.enqueue_write(
-            path.clone(),
-            prev,
-            self.config.enable_xmp_sidecars,
-            self.config.preserve_mtime_on_rate,
-        );
-        if self.folder_index.filter.needs_metadata() {
-            self.rebuild_gallery_filter_and_search();
-        }
-        self.show_toast("Undid metadata edit");
-        self.update_title(true);
-        self.request_redraw();
     }
 
     fn mutate_user_transform(&mut self, f: impl FnOnce(&mut ViewTransform)) {
@@ -1239,19 +998,14 @@ impl LinuxState {
             ToolbarIcon::OpenFile => self.handle_action(Action::OpenFile),
             ToolbarIcon::Menu => {
                 let (cw_dip, ch_dip) = self.renderer.client_size_dip();
+                let flags = self.core.hamburger_menu_flags();
                 self.popup_menu = Some(build_hamburger_menu(
                     btn_right_dip - 260.0,
                     TOOLBAR_HEIGHT_DIP + 2.0,
                     cw_dip,
                     ch_dip,
                     &self.config,
-                    self.is_gallery_shown(),
-                    self.config.toolbar_visible,
-                    self.fullscreen,
-                    self.always_on_top,
-                    self.info_hud_visible,
-                    self.slideshow_active,
-                    self.overview.is_some(),
+                    &flags,
                 ));
                 self.request_redraw();
             }
@@ -1287,7 +1041,11 @@ impl LinuxState {
                 if let Some(p) = import_config_dialog() {
                     match AppConfig::import_from_path(&p) {
                         Ok(cfg) => {
+                            let resort = cfg.sort_order() != self.config.sort_order();
                             self.config = cfg;
+                            if resort && let Some(folder) = self.folder_index.folder.clone() {
+                                self.start_folder_scan(folder);
+                            }
                             self.sync_single_instance_server();
                             self.save_config();
                             if self.slideshow_active && !self.slideshow_paused && !self.occluded {
@@ -1295,6 +1053,8 @@ impl LinuxState {
                                 self.timer_slideshow =
                                     Some(Instant::now() + Duration::from_millis(ms));
                             }
+                            self.refit_if_needed();
+                            self.sync_gallery_to_active();
                             self.relayout_overview();
                             self.show_toast("Settings imported");
                             self.update_title(true);
@@ -1313,185 +1073,62 @@ impl LinuxState {
         let Some(hit) = hit_test_settings(&layout, x_dip, y_dip) else {
             return;
         };
-        if !matches!(hit, SettingsHit::CaptureKeybind(_)) {
-            self.settings.capturing_action = None;
+        let out = self.core.apply_settings_hit(hit, y_dip);
+        if out.sync_single_instance {
+            self.sync_single_instance_server();
         }
-        match hit {
-            SettingsHit::BackdropClose | SettingsHit::CloseButton => {
-                self.settings.open = false;
-                self.settings.capturing_action = None;
-                self.settings.titlebar_drag = None;
-                self.request_redraw();
-            }
-            SettingsHit::Tab(tab) => {
-                self.settings.tab = tab;
-                self.settings.scroll_y_dip = 0.0;
-                self.settings.capturing_action = None;
-                self.request_redraw();
-            }
-            SettingsHit::ToggleSingleInstance => {
-                self.config.single_instance = !self.config.single_instance;
-                self.sync_single_instance_server();
-                self.save_config();
-            }
-            // Not through `handle_action`: the folder overview ignores these two actions.
-            SettingsHit::ToggleGallery => {
-                self.config.gallery_visible = !self.config.gallery_visible;
-                self.save_config();
-                self.refit_if_needed();
-                self.sync_gallery_to_active();
-            }
-            SettingsHit::ToggleGalleryOverflow => {
-                self.config.gallery_overflow = !self.config.gallery_overflow;
-                self.save_config();
-            }
-            SettingsHit::ToggleToolbar => {
-                self.config.toolbar_visible = !self.config.toolbar_visible;
-                self.save_config();
-                self.refit_if_needed();
-                self.relayout_overview();
-            }
-            SettingsHit::ToggleCheckerboard => {
-                self.config.checkerboard_transparency = !self.config.checkerboard_transparency;
-                self.save_config();
-            }
-            SettingsHit::ToggleAcceptedBorder => {
-                self.config.gallery_accepted_border = !self.config.gallery_accepted_border;
-                self.save_config();
-            }
-            SettingsHit::ToggleRejectedDim => {
-                self.config.gallery_rejected_dim = !self.config.gallery_rejected_dim;
-                self.save_config();
-            }
-            SettingsHit::ToggleFlagDots => {
-                self.config.gallery_flag_dots = !self.config.gallery_flag_dots;
-                self.save_config();
-            }
-            SettingsHit::ToggleStarBadges => {
-                self.config.gallery_star_badges = !self.config.gallery_star_badges;
-                self.save_config();
-            }
-            SettingsHit::ToggleGalleryFilenames => {
-                self.config.gallery_filenames = !self.config.gallery_filenames;
-                self.save_config();
-            }
-            SettingsHit::ToggleGalleryThumbnailFill => {
-                self.config.gallery_thumbnail_fill = !self.config.gallery_thumbnail_fill;
-                self.save_config();
-            }
-            SettingsHit::ToggleShowToasts => {
-                self.config.show_toasts = !self.config.show_toasts;
-                if !self.config.show_toasts {
-                    self.toast = None;
+        if out.reschedule_prefetch {
+            self.schedule_neighbor_prefetch(false, false);
+        }
+        if out.update_slideshow_timer
+            && self.slideshow_active
+            && !self.slideshow_paused
+            && !self.occluded
+        {
+            let ms = self.config.slideshow_interval_ms.max(500) as u64;
+            self.timer_slideshow = Some(Instant::now() + Duration::from_millis(ms));
+        }
+        if out.refit {
+            self.refit_if_needed();
+        }
+        if out.sync_gallery {
+            self.sync_gallery_to_active();
+        }
+        if out.relayout_overview {
+            self.relayout_overview();
+        }
+        if let Some(msg) = out.toast {
+            self.show_toast(msg);
+        }
+        if out.update_title {
+            self.update_title(true);
+        }
+        if let Some(platform) = out.platform_hit {
+            match platform {
+                SettingsHit::RegisterDefaultApp => {
+                    let proxy = self.proxy.clone();
+                    register_default_app_async(move |res| {
+                        let msg = match res {
+                            Ok(()) => "Registered imgview.desktop".to_string(),
+                            Err(e) => e,
+                        };
+                        let _ = proxy.send_event(AppUserEvent::Toast(msg));
+                    });
                 }
-                self.save_config();
-            }
-            SettingsHit::SetCanvasBackground(bg) => {
-                self.config.canvas_background = bg;
-                self.save_config();
-            }
-            SettingsHit::SetAccentColor(acc) => {
-                self.config.accent_color = acc;
-                self.save_config();
-            }
-            SettingsHit::ToggleSidecars => {
-                self.config.enable_xmp_sidecars = !self.config.enable_xmp_sidecars;
-                self.save_config();
-            }
-            SettingsHit::TogglePreserveMtime => {
-                self.config.preserve_mtime_on_rate = !self.config.preserve_mtime_on_rate;
-                self.save_config();
-            }
-            SettingsHit::ToggleAutoAdvance => {
-                self.config.auto_advance_on_rate = !self.config.auto_advance_on_rate;
-                self.save_config();
-            }
-            SettingsHit::SetDoubleClick(act) => {
-                self.config.double_click_action = act;
-                self.save_config();
-            }
-            SettingsHit::SetWheelBehavior(mode) => {
-                self.config.wheel_behavior = mode;
-                self.save_config();
-            }
-            SettingsHit::ToggleTrackpadPan => {
-                self.config.trackpad_pan = !self.config.trackpad_pan;
-                self.save_config();
-            }
-            SettingsHit::SetTrackpadZoomModifier(modifier) => {
-                self.config.trackpad_zoom_modifier = modifier;
-                self.save_config();
-            }
-            SettingsHit::SetSlideshowInterval(ms) => {
-                self.config.slideshow_interval_ms = ms;
-                self.save_config();
-                if self.slideshow_active && !self.slideshow_paused && !self.occluded {
-                    self.timer_slideshow =
-                        Some(Instant::now() + Duration::from_millis(ms.max(500) as u64));
+                SettingsHit::UnregisterDefaultApp => {
+                    let proxy = self.proxy.clone();
+                    unregister_default_app_async(move |res| {
+                        let msg = match res {
+                            Ok(()) => "Removed imgview.desktop".to_string(),
+                            Err(e) => e,
+                        };
+                        let _ = proxy.send_event(AppUserEvent::Toast(msg));
+                    });
                 }
+                SettingsHit::ExportConfig => self.handle_menu_command(MenuCommand::ExportConfig),
+                SettingsHit::ImportConfig => self.handle_menu_command(MenuCommand::ImportConfig),
+                SettingsHit::PickRustyFilesPath | _ => {}
             }
-            SettingsHit::RegisterDefaultApp => {
-                let proxy = self.proxy.clone();
-                register_default_app_async(move |res| {
-                    let msg = match res {
-                        Ok(()) => "Registered imgview.desktop".to_string(),
-                        Err(e) => e,
-                    };
-                    let _ = proxy.send_event(AppUserEvent::Toast(msg));
-                });
-            }
-            SettingsHit::UnregisterDefaultApp => {
-                let proxy = self.proxy.clone();
-                unregister_default_app_async(move |res| {
-                    let msg = match res {
-                        Ok(()) => "Removed imgview.desktop".to_string(),
-                        Err(e) => e,
-                    };
-                    let _ = proxy.send_event(AppUserEvent::Toast(msg));
-                });
-            }
-            SettingsHit::SetSeparator(sep) => {
-                self.config.titlebar_separator = sep.to_string();
-                self.save_config();
-                self.update_title(true);
-            }
-            SettingsHit::TitlebarRow { field, index } => {
-                self.settings.titlebar_drag = Some(TitlebarDragState {
-                    field,
-                    from_index: index,
-                    start_y_dip: y_dip,
-                    current_y_dip: y_dip,
-                    insert_index: index,
-                    active: false,
-                });
-            }
-            SettingsHit::CaptureKeybind(action) => {
-                self.settings.capturing_action = if self.settings.capturing_action == Some(action) {
-                    None
-                } else {
-                    Some(action)
-                };
-            }
-            SettingsHit::ResetKeybinds => {
-                self.config.keybinds = crate::core::config::default_keybinds();
-                self.save_config();
-                self.show_toast("Keybinds reset");
-            }
-            SettingsHit::ExportConfig => self.handle_menu_command(MenuCommand::ExportConfig),
-            SettingsHit::ImportConfig => self.handle_menu_command(MenuCommand::ImportConfig),
-            SettingsHit::ResetAllSettings => {
-                self.config = AppConfig::default();
-                self.sync_single_instance_server();
-                self.save_config();
-                if self.slideshow_active && !self.slideshow_paused && !self.occluded {
-                    let ms = self.config.slideshow_interval_ms.max(500) as u64;
-                    self.timer_slideshow = Some(Instant::now() + Duration::from_millis(ms));
-                }
-                self.relayout_overview();
-                self.show_toast("Settings reset to defaults");
-                self.update_title(true);
-            }
-            SettingsHit::SetFileManager(_) | SettingsHit::PickRustyFilesPath => {}
         }
         self.request_redraw();
     }
@@ -1511,13 +1148,15 @@ impl LinuxState {
             Action::MoveToFolder => self.pick_transfer_folder(false),
             Action::NextImage => {
                 self.last_nav_dir = 1;
-                if let Some(p) = self.folder_index.step(1, self.config.gallery_overflow) {
+                let overflow = self.config.gallery_overflow;
+                if let Some(p) = self.folder_index.step(1, overflow) {
                     self.open_path(p, false);
                 }
             }
             Action::PrevImage => {
                 self.last_nav_dir = -1;
-                if let Some(p) = self.folder_index.step(-1, self.config.gallery_overflow) {
+                let overflow = self.config.gallery_overflow;
+                if let Some(p) = self.folder_index.step(-1, overflow) {
                     self.open_path(p, false);
                 }
             }
@@ -1536,13 +1175,15 @@ impl LinuxState {
             }
             Action::StepForwardBatch => {
                 self.last_nav_dir = 1;
-                if let Some(p) = self.folder_index.step(10, self.config.gallery_overflow) {
+                let overflow = self.config.gallery_overflow;
+                if let Some(p) = self.folder_index.step(10, overflow) {
                     self.open_path(p, false);
                 }
             }
             Action::StepBackBatch => {
                 self.last_nav_dir = -1;
-                if let Some(p) = self.folder_index.step(-10, self.config.gallery_overflow) {
+                let overflow = self.config.gallery_overflow;
+                if let Some(p) = self.folder_index.step(-10, overflow) {
                     self.open_path(p, false);
                 }
             }
@@ -1582,27 +1223,23 @@ impl LinuxState {
             Action::Rate3 => self.toggle_star_rating(3),
             Action::Rate4 => self.toggle_star_rating(4),
             Action::Rate5 => self.toggle_star_rating(5),
-            Action::ClearRating => self.apply_metadata_edit(|m| m.rating = 0, "Cleared rating"),
-            Action::ToggleAccept => self.apply_metadata_edit(
-                |m| {
-                    m.pick_label = if m.pick_label == PICK_ACCEPTED {
-                        PICK_NONE
-                    } else {
-                        PICK_ACCEPTED
-                    };
+            Action::ClearRating => self.apply_metadata_edit(|m| ImageRatingMeta { rating: 0, ..m }),
+            Action::ToggleAccept => self.apply_metadata_edit(|m| ImageRatingMeta {
+                pick_label: if m.pick_label == PICK_ACCEPTED {
+                    PICK_NONE
+                } else {
+                    PICK_ACCEPTED
                 },
-                "Toggled Accept",
-            ),
-            Action::ToggleReject => self.apply_metadata_edit(
-                |m| {
-                    m.pick_label = if m.pick_label == PICK_REJECTED {
-                        PICK_NONE
-                    } else {
-                        PICK_REJECTED
-                    };
+                ..m
+            }),
+            Action::ToggleReject => self.apply_metadata_edit(|m| ImageRatingMeta {
+                pick_label: if m.pick_label == PICK_REJECTED {
+                    PICK_NONE
+                } else {
+                    PICK_REJECTED
                 },
-                "Toggled Reject",
-            ),
+                ..m
+            }),
             Action::UndoMetadata => self.undo_current_metadata(),
             Action::ToggleRawDemosaic => {
                 let Some(path) = self.current_path.clone() else {
@@ -1789,8 +1426,8 @@ impl LinuxState {
                 }
             }
             Action::CopyPath => {
-                if let Some(ref p) = self.current_path {
-                    let ok = self.clipboard.copy_paths(std::slice::from_ref(p));
+                if let Some(p) = self.current_path.clone() {
+                    let ok = self.clipboard.copy_paths(std::slice::from_ref(&p));
                     self.show_toast(if ok { "Path copied" } else { "Clipboard copy failed" });
                 }
             }
@@ -1798,29 +1435,10 @@ impl LinuxState {
                 let Some(path) = self.current_path.clone() else {
                     return;
                 };
-                let sidecar = find_sidecar_if_exists(&path);
-                match move_to_recycle_bin(&path, sidecar.as_deref()) {
-                    Ok(true) => {
-                        self.renderer.evict_path(&path);
-                        self.ram_cache.remove_path(&path);
-                        self.rating_cache.remove(&path);
-                        self.undo_stacks.remove(&path);
-                        self.user_transforms.remove(&path);
-                        self.raw_demosaic_toggled.remove(&path);
-                        let next = self.folder_index.remove_path(&path);
-                        self.last_synced_gallery_index = None;
-                        self.stop_anim_timer();
-                        self.cached_histogram = None;
-                        self.show_toast("Moved to Trash");
-                        if let Some(np) = next {
-                            self.open_path(np, false);
-                        } else {
-                            self.show_no_image();
-                        }
-                    }
-                    Ok(false) => {}
-                    Err(e) => self.show_toast(e),
-                }
+                self.start_file_op(FileOp {
+                    kind: FileOpKind::Recycle,
+                    paths: vec![path],
+                });
             }
             Action::FileProperties => {
                 if let Some(p) = self.current_path.clone() {
@@ -1922,8 +1540,12 @@ impl LinuxState {
         }
         if self.timer_filter_rebuild.is_some_and(|t| now >= t) {
             self.timer_filter_rebuild = None;
-            if self.overview.is_some() {
+            if let Some(ov) = self.overview.as_mut() {
+                ov.rebuild_due = false;
                 self.request_redraw();
+            }
+            if self.overview.is_some() || self.folder_index.filter.needs_metadata() {
+                self.prefetch_missing_folder_metadata();
             }
             if self.folder_index.filter.needs_metadata() {
                 self.rebuild_gallery_filter_and_search();
@@ -1945,23 +1567,28 @@ impl LinuxState {
             }
         }
         if self.timer_anim_frame.is_some_and(|t| now >= t) {
-            if !self.occluded
-                && self.overview.is_none()
-                && let Some(ref anim) = self.active_anim
-                && !self.anim_paused
+            let next_info = if !self.occluded
+                && self.core.overview.is_none()
+                && !self.core.anim_paused
+                && let Some(ref anim) = self.core.active_anim
                 && !anim.frames.is_empty()
             {
-                self.anim_frame_idx = (self.anim_frame_idx + 1) % anim.frames.len();
-                let frame = &anim.frames[self.anim_frame_idx];
+                let next_idx = (self.core.anim_frame_idx + 1) % anim.frames.len();
+                let frame = &anim.frames[next_idx];
                 let (uw, uh) = self
                     .renderer
                     .upload_ephemeral_frame(anim.width, anim.height, &frame.bgra);
+                Some((next_idx, frame.delay_ms.max(16) as u64, frame.has_alpha, uw, uh))
+            } else {
+                None
+            };
+            if let Some((next_idx, delay, has_alpha, uw, uh)) = next_info {
+                self.anim_frame_idx = next_idx;
                 if let Some(ref mut meta) = self.current_meta {
-                    meta.has_alpha = frame.has_alpha;
+                    meta.has_alpha = has_alpha;
                     meta.texture_width = uw;
                     meta.texture_height = uh;
                 }
-                let delay = frame.delay_ms.max(16) as u64;
                 self.timer_anim_frame = Some(now + Duration::from_millis(delay));
                 self.request_redraw();
             } else {
@@ -1988,20 +1615,21 @@ impl LinuxState {
 
     fn save_window_geometry(&mut self) {
         let max = self.window.is_maximized();
-        self.config.window_maximized = max;
+        let (mut x, mut y) = (self.config.window_x, self.config.window_y);
+        let (mut w, mut h) = (self.config.window_width, self.config.window_height);
         if !max && !self.fullscreen {
             let size = self.window.inner_size();
             let s = self.scale_factor.max(0.5);
             if size.width > 100 && size.height > 100 {
-                self.config.window_width = (size.width as f32 / s).round() as u32;
-                self.config.window_height = (size.height as f32 / s).round() as u32;
+                w = (size.width as f32 / s).round() as u32;
+                h = (size.height as f32 / s).round() as u32;
             }
             if let Ok(pos) = self.window.outer_position() {
-                self.config.window_x = Some(pos.x);
-                self.config.window_y = Some(pos.y);
+                x = Some(pos.x);
+                y = Some(pos.y);
             }
         }
-        self.save_config();
+        self.core.save_config_with_geometry(x, y, w, h, max);
     }
 }
 
@@ -2010,26 +1638,12 @@ impl LinuxState {
 impl LinuxState {
     fn overview_grid(&self) -> OverviewGrid {
         let (w, h) = self.renderer.client_size_dip();
-        let toolbar_h = if self.is_toolbar_shown() { TOOLBAR_HEIGHT_DIP } else { 0.0 };
-        OverviewGrid::new(
-            w,
-            h,
-            toolbar_h,
-            self.config.overview_card_size,
-            self.folder_index.items.len(),
-            self.search_bar.open,
-        )
+        self.core.overview_grid(w, h)
     }
 
     fn overview_bar(&self, selected: usize) -> OverviewBar {
         let (w, h) = self.renderer.client_size_dip();
-        OverviewBar::new(
-            w,
-            h,
-            selected,
-            self.folder_index.items.len(),
-            self.config.overview_card_size,
-        )
+        self.core.overview_bar(w, h, selected)
     }
 
     fn start_overview_thumbs(&self, dim: u32) -> ThumbnailScheduler {
@@ -2056,7 +1670,7 @@ impl LinuxState {
         self.gallery_state.hovered_index = None;
         let grid = self.overview_grid();
         let thumb_dim = grid.thumb_dim(self.scale_factor * 96.0);
-        self.overview = Some(Box::new(Overview {
+        self.overview = Some(Box::new(OverviewCore {
             ui: OverviewState::open_at(
                 &self.folder_index.items,
                 self.folder_index.current_index,
@@ -2066,6 +1680,7 @@ impl LinuxState {
             thumb_dim,
             undo: Vec::new(),
             ratings_left: 0,
+            rebuild_due: false,
         }));
         self.sync_overview();
         self.prefetch_missing_folder_metadata();
@@ -2099,15 +1714,6 @@ impl LinuxState {
         self.update_title(true);
     }
 
-    /// Images whose stars and flag have not been read yet.
-    fn unread_ratings(&self) -> usize {
-        self.folder_index
-            .all_items
-            .iter()
-            .filter(|p| !self.rating_cache.contains_key(*p))
-            .count()
-    }
-
     /// Call after the list of shown images changed.
     fn sync_overview(&mut self) {
         let ratings_left = if self.folder_index.filter.needs_metadata() {
@@ -2115,12 +1721,13 @@ impl LinuxState {
         } else {
             0
         };
-        if let Some(ov) = self.overview.as_mut() {
+        let c = &mut self.core;
+        if let Some(ov) = c.overview.as_mut() {
             ov.ratings_left = ratings_left;
             ov.ui.sync_items(
-                &self.folder_index.items,
-                self.folder_index.filter,
-                &self.folder_index.search_query,
+                &c.folder_index.items,
+                c.folder_index.filter,
+                &c.folder_index.search_query,
                 ratings_left > 0,
             );
         }
@@ -2134,15 +1741,10 @@ impl LinuxState {
         }
         let grid = self.overview_grid();
         let dim = grid.thumb_dim(self.scale_factor * 96.0);
-        let restart = self
-            .overview
-            .as_ref()
-            .is_some_and(|ov| ov.thumb_dim != dim)
-            .then(|| self.start_overview_thumbs(dim));
         if let Some(ov) = self.overview.as_mut() {
             ov.ui.relayout(&grid);
-            if let Some(thumbs) = restart {
-                ov.thumbs = thumbs;
+            if ov.thumb_dim != dim {
+                ov.thumbs.set_max_dim(dim);
                 ov.thumb_dim = dim;
             }
         }
@@ -2150,7 +1752,7 @@ impl LinuxState {
         self.request_redraw();
     }
 
-    fn request_overview_thumbnails(&self, ov: &Overview) {
+    fn request_overview_thumbnails(&self, ov: &OverviewCore) {
         let grid = self.overview_grid();
         let items = &self.folder_index.items;
         let wanted = grid
@@ -2164,24 +1766,25 @@ impl LinuxState {
         let unrated = grid
             .visible_range(ov.ui.scroll_y_dip)
             .filter_map(|i| items.get(i))
-            .filter(|p| !self.rating_cache.contains_key(*p))
+            .filter(|p| {
+                !self.rating_cache.contains_key(*p) && !self.unreadable_ratings.contains(*p)
+            })
             .cloned()
             .collect();
         self.meta_worker.request_read_batch(unrated);
     }
 
     fn receive_overview_thumbs(&mut self) {
-        let Some(ov) = self.overview.as_ref() else {
+        let Some(ov) = self.core.overview.as_ref() else {
             return;
         };
-        let dim = ov.thumb_dim;
-        let batch = ov.thumbs.drain_ready();
+        let batch = ov.thumbs.drain_ready_with_dim();
         let visible = self.overview_grid().visible_range(ov.ui.scroll_y_dip);
-        let shown = self.folder_index.items.get(visible).unwrap_or_default();
+        let shown = self.core.folder_index.items.get(visible).unwrap_or_default();
         self.renderer.touch_overview_thumbnails(shown);
         let mut redraw = false;
-        for thumb in &batch {
-            self.renderer.upload_overview_thumbnail(thumb, dim);
+        for (thumb, decoded_dim) in &batch {
+            self.renderer.upload_overview_thumbnail(thumb, *decoded_dim);
             redraw |= shown.contains(&thumb.path);
         }
         if redraw {
@@ -2192,29 +1795,19 @@ impl LinuxState {
     /// The selection, or `None` (after telling the user why) if there is nothing to act on.
     fn overview_targets(&mut self) -> Option<Vec<PathBuf>> {
         if self.folder_index.filter.needs_metadata() {
-            // Unread images count as unrated, so the filter may still show wrong ones.
             if self.unread_ratings() > 0 {
                 self.show_toast("Still reading ratings, try again in a moment");
                 return None;
             }
             self.rebuild_gallery_filter_and_search();
         }
-        let ov = self.overview.as_ref()?;
-        let paths = ov.ui.selected_paths(&self.folder_index.items);
-        if paths.is_empty() {
-            self.show_toast("No images selected");
-            return None;
+        match self.core.overview_targets_ready() {
+            Ok(paths) => Some(paths),
+            Err(msg) => {
+                self.show_toast(msg);
+                None
+            }
         }
-        Some(paths)
-    }
-
-    /// The one selected image, or else the one under the keyboard cursor.
-    fn overview_focused_path(&self) -> Option<PathBuf> {
-        let ov = self.overview.as_ref()?;
-        if ov.ui.selected_count() == 1 {
-            return ov.ui.selected_paths(&self.folder_index.items).pop();
-        }
-        self.folder_index.items.get(ov.ui.cursor()?).cloned()
     }
 
     fn open_overview_selection(&mut self) {
@@ -2229,11 +1822,12 @@ impl LinuxState {
     }
 
     fn overview_select_all(&mut self) {
-        if let Some(ov) = self.overview.as_mut() {
+        let c = &mut self.core;
+        if let Some(ov) = c.overview.as_mut() {
             ov.ui.select_all(
-                &self.folder_index.items,
-                self.folder_index.filter,
-                &self.folder_index.search_query,
+                &c.folder_index.items,
+                c.folder_index.filter,
+                &c.folder_index.search_query,
                 ov.ratings_left > 0,
             );
             self.request_redraw();
@@ -2242,20 +1836,16 @@ impl LinuxState {
 
     fn move_overview_cursor(&mut self, step: CursorMove, ctrl: bool, shift: bool) {
         let grid = self.overview_grid();
-        if let Some(ov) = self.overview.as_mut() {
-            ov.ui.move_cursor(&self.folder_index.items, &grid, step, ctrl, shift);
+        let c = &mut self.core;
+        if let Some(ov) = c.overview.as_mut() {
+            ov.ui.move_cursor(&c.folder_index.items, &grid, step, ctrl, shift);
         }
         self.request_visible_thumbnails();
         self.request_redraw();
     }
 
     fn change_overview_card_size(&mut self, delta: i8) {
-        let last = OVERVIEW_CARD_WIDTHS.len() as u8 - 1;
-        let step = self.config.overview_card_size.min(last);
-        let next = step.saturating_add_signed(delta).min(last);
-        if next != step {
-            self.config.overview_card_size = next;
-            self.save_config();
+        if self.core.change_overview_card_size(delta) {
             self.relayout_overview();
         }
     }
@@ -2358,10 +1948,11 @@ impl LinuxState {
                 return true;
             }
             KeyCode::Space => {
-                if let Some(ov) = self.overview.as_mut()
+                let c = &mut self.core;
+                if let Some(ov) = c.overview.as_mut()
                     && let Some(cursor) = ov.ui.cursor()
                 {
-                    ov.ui.toggle(&self.folder_index.items, cursor);
+                    ov.ui.toggle(&c.folder_index.items, cursor);
                     self.request_redraw();
                 }
                 return true;
@@ -2403,10 +1994,11 @@ impl LinuxState {
         });
         let hit = self.overview_hit(x_dip, y_dip);
         let grid = self.overview_grid();
-        let Some(ov) = self.overview.as_mut() else {
+        let c = &mut self.core;
+        let Some(ov) = c.overview.as_mut() else {
             return;
         };
-        let items = &self.folder_index.items;
+        let items = &c.folder_index.items;
         match hit {
             Some(OverviewHit::Card { index, on_check: false }) if double && !ctrl && !shift => {
                 ov.ui.select_only(items, index);
@@ -2513,25 +2105,20 @@ impl LinuxState {
 
     fn show_overview_menu(&mut self, x_dip: f32, y_dip: f32) {
         let hit = self.overview_hit(x_dip, y_dip);
-        let Some(ov) = self.overview.as_mut() else {
-            return;
-        };
-        let items = &self.folder_index.items;
-        // Right-clicking outside the selection acts on that image, as in Explorer.
-        if let Some(OverviewHit::Card { index, .. }) = hit
-            && items.get(index).is_some_and(|p| !ov.ui.is_selected(p))
-        {
-            ov.ui.select_only(items, index);
+        if let Some(OverviewHit::Card { index, .. }) = hit {
+            let c = &mut self.core;
+            if let Some(ov) = c.overview.as_mut()
+                && c.folder_index
+                    .items
+                    .get(index)
+                    .is_some_and(|p| !ov.ui.is_selected(p))
+            {
+                // Right-clicking outside the selection acts on that image, as in Explorer.
+                ov.ui.select_only(&c.folder_index.items, index);
+            }
         }
-        let mut picks = items
-            .iter()
-            .filter(|p| ov.ui.is_selected(p))
-            .map(|p| self.rating_cache.get(p).map_or(PICK_NONE, |m| m.pick_label));
-        let first = picks.next();
-        let flags = OverviewMenuFlags {
-            selected: ov.ui.selected_count(),
-            pick_label: first.filter(|f| picks.all(|p| p == *f)),
-            can_undo: !ov.undo.is_empty(),
+        let Some(flags) = self.core.overview_menu_flags() else {
+            return;
         };
         let (cw_dip, ch_dip) = self.renderer.client_size_dip();
         self.popup_menu =
@@ -2541,98 +2128,48 @@ impl LinuxState {
     }
 
     fn rate_overview_selection(&mut self, edit: RatingEdit) {
-        if self.file_op_thread.is_some() {
+        let busy = self.file_op_thread.is_some();
+        if busy || self.pending_file_op.is_some() {
             return;
         }
-        let Some(mut paths) = self.overview_targets() else {
-            return;
-        };
-        let selected = paths.len();
-        if !self.config.enable_xmp_sidecars {
-            paths.retain(|p| supports_embedded_metadata(p));
+        if self.folder_index.filter.needs_metadata() && self.unread_ratings() == 0 {
+            self.rebuild_gallery_filter_and_search();
         }
-        if paths.is_empty() {
-            self.show_toast("Enable XMP sidecars in Settings to rate this format");
-            return;
-        }
-        let unread = paths.iter().filter(|p| !self.rating_cache.contains_key(*p)).count();
-        if unread > MAX_BLOCKING_RATING_READS {
-            self.prefetch_missing_folder_metadata();
-            self.show_toast("Still reading ratings, try again in a moment");
-            return;
-        }
-        let before: Option<Vec<ImageRatingMeta>> = paths
-            .iter()
-            .map(|p| cached_or_read_rating(&mut self.rating_cache, p))
-            .collect();
-        let Some(before) = before else {
-            self.show_toast("Nothing changed: the current rating could not be read");
-            return;
-        };
-        let edit = edit.resolve(&before);
-        let mut changed = Vec::new();
-        for (path, &prev) in paths.iter().zip(&before) {
-            let next = edit.apply(prev);
-            if next == prev {
-                continue;
-            }
-            let stack = self.undo_stacks.entry(path.clone()).or_default();
-            if stack.len() >= MAX_UNDO_PER_IMAGE {
-                stack.remove(0);
-            }
-            stack.push(prev);
-            self.save_rating(path, next);
-            changed.push(path.clone());
-        }
-        if !changed.is_empty()
-            && let Some(ov) = self.overview.as_mut()
+        match self
+            .core
+            .rate_overview_selection(&self.meta_worker, edit, busy)
         {
-            ov.undo.push(changed);
+            OverviewRatingOutcome::NoChange => {}
+            OverviewRatingOutcome::Toast(msg) => self.show_toast(msg),
+            OverviewRatingOutcome::Warning(msg) => self.show_warning(msg),
+            OverviewRatingOutcome::Applied {
+                message,
+                rebuild_filter,
+            } => {
+                self.show_toast(message);
+                if rebuild_filter {
+                    self.rebuild_gallery_filter_and_search();
+                }
+                self.request_redraw();
+            }
         }
-        let mut message = edit.describe(paths.len());
-        if paths.len() < selected {
-            message.push_str(&format!(
-                ", {} skipped (enable XMP sidecars in Settings)",
-                selected - paths.len()
-            ));
-        }
-        self.show_toast(message);
-        self.after_overview_rating();
     }
 
     fn undo_overview_rating(&mut self) {
-        if self.file_op_thread.is_some() {
-            return;
-        }
-        let Some(paths) = self.overview.as_mut().and_then(|ov| ov.undo.pop()) else {
-            return;
-        };
-        let mut count = 0;
-        for path in &paths {
-            if let Some(prev) = self.undo_stacks.get_mut(path).and_then(Vec::pop) {
-                self.save_rating(path, prev);
-                count += 1;
+        let busy = self.file_op_thread.is_some();
+        match self.core.undo_overview_rating(&self.meta_worker, busy) {
+            OverviewUndoOutcome::NoChange => {}
+            OverviewUndoOutcome::Undone {
+                message,
+                rebuild_filter,
+            } => {
+                self.show_toast(message);
+                if rebuild_filter {
+                    self.rebuild_gallery_filter_and_search();
+                }
+                self.request_redraw();
             }
         }
-        self.show_toast(format!("Undone for {count} image{}", if count == 1 { "" } else { "s" }));
-        self.after_overview_rating();
-    }
-
-    fn save_rating(&mut self, path: &Path, meta: ImageRatingMeta) {
-        self.rating_cache.insert(path.to_path_buf(), meta);
-        self.meta_worker.enqueue_write(
-            path.to_path_buf(),
-            meta,
-            self.config.enable_xmp_sidecars,
-            self.config.preserve_mtime_on_rate,
-        );
-    }
-
-    fn after_overview_rating(&mut self) {
-        if self.folder_index.filter.needs_metadata() {
-            self.rebuild_gallery_filter_and_search();
-        }
-        self.request_redraw();
     }
 }
 
@@ -2660,13 +2197,7 @@ impl LinuxState {
         let Some(dest) = pick_folder_dialog(&title, start.as_deref()) else {
             return;
         };
-        let same_folder = |p: &PathBuf| {
-            p.parent().is_some_and(|dir| {
-                dir == dest
-                    || matches!((dir.canonicalize(), dest.canonicalize()), (Ok(a), Ok(b)) if a == b)
-            })
-        };
-        if !copy && paths.first().is_some_and(same_folder) {
+        if !copy && AppCore::same_transfer_folder(&paths, &dest) {
             self.show_toast("The images already are in that folder");
             return;
         }
@@ -2678,7 +2209,7 @@ impl LinuxState {
     /// Starts `op` now, or as soon as pending rating changes are saved into the files.
     fn start_file_op(&mut self, op: FileOp) {
         if self.file_op_thread.is_some() || self.pending_file_op.is_some() {
-            self.show_toast("Another file operation is still running");
+            self.show_warning("Another file operation is still running");
             return;
         }
         if self.meta_worker.has_pending_writes() {
@@ -2700,7 +2231,7 @@ impl LinuxState {
             FileOpKind::Move(_) | FileOpKind::Recycle => op.removed_paths(),
         };
         match (&op.kind, result) {
-            (_, Err(e)) => self.show_toast(e),
+            (_, Err(e)) => self.show_warning(e),
             (FileOpKind::Copy(_), Ok(())) => self.show_toast(op.describe(op.paths.len())),
             (_, Ok(())) => self.show_toast(op.describe(removed.len())),
         }
@@ -2708,17 +2239,12 @@ impl LinuxState {
             return;
         }
         for path in &removed {
-            self.ram_cache.remove_path(path);
             self.renderer.evict_path(path);
-            self.rating_cache.remove(path);
-            self.undo_stacks.remove(path);
-            self.user_transforms.remove(path);
-            self.raw_demosaic_toggled.remove(path);
         }
         // It ran in the background, so another folder may be open by now; its list then
         // does not contain these paths and stays as it is.
-        let next = self.folder_index.remove_paths(&removed);
-        if self.current_path.as_ref().is_some_and(|p| removed.contains(p)) {
+        let (current_removed, next) = self.core.apply_file_op_removals(&removed);
+        if current_removed {
             self.stop_anim_timer();
             self.cached_histogram = None;
             match next {
@@ -2836,56 +2362,13 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
             thumb_scheduler,
             meta_worker,
             single_instance_server,
-            ram_cache: DecodedRamCache::new(DEFAULT_RAM_CACHE_BYTES),
-            folder_index: FolderIndex::default(),
             folder_watcher: None,
-            recent_self_write,
-            folder_scan_gen: 0,
-            config,
-            camera: CanvasCamera::default(),
-            current_path: None,
-            current_meta: None,
-            rating_cache: HashMap::new(),
-            undo_stacks: HashMap::new(),
-            user_transforms: HashMap::new(),
-            raw_demosaic_toggled: HashSet::new(),
-            demosaicing_current: false,
-            last_nav_dir: 1,
-            last_open_time: Instant::now() - Duration::from_secs(10),
-            key_auto_repeat: false,
-            decode_generation: 1,
-            loading_initial: false,
-            status_hint: None,
-            hovered_toolbar: None,
-            gallery_state: GalleryState::default(),
-            gallery_drag: None,
-            last_synced_gallery_index: None,
-            filter_menu: FilterMenuState::default(),
-            sort_menu: SortMenuState::default(),
-            search_bar: SearchBarState::default(),
-            settings: SettingsState::default(),
+            core: AppCore::new(config, recent_self_write, None, false),
             popup_menu: None,
-            info_hud_visible: false,
-            cached_histogram: None,
-            fullscreen: false,
-            fullscreen_gallery_override: false,
-            always_on_top: false,
-            slideshow_active: false,
-            slideshow_paused: false,
-            active_anim: None,
-            anim_frame_idx: 0,
-            anim_paused: false,
             wheel_nav_accum: 0.0,
-            toast: None,
-            pending_tooltip: None,
-            active_tooltip: None,
             modifiers: ModifiersState::empty(),
-            dragging: false,
-            interactive_motion: false,
             last_mouse_px: (0.0, 0.0),
             last_left_click: None,
-            last_titlebar_update: Instant::now(),
-            titlebar_dirty: false,
             scale_factor,
             timer_hq_settle: None,
             timer_toast_expire: None,
@@ -2896,10 +2379,7 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
             timer_filter_rebuild: None,
             occluded: false,
             should_close: false,
-            overview: None,
-            pending_file_op: None,
             file_op_thread: None,
-            last_transfer_dir: None,
         };
 
         if let Some(early) = self.early_decode.take() {
@@ -2911,16 +2391,18 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
 
             // The early decode bypasses `open_path`, so publish its generation here.
             st.scheduler.set_generation(st.decode_generation);
-            let mut guard = early.state.lock().unwrap();
-            match std::mem::replace(
-                &mut *guard,
-                EarlyDelivery::Bound {
-                    proxy: self.proxy.clone(),
-                    generation: st.decode_generation,
-                },
-            ) {
+            let ready = {
+                let mut guard = early.state.lock().unwrap();
+                std::mem::replace(
+                    &mut *guard,
+                    EarlyDelivery::Bound {
+                        proxy: self.proxy.clone(),
+                        generation: st.decode_generation,
+                    },
+                )
+            };
+            match ready {
                 EarlyDelivery::Finished(result) => {
-                    drop(guard);
                     st.handle_decode_event(DecodeEvent {
                         key: CacheKey::new(path, DecodeMode::FastPreview),
                         generation: st.decode_generation,
@@ -2929,9 +2411,16 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                         result,
                     });
                 }
-                _ => {
-                    drop(guard);
+                EarlyDelivery::Progressive(prvw) => {
+                    st.handle_decode_event(DecodeEvent {
+                        key: CacheKey::new(path, DecodeMode::FastPreview),
+                        generation: st.decode_generation,
+                        is_target: true,
+                        is_progressive: true,
+                        result: Ok(prvw),
+                    });
                 }
+                _ => {}
             }
             st.update_title(true);
         }
@@ -2951,20 +2440,26 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                 items,
                 scan_gen,
             } => {
-                if scan_gen == st.folder_scan_gen
-                    && st.folder_index.folder.as_deref() == Some(folder.as_path())
+                st.folder_scan_in_flight = false;
+                let is_latest = scan_gen == st.folder_scan_gen;
+                if st.folder_scan_pending
+                    && let Some(dir) = st.folder_index.folder.clone()
                 {
+                    st.start_folder_scan(dir);
+                }
+                if is_latest && st.folder_index.folder.as_deref() == Some(folder.as_path()) {
                     let was_gallery_shown = st.is_gallery_shown();
                     let active = st.current_path.clone();
-                    let filter = st.folder_index.filter;
-                    st.folder_index.set_items_with_filter(
+                    let c = &mut st.core;
+                    let filter = c.folder_index.filter;
+                    c.folder_index.set_items_with_filter(
                         folder,
                         items,
                         filter,
-                        &st.rating_cache,
+                        &c.rating_cache,
                         active.as_deref(),
                     );
-                    if st.folder_index.filter.needs_metadata() {
+                    if st.overview.is_some() || st.folder_index.filter.needs_metadata() {
                         st.prefetch_missing_folder_metadata();
                     }
                     if was_gallery_shown != st.is_gallery_shown() {
@@ -2978,9 +2473,12 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                 }
             }
             AppUserEvent::FolderDirty(changed) => {
-                st.reload_changed_files(&changed);
-                if let Some(folder) = st.folder_index.folder.clone() {
-                    st.start_folder_scan(folder);
+                if st.reload_changed_files(&changed) {
+                    if st.folder_scan_in_flight {
+                        st.folder_scan_pending = true;
+                    } else if let Some(folder) = st.folder_index.folder.clone() {
+                        st.start_folder_scan(folder);
+                    }
                 }
             }
             AppUserEvent::ThumbsReady => {
@@ -2996,55 +2494,35 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
             }
             AppUserEvent::OverviewThumbsReady => st.receive_overview_thumbs(),
             AppUserEvent::FileOpDone(op, result) => st.finish_file_op(&op, result),
-            AppUserEvent::Metadata(ev) => match ev {
-                MetadataEvent::Read { path, meta } => {
-                    // Never overwrite a rating the user set while this read was still queued.
-                    if !st.rating_cache.contains_key(&path) {
-                        st.rating_cache.insert(path.clone(), meta);
-                        if st.overview.is_some() {
-                            // Selected images, stars and flags can be anywhere on screen.
-                            st.timer_filter_rebuild.get_or_insert_with(|| {
-                                Instant::now() + Duration::from_millis(OVERVIEW_REBUILD_DELAY_MS)
-                            });
-                        } else if st.folder_index.filter.needs_metadata() {
-                            // Coalesce bursts: rebuilding per file is O(N^2) on large folders.
-                            st.timer_filter_rebuild
-                                .get_or_insert_with(|| Instant::now() + Duration::from_millis(50));
-                        }
-                    }
-                    if st.current_path.as_deref() == Some(path.as_path()) {
-                        st.update_title(true);
-                    }
-                    if st.is_gallery_shown() || st.info_hud_visible {
-                        st.request_redraw();
-                    }
+            AppUserEvent::Metadata(ev) => {
+                let fx = st.core.handle_metadata_event(&st.meta_worker, ev);
+                if fx.schedule_overview_rebuild {
+                    st.timer_filter_rebuild.get_or_insert_with(|| {
+                        Instant::now() + Duration::from_millis(OVERVIEW_REBUILD_DELAY_MS)
+                    });
+                } else if fx.schedule_strip_rebuild {
+                    st.timer_filter_rebuild
+                        .get_or_insert_with(|| Instant::now() + Duration::from_millis(50));
                 }
-                MetadataEvent::ReadFailed { .. } => {}
-                MetadataEvent::Written { path, outcome } => {
-                    if !matches!(
-                        outcome,
-                        Ok(WriteOutcome::WrittenEmbedded | WriteOutcome::WrittenSidecar(_))
-                    ) {
-                        // Nothing was saved: show what the file really holds again.
-                        st.rating_cache.remove(&path);
-                        st.undo_stacks.remove(&path);
-                        st.meta_worker.request_read(path);
-                    }
-                    match outcome {
-                        Ok(WriteOutcome::SkippedSidecarsDisabled) => {
-                            st.show_toast("Enable XMP sidecars in Settings to save");
-                        }
-                        Err(e) => st.show_toast(format!("Metadata save failed: {e}")),
-                        _ => {}
-                    }
-                    if st.pending_file_op.is_some()
-                        && !st.meta_worker.has_pending_writes()
-                        && let Some(op) = st.pending_file_op.take()
-                    {
-                        st.start_file_op(*op);
-                    }
+                if fx.rebuild_filter_now {
+                    st.rebuild_gallery_filter_and_search();
                 }
-            },
+                if fx.redraw {
+                    st.request_redraw();
+                }
+                if fx.update_title {
+                    st.update_title(true);
+                }
+                if let Some(msg) = fx.toast {
+                    st.show_toast(msg);
+                }
+                if let Some(msg) = fx.warning {
+                    st.show_warning(msg);
+                }
+                if let Some(pending) = fx.start_pending_file_op {
+                    st.start_file_op(pending);
+                }
+            }
             AppUserEvent::ExternalOpen(path_opt) => {
                 st.window.focus_window();
                 if let Some(p) = path_opt {
@@ -3198,43 +2676,8 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                     if code == KeyCode::Escape {
                         st.settings.capturing_action = None;
                     } else if let Some(new_chord) = keycode_to_keychord(code, st.modifiers) {
-                        let old_chord = st.config.keybinds.get(&target_action).cloned();
-                        let conflicting = st
-                            .config
-                            .keybinds
-                            .iter()
-                            .find(|(a, c)| **a != target_action && **c == new_chord)
-                            .map(|(&a, _)| a);
-                        match (conflicting, old_chord) {
-                            (Some(other_action), Some(prev_chord)) => {
-                                st.config.keybinds.insert(other_action, prev_chord);
-                                st.config.keybinds.insert(target_action, new_chord.clone());
-                                st.show_toast(format!(
-                                    "Bound {} (swapped with {})",
-                                    new_chord.display(),
-                                    other_action.label()
-                                ));
-                            }
-                            (Some(other_action), None) => {
-                                st.config.keybinds.remove(&other_action);
-                                st.config.keybinds.insert(target_action, new_chord.clone());
-                                st.show_toast(format!(
-                                    "Bound {} (cleared {})",
-                                    new_chord.display(),
-                                    other_action.label()
-                                ));
-                            }
-                            (None, _) => {
-                                st.config.keybinds.insert(target_action, new_chord.clone());
-                                st.show_toast(format!(
-                                    "{} bound to {}",
-                                    target_action.label(),
-                                    new_chord.display()
-                                ));
-                            }
-                        }
-                        st.settings.capturing_action = None;
-                        st.save_config();
+                        let toast = st.core.apply_keybind_capture(target_action, new_chord);
+                        st.show_toast(toast);
                     }
                     st.request_redraw();
                     return;
@@ -3465,45 +2908,46 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                     return;
                 }
 
-                if let Some(ref drag) = st.gallery_drag {
+                if st.gallery_drag.is_some() {
                     let (cw_dip, ch_dip) = st.renderer.client_size_dip();
                     let count = st.folder_index.items.len();
-                    match drag {
-                        GalleryDragState::Scrollbar { grab_offset_dip } => {
-                            if let Some((track, thumb)) =
-                                st.gallery_state.scrollbar_rects(count, cw_dip, ch_dip)
-                            {
-                                st.gallery_state.scroll_from_thumb_x(
-                                    x_dip - *grab_offset_dip,
-                                    track,
-                                    thumb.width(),
-                                    count,
-                                    cw_dip,
-                                );
-                                st.request_visible_thumbnails();
-                                st.request_redraw();
+                    let c = &mut st.core;
+                    let mut refresh = false;
+                    if let Some(ref mut drag) = c.gallery_drag {
+                        match drag {
+                            GalleryDragState::Scrollbar { grab_offset_dip } => {
+                                if let Some((track, thumb)) =
+                                    c.gallery_state.scrollbar_rects(count, cw_dip, ch_dip)
+                                {
+                                    c.gallery_state.scroll_from_thumb_x(
+                                        x_dip - *grab_offset_dip,
+                                        track,
+                                        thumb.width(),
+                                        count,
+                                        cw_dip,
+                                    );
+                                    refresh = true;
+                                }
+                            }
+                            GalleryDragState::Strip {
+                                start_x_dip,
+                                start_scroll_x,
+                                moved,
+                                ..
+                            } => {
+                                let delta = x_dip - *start_x_dip;
+                                if delta.abs() > 4.0 || *moved {
+                                    c.gallery_state.scroll_x_dip = (*start_scroll_x - delta)
+                                        .clamp(0.0, GalleryState::max_scroll(count, cw_dip));
+                                    *moved = true;
+                                    refresh = true;
+                                }
                             }
                         }
-                        GalleryDragState::Strip {
-                            start_x_dip,
-                            start_scroll_x,
-                            clicked_idx,
-                            moved,
-                        } => {
-                            let delta = x_dip - *start_x_dip;
-                            if delta.abs() > 4.0 || *moved {
-                                st.gallery_state.scroll_x_dip = (*start_scroll_x - delta)
-                                    .clamp(0.0, GalleryState::max_scroll(count, cw_dip));
-                                st.gallery_drag = Some(GalleryDragState::Strip {
-                                    start_x_dip: *start_x_dip,
-                                    start_scroll_x: *start_scroll_x,
-                                    clicked_idx: *clicked_idx,
-                                    moved: true,
-                                });
-                                st.request_visible_thumbnails();
-                                st.request_redraw();
-                            }
-                        }
+                    }
+                    if refresh {
+                        st.request_visible_thumbnails();
+                        st.request_redraw();
                     }
                     return;
                 }
@@ -3617,7 +3061,11 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
 
                 match (button, state) {
                     (MouseButton::Back | MouseButton::Forward, ElementState::Released) => {
-                        if !st.settings.open && !st.dragging && st.gallery_drag.is_none() {
+                        if !st.settings.open
+                            && !st.dragging
+                            && st.gallery_drag.is_none()
+                            && st.overview.is_none()
+                        {
                             st.handle_action(if button == MouseButton::Back {
                                 Action::PrevImage
                             } else {
@@ -3630,27 +3078,24 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                             return;
                         }
                         if st.overview.is_some() {
-                            st.show_overview_menu(x_dip, y_dip);
+                            let in_toolbar =
+                                st.is_toolbar_shown() && y_dip <= TOOLBAR_HEIGHT_DIP;
+                            let over_popup = st.filter_menu.open
+                                || st.sort_menu.open
+                                || (st.search_bar.open
+                                    && compute_search_bar_layout(
+                                        cw_dip,
+                                        ch_dip,
+                                        st.bottom_bar_h_dip(),
+                                    )
+                                    .bar_rect
+                                    .contains(x_dip, y_dip));
+                            if !in_toolbar && !over_popup {
+                                st.show_overview_menu(x_dip, y_dip);
+                            }
                             return;
                         }
-                        let flags = ContextMenuFlags {
-                            has_image: st.current_meta.is_some(),
-                            can_prev: st.folder_index.can_step(-1, st.config.gallery_overflow),
-                            can_next: st.folder_index.can_step(1, st.config.gallery_overflow),
-                            is_raw: st.current_is_raw(),
-                            raw_demosaiced: st.current_raw_demosaiced(),
-                            fit_mode: st.camera.fit_mode,
-                            fullscreen: st.fullscreen,
-                            always_on_top: st.always_on_top,
-                            info_hud_visible: st.info_hud_visible,
-                            slideshow_active: st.slideshow_active,
-                            gallery_visible: st.config.gallery_visible,
-                            toolbar_visible: st.config.toolbar_visible,
-                            checkerboard: st.config.checkerboard_transparency,
-                            rating: st.current_rating_meta().rating,
-                            pick_label: st.current_rating_meta().pick_label,
-                            can_undo_meta: st.can_undo_current_meta(),
-                        };
+                        let flags = st.core.context_menu_flags();
                         st.popup_menu = Some(build_canvas_context_menu(
                             x_dip,
                             y_dip,
@@ -3658,7 +3103,6 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                             ch_dip,
                             &st.config,
                             &flags,
-                            st.current_path.is_some(),
                         ));
                         st.request_redraw();
                     }
@@ -3892,8 +3336,8 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                     } else {
                         -dy_lines * 72.0
                     };
-                    st.gallery_state
-                        .scroll_by(scroll, st.folder_index.items.len(), cw_dip);
+                    let count = st.folder_index.items.len();
+                    st.gallery_state.scroll_by(scroll, count, cw_dip);
                     st.request_visible_thumbnails();
                     st.request_redraw();
                     return;
@@ -3911,8 +3355,8 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                     if zoom_mod_down {
                         let factor = 1.15_f64.powf(dy_lines as f64);
                         let vp = st.viewport_px();
-                        st.camera
-                            .zoom_at_cursor(st.last_mouse_px.0, st.last_mouse_px.1, factor, vp);
+                        let (mx, my) = st.last_mouse_px;
+                        st.camera.zoom_at_cursor(mx, my, factor, vp);
                         st.schedule_hq_settle();
                         st.update_title(false);
                         st.request_redraw();
@@ -3938,8 +3382,8 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                 } else {
                     let factor = 1.15_f64.powf(dy_lines as f64);
                     let vp = st.viewport_px();
-                    st.camera
-                        .zoom_at_cursor(st.last_mouse_px.0, st.last_mouse_px.1, factor, vp);
+                    let (mx, my) = st.last_mouse_px;
+                    st.camera.zoom_at_cursor(mx, my, factor, vp);
                     st.schedule_hq_settle();
                     st.update_title(false);
                     st.request_redraw();
@@ -3951,73 +3395,65 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                 }
                 let factor = (1.0 + delta).clamp(0.25, 4.0);
                 let vp = st.viewport_px();
-                st.camera
-                    .zoom_at_cursor(st.last_mouse_px.0, st.last_mouse_px.1, factor, vp);
+                let (mx, my) = st.last_mouse_px;
+                st.camera.zoom_at_cursor(mx, my, factor, vp);
                 st.schedule_hq_settle();
                 st.update_title(false);
                 st.request_redraw();
             }
             WindowEvent::RedrawRequested => {
-                let toolbar = st.toolbar_layout();
-                let show_toolbar = st.is_toolbar_shown();
-                let show_gallery = st.is_gallery_shown();
-                let transform = st.combined_transform();
-                let anim_frame_info = st.anim_frame_info();
-                let toast_message = st.active_toast_text().map(str::to_string);
-                let img_has_alpha = st.current_meta.as_ref().is_some_and(|m| m.has_alpha);
-                let hist = st
+                let (cw_dip, ch_dip) = st.renderer.client_size_dip();
+                let c = &st.core;
+                let toolbar = c.toolbar_layout(cw_dip);
+                let show_toolbar = c.is_toolbar_shown();
+                let show_gallery = c.is_gallery_shown();
+                let transform = c.combined_transform();
+                let anim_frame_info = c.anim_frame_info();
+                let toast_message = c.active_toast_text().map(str::to_string);
+                let img_has_alpha = c.current_meta.as_ref().is_some_and(|m| m.has_alpha);
+                let hist = c
                     .cached_histogram
                     .as_ref()
-                    .filter(|(p, _)| st.current_path.as_deref() == Some(p.as_path()))
+                    .filter(|(p, _)| c.current_path.as_deref() == Some(p.as_path()))
                     .map(|(_, h)| h);
-                let status_hint = if st.demosaicing_current {
+                let status_hint = if c.demosaicing_current {
                     Some("Demosaicing RAW…")
                 } else {
-                    st.status_hint.as_deref()
+                    c.status_hint.as_deref()
                 };
-                let overview = st.overview.as_ref().map(|ov| OverviewFrame {
-                    state: &ov.ui,
-                    grid: st.overview_grid(),
-                    bar: st.overview_bar(ov.ui.selected_count()),
-                    status: status_text(
-                        ov.ui.selected_count(),
-                        st.folder_index.items.len(),
-                        st.folder_index.all_items.len(),
-                        ov.ratings_left,
-                    ),
-                });
+                let overview = c.overview_frame(cw_dip, ch_dip);
                 // The overview covers the canvas, so nothing about the image is drawn.
                 let covered = overview.is_some();
                 let outcome = st.renderer.render(&RenderFrameParams {
-                    camera: &st.camera,
+                    camera: &c.camera,
                     transform,
                     img_has_alpha,
-                    config: &st.config,
+                    config: &c.config,
                     show_toolbar,
                     show_gallery,
                     toolbar: &toolbar,
-                    hovered_toolbar: st.hovered_toolbar,
-                    gallery_items: &st.folder_index.items,
-                    gallery_total_count: st.folder_index.all_items.len(),
-                    gallery_filter: &st.folder_index.filter,
-                    filter_menu: &st.filter_menu,
-                    sort_menu: &st.sort_menu,
-                    search_bar: &st.search_bar,
-                    active_folder_index: st.folder_index.current_index,
-                    ratings: &st.rating_cache,
-                    gallery_state: &st.gallery_state,
-                    settings: &st.settings,
-                    info_hud_visible: st.info_hud_visible && !covered,
-                    current_path: st.current_path.as_deref(),
-                    current_meta: st.current_meta.as_ref(),
+                    hovered_toolbar: c.hovered_toolbar,
+                    gallery_items: &c.folder_index.items,
+                    gallery_total_count: c.folder_index.all_items.len(),
+                    gallery_filter: &c.folder_index.filter,
+                    filter_menu: &c.filter_menu,
+                    sort_menu: &c.sort_menu,
+                    search_bar: &c.search_bar,
+                    active_folder_index: c.folder_index.current_index,
+                    ratings: &c.rating_cache,
+                    gallery_state: &c.gallery_state,
+                    settings: &c.settings,
+                    info_hud_visible: c.info_hud_visible && !covered,
+                    current_path: c.current_path.as_deref(),
+                    current_meta: c.current_meta.as_ref(),
                     anim_frame_info,
                     histogram: hist,
                     toast_message: toast_message.as_deref(),
-                    tooltip: st.active_tooltip.as_ref(),
+                    tooltip: c.active_tooltip.as_ref(),
                     popup_menu: st.popup_menu.as_ref(),
-                    interactive_motion: st.interactive_motion,
+                    interactive_motion: c.interactive_motion,
                     status_hint: status_hint.filter(|_| !covered),
-                    suppress_empty_prompt: st.loading_initial || covered,
+                    suppress_empty_prompt: c.loading_initial || covered,
                     overview,
                 });
                 if outcome == RenderOutcome::NeedsRedraw {
@@ -4160,9 +3596,17 @@ pub fn run(config: AppConfig, early_decode: Option<EarlyDecodeHandle>) -> Result
     let result = event_loop
         .run_app(&mut app)
         .map_err(|e| format!("Event loop error: {e}"));
-    // Closes the window, then lets a running file operation finish.
-    if let Some(thread) = app.state.take().and_then(|mut st| st.file_op_thread.take()) {
-        let _ = thread.join();
+    // Closes the window, then drains pending metadata writes and lets any queued/running file
+    // operation finish so nothing is dropped or left half-copied.
+    if let Some(mut st) = app.state.take() {
+        if let Some(thread) = st.file_op_thread.take() {
+            let _ = thread.join();
+        }
+        if let Some(pending) = st.core.pending_file_op.take() {
+            let _ = st.meta_worker.wait_for_writes(Duration::from_secs(30));
+            let thread = run_file_op(*pending, |_, _| {});
+            let _ = thread.join();
+        }
     }
     result
 }

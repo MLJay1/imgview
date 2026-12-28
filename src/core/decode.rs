@@ -2924,7 +2924,7 @@ fn decode_animation_inner(
     }
 }
 
-#[cfg_attr(windows, allow(dead_code))]
+#[cfg(test)]
 pub fn decode_file(path: &Path) -> Result<DecodedImage, String> {
     decode_file_with_mode(path, DecodeMode::FastPreview)
 }

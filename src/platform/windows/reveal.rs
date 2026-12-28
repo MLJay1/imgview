@@ -8,14 +8,7 @@ use windows::core::PCWSTR;
 
 fn clean_windows_path(path: &Path) -> String {
     let resolved = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    let s = resolved.to_string_lossy();
-    if let Some(stripped) = s.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{stripped}")
-    } else if let Some(stripped) = s.strip_prefix(r"\\?\") {
-        stripped.to_string()
-    } else {
-        s.into_owned()
-    }
+    crate::core::folder::strip_verbatim_prefix(&resolved)
 }
 
 fn launch_rustyfiles(exe_path: &str, target_path: &Path) -> Result<&'static str, String> {

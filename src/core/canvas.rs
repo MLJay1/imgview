@@ -256,6 +256,7 @@ impl CanvasCamera {
     }
 
     /// Returns `(left, top, right, bottom)` of the oriented image in physical screen pixels.
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn image_screen_bounds(
         &self,
         img_w: u32,

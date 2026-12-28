@@ -84,6 +84,7 @@ impl GalleryFilter {
         self.has_flag_filter() || self.has_rating_filter()
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn active_count(&self) -> usize {
         usize::from(self.accepted)
             + usize::from(self.rejected)
@@ -454,39 +455,6 @@ impl FolderIndex {
         }
     }
 
-    /// Removes `path` from both `all_items` and `items` (e.g. after Recycle Bin delete),
-    /// returning the next active path to display (or `None` if no images remain).
-    #[cfg_attr(windows, allow(dead_code))]
-    pub fn remove_path(&mut self, path: &Path) -> Option<PathBuf> {
-        let removed_idx = self.find_index(path);
-        #[cfg(windows)]
-        let matches = {
-            let target_name = path.file_name().map(|n| n.to_string_lossy().to_lowercase());
-            move |p: &PathBuf| {
-                p == path
-                    || target_name.as_ref().is_some_and(|tn| {
-                        p.file_name()
-                            .is_some_and(|n| n.to_string_lossy().to_lowercase() == *tn)
-                    })
-            }
-        };
-        #[cfg(not(windows))]
-        let matches = |p: &PathBuf| p == path;
-        self.all_items.retain(|p| !matches(p));
-        self.items.retain(|p| !matches(p));
-
-        if self.items.is_empty() {
-            self.current_index = None;
-            return None;
-        }
-        let next_idx = removed_idx
-            .or(self.current_index)
-            .unwrap_or(self.resume_index)
-            .min(self.items.len() - 1);
-        self.current_index = Some(next_idx);
-        self.items.get(next_idx).cloned()
-    }
-
     /// Removes many files at once (one pass, however large the batch). Returns the image to show
     /// instead if the active one was among them, or `None` if no images remain.
     pub fn remove_paths(&mut self, removed: &HashSet<PathBuf>) -> Option<PathBuf> {
@@ -813,6 +781,31 @@ pub fn with_on_disk_name(path: PathBuf) -> PathBuf {
     path
 }
 
+/// Strips Windows verbatim prefixes (`\\?\` / `\\?\UNC\`) that Win32 shell APIs and external
+/// file managers do not accept.
+#[cfg(windows)]
+pub fn strip_verbatim_prefix(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    if let Some(stripped) = s.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{stripped}")
+    } else if let Some(stripped) = s.strip_prefix(r"\\?\") {
+        stripped.to_string()
+    } else {
+        s.into_owned()
+    }
+}
+
+/// First image of `dir` in the user's sort order (for opening a folder instead of a file).
+pub fn first_image_in_folder(
+    dir: &Path,
+    order: SortOrder,
+    scan: fn(&Path) -> Vec<PathBuf>,
+) -> Option<PathBuf> {
+    let mut items = scan(dir);
+    apply_sort_order(&mut items, order);
+    items.into_iter().next()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1053,7 +1046,7 @@ mod tests {
 
         // Reset filter to all, remove a.cr3 -> advances cleanly to b.jpg
         idx.apply_filter(GalleryFilter::default(), &ratings, Some(Path::new("a.cr3")));
-        let next = idx.remove_path(Path::new("a.cr3"));
+        let next = idx.remove_paths(&HashSet::from([PathBuf::from("a.cr3")]));
         assert_eq!(next, Some(PathBuf::from("b.jpg")));
         assert_eq!(idx.all_items.len(), 3);
     }

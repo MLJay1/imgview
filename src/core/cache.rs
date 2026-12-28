@@ -281,6 +281,7 @@ impl DecodedRamCache {
 /// Completed decode event sent back to the platform UI thread.
 pub struct DecodeEvent {
     pub key: CacheKey,
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub generation: u64,
     pub is_target: bool,
     /// True for fast ephemeral progressive frames (e.g. CR3 1620×1080 `PRVW`) sent before

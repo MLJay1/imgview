@@ -1261,8 +1261,9 @@ impl WgpuRenderer {
             }
             self.vram_lru.retain(|lk| lk != &k);
         }
+        // Keep the current pixels on screen until the replacement finishes decoding (matching D2DRenderer).
         if self.current_key.as_ref().is_some_and(|k| k.path == path) {
-            self.clear_image();
+            self.current_key = None;
         }
         if self.thumb_cache.remove(path).is_some() {
             self.thumb_lru.retain(|p| p != path);

@@ -3,23 +3,8 @@ use crate::core::overview::{transfer_files, FileOp, FileOpKind};
 use crate::platform::linux::reveal::percent_encode_file_uri;
 use arboard::{Clipboard, ImageData};
 use std::borrow::Cow;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
-
-/// Moves `path` (and optional existing `.xmp` sidecar) to the FreeDesktop Trash.
-pub fn move_to_recycle_bin(path: &Path, sidecar: Option<&Path>) -> Result<bool, String> {
-    if !path.exists() {
-        return Err("File no longer exists on disk".into());
-    }
-    let mut targets = vec![path];
-    if let Some(sc) = sidecar
-        && sc.is_file()
-    {
-        targets.push(sc);
-    }
-    trash::delete_all(&targets).map_err(|e| format!("Trash operation failed: {e}"))?;
-    Ok(true)
-}
 
 /// Runs a batch operation on a background thread, so that copying many files or moving them to
 /// another drive never blocks the window. `on_done` gets the first problem, if there was any.

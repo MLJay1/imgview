@@ -7,7 +7,7 @@ use crate::core::decode::ImageMeta;
 use crate::core::folder::FilterOption;
 use crate::core::metadata::ImageRatingMeta;
 use crate::core::overview::OverviewButton;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 pub const TOOLBAR_HEIGHT_DIP: f32 = 40.0;
@@ -34,6 +34,7 @@ pub enum MenuCommand {
 #[derive(Debug, Clone, Copy)]
 pub struct ContextMenuFlags {
     pub has_image: bool,
+    pub has_path: bool,
     pub can_prev: bool,
     pub can_next: bool,
     pub is_raw: bool,
@@ -60,6 +61,191 @@ pub struct OverviewMenuFlags {
     pub can_undo: bool,
 }
 
+/// What the top-right hamburger dropdown menu needs to know.
+#[derive(Debug, Clone, Copy)]
+pub struct HamburgerMenuFlags {
+    pub gallery_visible: bool,
+    pub toolbar_visible: bool,
+    pub fullscreen: bool,
+    pub always_on_top: bool,
+    pub info_hud_visible: bool,
+    pub slideshow_active: bool,
+    pub overview_open: bool,
+}
+
+/// Platform-agnostic menu specification shared by the native Win32 popup menu and the Linux wgpu
+/// popup menu so both platforms stay strictly in sync.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MenuEntry {
+    Item {
+        label: String,
+        shortcut: String,
+        command: MenuCommand,
+        checked: bool,
+        enabled: bool,
+    },
+    Separator,
+}
+
+struct MenuBuilder<'a> {
+    config: &'a AppConfig,
+    entries: Vec<MenuEntry>,
+}
+
+impl<'a> MenuBuilder<'a> {
+    fn new(config: &'a AppConfig, cap: usize) -> Self {
+        Self {
+            config,
+            entries: Vec::with_capacity(cap),
+        }
+    }
+
+    fn item(
+        &mut self,
+        label: &str,
+        action: Option<Action>,
+        command: MenuCommand,
+        checked: bool,
+        enabled: bool,
+    ) {
+        let shortcut = action
+            .and_then(|a| self.config.keybinds.get(&a))
+            .map(|c| c.display())
+            .unwrap_or_default();
+        self.entries.push(MenuEntry::Item {
+            label: label.to_string(),
+            shortcut,
+            command,
+            checked,
+            enabled,
+        });
+    }
+
+    fn raw(&mut self, label: &str, shortcut: &str, command: MenuCommand, enabled: bool) {
+        self.entries.push(MenuEntry::Item {
+            label: label.to_string(),
+            shortcut: shortcut.to_string(),
+            command,
+            checked: false,
+            enabled,
+        });
+    }
+
+    fn sep(&mut self) {
+        self.entries.push(MenuEntry::Separator);
+    }
+}
+
+fn trash_menu_label() -> &'static str {
+    if cfg!(windows) {
+        "Move to Recycle Bin"
+    } else {
+        "Move to Trash"
+    }
+}
+
+pub fn build_canvas_menu_entries(config: &AppConfig, flags: &ContextMenuFlags) -> Vec<MenuEntry> {
+    let mut b = MenuBuilder::new(config, 42);
+    let hp = flags.has_path;
+    let hi = flags.has_image;
+    b.item("Next Image", Some(Action::NextImage), MenuCommand::Action(Action::NextImage), false, flags.can_next);
+    b.item("Previous Image", Some(Action::PrevImage), MenuCommand::Action(Action::PrevImage), false, flags.can_prev);
+    b.sep();
+    b.item("Fit to Window", Some(Action::ZoomFit), MenuCommand::Action(Action::ZoomFit), flags.fit_mode, hi);
+    b.item("Actual Size (100%)", Some(Action::Zoom100), MenuCommand::Action(Action::Zoom100), false, hi);
+    b.item("Fullscreen", Some(Action::ToggleFullscreen), MenuCommand::Action(Action::ToggleFullscreen), flags.fullscreen, true);
+    b.item("Always on Top", Some(Action::ToggleAlwaysOnTop), MenuCommand::Action(Action::ToggleAlwaysOnTop), flags.always_on_top, true);
+    b.item("EXIF & Histogram HUD", Some(Action::ToggleInfoHud), MenuCommand::Action(Action::ToggleInfoHud), flags.info_hud_visible, true);
+    b.item("Slideshow", Some(Action::ToggleSlideshow), MenuCommand::Action(Action::ToggleSlideshow), flags.slideshow_active, hp);
+    b.sep();
+    b.item("Rotate Left 90°", Some(Action::RotateCcw), MenuCommand::Action(Action::RotateCcw), false, hi);
+    b.item("Rotate Right 90°", Some(Action::RotateCw), MenuCommand::Action(Action::RotateCw), false, hi);
+    b.item("Flip Horizontal", Some(Action::FlipHorizontal), MenuCommand::Action(Action::FlipHorizontal), false, hi);
+    b.item("Flip Vertical", Some(Action::FlipVertical), MenuCommand::Action(Action::FlipVertical), false, hi);
+    b.sep();
+    b.item("Direct RAW Demosaic", Some(Action::ToggleRawDemosaic), MenuCommand::Action(Action::ToggleRawDemosaic), flags.raw_demosaiced, flags.is_raw);
+    b.item("Show Gallery Strip", Some(Action::ToggleGallery), MenuCommand::Action(Action::ToggleGallery), flags.gallery_visible, true);
+    b.item("Folder Overview", Some(Action::ToggleOverview), MenuCommand::Action(Action::ToggleOverview), false, true);
+    b.item("Search Files…", Some(Action::ToggleSearch), MenuCommand::Action(Action::ToggleSearch), false, true);
+    b.item("Filter Gallery…", Some(Action::ToggleFilterMenu), MenuCommand::Action(Action::ToggleFilterMenu), false, true);
+    b.item("Clear Filters", Some(Action::ClearFilters), MenuCommand::Action(Action::ClearFilters), false, true);
+    let sort_label = format!("Sort: {}…", config.sort_order().label());
+    b.item(&sort_label, Some(Action::ToggleSortMenu), MenuCommand::Action(Action::ToggleSortMenu), false, true);
+    b.item("Show Top Toolbar", Some(Action::ToggleToolbar), MenuCommand::Action(Action::ToggleToolbar), flags.toolbar_visible, true);
+    b.item("Transparency Checkerboard", Some(Action::ToggleCheckerboard), MenuCommand::Action(Action::ToggleCheckerboard), flags.checkerboard, true);
+    b.sep();
+    b.item("Accept (Pick)", Some(Action::ToggleAccept), MenuCommand::Action(Action::ToggleAccept), flags.pick_label == 3, hp);
+    b.item("Reject", Some(Action::ToggleReject), MenuCommand::Action(Action::ToggleReject), flags.pick_label == 1, hp);
+    b.item("Clear Star Rating", Some(Action::ClearRating), MenuCommand::Action(Action::ClearRating), false, hp && flags.rating > 0);
+    b.item("Undo Rating / Flag", Some(Action::UndoMetadata), MenuCommand::Action(Action::UndoMetadata), false, hp && flags.can_undo_meta);
+    b.sep();
+    b.item("Copy Image", Some(Action::CopyImage), MenuCommand::Action(Action::CopyImage), false, hi);
+    b.item("Copy File Path", Some(Action::CopyPath), MenuCommand::CopyPath, false, hp);
+    b.item("Open with…", None, MenuCommand::OpenWith, false, hp);
+    b.item("Reveal in File Manager", Some(Action::RevealInExplorer), MenuCommand::Action(Action::RevealInExplorer), false, hp);
+    b.item("Properties…", Some(Action::FileProperties), MenuCommand::Action(Action::FileProperties), false, hp);
+    b.item("Move to Folder…", Some(Action::MoveToFolder), MenuCommand::Action(Action::MoveToFolder), false, hp);
+    b.item(trash_menu_label(), Some(Action::DeleteToRecycleBin), MenuCommand::Action(Action::DeleteToRecycleBin), false, hp);
+    b.sep();
+    b.item("Settings…", Some(Action::OpenSettings), MenuCommand::Action(Action::OpenSettings), false, true);
+    b.entries
+}
+
+pub fn build_overview_menu_entries(config: &AppConfig, flags: &OverviewMenuFlags) -> Vec<MenuEntry> {
+    let any = flags.selected > 0;
+    let one = flags.selected == 1;
+    let pick = flags.pick_label;
+    let mut b = MenuBuilder::new(config, 18);
+    b.raw("Open", "Enter", MenuCommand::OverviewOpen, one);
+    b.raw("Select All", "Ctrl+A", MenuCommand::OverviewSelectAll, true);
+    b.sep();
+    b.item("Move to Folder…", Some(Action::MoveToFolder), MenuCommand::Action(Action::MoveToFolder), false, any);
+    b.item("Copy to Folder…", None, MenuCommand::OverviewCopyTo, false, any);
+    b.item(trash_menu_label(), Some(Action::DeleteToRecycleBin), MenuCommand::Action(Action::DeleteToRecycleBin), false, any);
+    b.sep();
+    b.item("Accept (Pick)", Some(Action::ToggleAccept), MenuCommand::Action(Action::ToggleAccept), pick == Some(3), any);
+    b.item("Reject", Some(Action::ToggleReject), MenuCommand::Action(Action::ToggleReject), pick == Some(1), any);
+    b.item("Clear Star Rating", Some(Action::ClearRating), MenuCommand::Action(Action::ClearRating), false, any);
+    b.item("Undo Rating / Flag", Some(Action::UndoMetadata), MenuCommand::Action(Action::UndoMetadata), false, flags.can_undo);
+    b.sep();
+    let copy_label = if flags.selected > 1 { "Copy File Paths" } else { "Copy File Path" };
+    b.item(copy_label, Some(Action::CopyPath), MenuCommand::Action(Action::CopyPath), false, any);
+    b.item("Reveal in File Manager", Some(Action::RevealInExplorer), MenuCommand::Action(Action::RevealInExplorer), false, one);
+    b.item("Properties…", Some(Action::FileProperties), MenuCommand::Action(Action::FileProperties), false, one);
+    b.entries
+}
+
+pub fn build_hamburger_menu_entries(config: &AppConfig, flags: &HamburgerMenuFlags) -> Vec<MenuEntry> {
+    let mut b = MenuBuilder::new(config, 22);
+    b.item("Open File…", Some(Action::OpenFile), MenuCommand::Action(Action::OpenFile), false, true);
+    b.sep();
+    b.item("Folder Overview", Some(Action::ToggleOverview), MenuCommand::Action(Action::ToggleOverview), flags.overview_open, true);
+    if !flags.overview_open {
+        b.item("Show Gallery Strip", Some(Action::ToggleGallery), MenuCommand::Action(Action::ToggleGallery), flags.gallery_visible, true);
+    }
+    b.item("Search Files…", Some(Action::ToggleSearch), MenuCommand::Action(Action::ToggleSearch), false, true);
+    b.item("Filter Gallery…", Some(Action::ToggleFilterMenu), MenuCommand::Action(Action::ToggleFilterMenu), false, true);
+    b.item("Clear Filters", Some(Action::ClearFilters), MenuCommand::Action(Action::ClearFilters), false, true);
+    let sort_label = format!("Sort: {}…", config.sort_order().label());
+    b.item(&sort_label, Some(Action::ToggleSortMenu), MenuCommand::Action(Action::ToggleSortMenu), false, true);
+    b.item("Show Top Toolbar", Some(Action::ToggleToolbar), MenuCommand::Action(Action::ToggleToolbar), flags.toolbar_visible, true);
+    if !flags.overview_open {
+        b.item("EXIF & Histogram HUD", Some(Action::ToggleInfoHud), MenuCommand::Action(Action::ToggleInfoHud), flags.info_hud_visible, true);
+    }
+    b.item("Fullscreen", Some(Action::ToggleFullscreen), MenuCommand::Action(Action::ToggleFullscreen), flags.fullscreen, true);
+    b.item("Always on Top", Some(Action::ToggleAlwaysOnTop), MenuCommand::Action(Action::ToggleAlwaysOnTop), flags.always_on_top, true);
+    if !flags.overview_open {
+        b.item("Slideshow", Some(Action::ToggleSlideshow), MenuCommand::Action(Action::ToggleSlideshow), flags.slideshow_active, true);
+    }
+    b.sep();
+    b.item("Settings & Keybinds…", Some(Action::OpenSettings), MenuCommand::Action(Action::OpenSettings), false, true);
+    b.item("Export Settings…", None, MenuCommand::ExportConfig, false, true);
+    b.item("Import Settings…", None, MenuCommand::ImportConfig, false, true);
+    b.sep();
+    b.item("Close Window", Some(Action::CloseWindow), MenuCommand::Action(Action::CloseWindow), false, true);
+    b.entries
+}
+
 pub enum GalleryDragState {
     Scrollbar {
         grab_offset_dip: f32,
@@ -70,38 +256,6 @@ pub enum GalleryDragState {
         clicked_idx: Option<usize>,
         moved: bool,
     },
-}
-
-/// Finds the XMP sidecar to delete along with `path`. A `NAME.xmp` that other images of the same
-/// name also use (a RAW + JPEG pair) is left alone: it usually holds the RAW's develop settings.
-#[cfg_attr(windows, allow(dead_code))]
-pub fn find_sidecar_if_exists(path: &Path) -> Option<PathBuf> {
-    let stem = path.with_extension("xmp");
-    if stem.is_file() && !has_same_stem_sibling(path) {
-        return Some(stem);
-    }
-    let mut appended = path.as_os_str().to_os_string();
-    appended.push(".xmp");
-    let full = PathBuf::from(appended);
-    full.is_file().then_some(full)
-}
-
-#[cfg_attr(windows, allow(dead_code))]
-fn has_same_stem_sibling(path: &Path) -> bool {
-    let (Some(dir), Some(stem)) = (path.parent(), path.file_stem()) else {
-        return false;
-    };
-    let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        // Cannot tell, so assume the sidecar is shared rather than deleting someone's edits.
-        return true;
-    };
-    entries.flatten().any(|e| {
-        let other = PathBuf::from(e.file_name());
-        other.file_stem().is_some_and(|s| s.eq_ignore_ascii_case(stem))
-            && !path.file_name().is_some_and(|n| other.as_os_str().eq_ignore_ascii_case(n))
-            && crate::core::decode::is_supported_extension(&other)
-    })
 }
 
 pub fn fit_rect_inside(bounds: DipRect, w: u32, h: u32) -> DipRect {
@@ -1463,6 +1617,7 @@ impl SearchBarState {
             .map_or(self.query.len(), |(b, _)| b)
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn insert_char(&mut self, ch: char) {
         if self.select_all {
             self.query.clear();
@@ -2017,21 +2172,6 @@ mod tests {
         assert_eq!(vis.len(), 3);
         assert_eq!(vis[0].index, 0);
         assert_eq!(vis[2].index, 2);
-    }
-
-    #[test]
-    fn sidecar_shared_by_raw_and_jpeg_is_not_deleted_with_one_of_them() {
-        let dir = std::env::temp_dir().join(format!("imgview_sidecar_test_{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let (raw, jpg, xmp) = (dir.join("a.cr3"), dir.join("a.jpg"), dir.join("a.xmp"));
-        for p in [&raw, &jpg, &xmp] {
-            std::fs::write(p, b"x").unwrap();
-        }
-        assert_eq!(find_sidecar_if_exists(&jpg), None);
-        assert_eq!(find_sidecar_if_exists(&raw), None);
-        std::fs::remove_file(&jpg).unwrap();
-        assert_eq!(find_sidecar_if_exists(&raw), Some(xmp));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -1694,15 +1694,8 @@ fn read_file_times(path: &Path) -> Option<(FILETIME, FILETIME, FILETIME)> {
 
 #[cfg(windows)]
 fn notify_shell_item_updated(path: &Path) {
-    let s = path.to_string_lossy();
-    let clean: std::borrow::Cow<'_, Path> = if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
-        std::borrow::Cow::Owned(PathBuf::from(format!(r"\\{rest}")))
-    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
-        std::borrow::Cow::Owned(PathBuf::from(rest))
-    } else {
-        std::borrow::Cow::Borrowed(path)
-    };
-    let wide = to_wide_null(&clean);
+    let clean = crate::core::folder::strip_verbatim_prefix(path);
+    let wide = to_wide_null(Path::new(&clean));
     unsafe {
         SHChangeNotify(
             SHCNE_UPDATEITEM,
@@ -2369,6 +2362,22 @@ pub fn is_recent_self_write(
     let key = file_name.to_string();
     map.get(&key)
         .is_some_and(|ts| ts.elapsed() < window)
+}
+
+/// Shared `FolderWatcher` filter for both Windows and Linux: ignores our own temp files and
+/// recent metadata self-writes, and reports externally touched images and `.xmp` sidecars.
+pub fn should_report_watch_file(file_name: &str, recent_self_write: &RecentSelfWrite) -> bool {
+    let lower = file_name.to_lowercase();
+    if lower.contains(TMP_MARKER)
+        || is_recent_self_write(
+            recent_self_write,
+            file_name,
+            std::time::Duration::from_secs(2),
+        )
+    {
+        return false;
+    }
+    lower.ends_with(".xmp") || crate::core::decode::is_supported_extension(Path::new(file_name))
 }
 
 /// Dedicated serial background metadata worker:

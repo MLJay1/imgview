@@ -1,6 +1,6 @@
 use crate::core::decode::is_supported_extension;
 use crate::core::metadata::{
-    is_recent_self_write, remove_stale_temp_files, RecentSelfWrite, TMP_MARKER,
+    remove_stale_temp_files, should_report_watch_file, RecentSelfWrite, TMP_MARKER,
 };
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
@@ -172,15 +172,7 @@ fn collect_changes(
                 .map(|c| u16::from_le_bytes([c[0], c[1]]))
                 .collect();
             let file_name = String::from_utf16_lossy(&u16_vec);
-            let lower = file_name.to_lowercase();
-            let is_temp = lower.contains(TMP_MARKER);
-            let is_xmp = lower.ends_with(".xmp");
-            let is_self = is_recent_self_write(
-                recent_self_write,
-                &file_name,
-                Duration::from_millis(2000),
-            );
-            if !is_temp && !is_self && (is_xmp || is_supported_extension(Path::new(&file_name))) {
+            if should_report_watch_file(&file_name, recent_self_write) {
                 changed.insert(file_name);
                 relevant = true;
             }

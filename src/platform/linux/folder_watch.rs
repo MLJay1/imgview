@@ -1,6 +1,5 @@
-use crate::core::decode::is_supported_extension;
 use crate::core::folder::scan_folder_natural_portable;
-use crate::core::metadata::{is_recent_self_write, RecentSelfWrite};
+use crate::core::metadata::{should_report_watch_file, RecentSelfWrite};
 use notify::event::ModifyKind;
 use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::BTreeSet;
@@ -74,14 +73,12 @@ impl FolderWatcher {
                             };
                             if is_content_event {
                                 for p in event.paths {
-                                    let is_self_write = p.file_name().is_some_and(|n| {
-                                        is_recent_self_write(
-                                            &recent_self_write,
+                                    if p.file_name().is_some_and(|n| {
+                                        should_report_watch_file(
                                             &n.to_string_lossy(),
-                                            Duration::from_secs(2),
+                                            &recent_self_write,
                                         )
-                                    });
-                                    if is_supported_extension(&p) && !is_self_write {
+                                    }) {
                                         changed.insert(p);
                                         is_relevant = true;
                                     }

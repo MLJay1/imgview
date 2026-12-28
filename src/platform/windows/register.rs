@@ -62,14 +62,7 @@ fn set_hkcu_sz(subkey: &str, value_name: Option<&str>, data: &str) -> Result<(),
 }
 
 fn clean_exe_path(exe: &Path) -> String {
-    let s = exe.to_string_lossy();
-    if let Some(stripped) = s.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{stripped}")
-    } else if let Some(stripped) = s.strip_prefix(r"\\?\") {
-        stripped.to_string()
-    } else {
-        s.into_owned()
-    }
+    crate::core::folder::strip_verbatim_prefix(exe)
 }
 
 /// Registers the currently running `imgview.exe` in per-user `HKCU` (`RegisteredApplications`,

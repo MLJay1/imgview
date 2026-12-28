@@ -5,6 +5,7 @@ pub struct HistogramData {
     pub g: [u32; 256],
     pub b: [u32; 256],
     pub luma: [u32; 256],
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub peak: u32,
 }
 
