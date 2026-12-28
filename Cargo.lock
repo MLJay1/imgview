@@ -1069,6 +1069,7 @@ dependencies = [
  "trash",
  "wgpu",
  "windows 0.60.0",
+ "windows-core 0.60.1",
  "windows-numerics 0.1.1",
  "winit",
  "yuv",

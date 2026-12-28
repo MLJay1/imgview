@@ -27,6 +27,9 @@ use zune_jpeg::JpegDecoder;
 /// D3D11 Feature Level 11.0+ maximum 2D texture dimension.
 pub const MAX_GPU_TEXTURE_DIM: u32 = 16_384;
 
+/// Maximum decoded pixel count (256 Mi px = 16384 × 16384), shared across decoders.
+const MAX_DECODE_PIXELS: u64 = 256 * 1024 * 1024;
+
 /// Controls whether camera RAW files decode their fast embedded JPEG preview or run full demosaicing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum DecodeMode {
@@ -565,53 +568,44 @@ fn is_standard_srgb_icc(icc: &[u8]) -> bool {
             || lower.contains("srgb color space profile"))
 }
 
-fn apply_icc_to_bgra8_in_place(bgra: &mut [u8], icc_bytes: &[u8]) {
+fn build_bgra8_icc_transform(icc_bytes: &[u8]) -> Option<Transform> {
     if is_standard_srgb_icc(icc_bytes) {
-        return;
+        return None;
     }
-    let output_profile = cached_output_profile();
+    let input_profile = Profile::new_from_slice(icc_bytes, false)?;
+    Transform::new(
+        &input_profile,
+        cached_output_profile(),
+        DataType::BGRA8,
+        Intent::default(),
+    )
+}
+
+fn apply_icc_transform_to_bgra8_in_place(bgra: &mut [u8], transform: &Transform) {
     let threads = std::thread::available_parallelism()
         .map(|n| n.get().clamp(1, 8))
         .unwrap_or(1);
     if bgra.len() < 1_048_576 || threads <= 1 {
-        let Some(input_profile) = Profile::new_from_slice(icc_bytes, false) else {
-            return;
-        };
-        let Some(transform) = Transform::new(
-            &input_profile,
-            output_profile,
-            DataType::BGRA8,
-            Intent::default(),
-        ) else {
-            return;
-        };
         transform.apply(bgra);
         return;
     }
 
-    // Validate profile once before fanning out across worker threads.
-    if Profile::new_from_slice(icc_bytes, false).is_none() {
-        return;
-    }
     let total_px = bgra.len() / 4;
     let chunk_px = total_px.div_ceil(threads).max(65_536);
     let chunk_bytes = chunk_px * 4;
     std::thread::scope(|s| {
         for chunk in bgra.chunks_mut(chunk_bytes) {
             s.spawn(move || {
-                if let Some(input_profile) = Profile::new_from_slice(icc_bytes, false)
-                    && let Some(transform) = Transform::new(
-                        &input_profile,
-                        output_profile,
-                        DataType::BGRA8,
-                        Intent::default(),
-                    )
-                {
-                    transform.apply(chunk);
-                }
+                transform.apply(chunk);
             });
         }
     });
+}
+
+fn apply_icc_to_bgra8_in_place(bgra: &mut [u8], icc_bytes: &[u8]) {
+    if let Some(transform) = build_bgra8_icc_transform(icc_bytes) {
+        apply_icc_transform_to_bgra8_in_place(bgra, &transform);
+    }
 }
 
 /// Single-pass RGB8 -> opaque BGRX8 using uninitialized capacity (parallelized for >= 512K px).
@@ -776,6 +770,39 @@ pub fn premultiply_bgra8_in_place(bgra: &mut [u8]) -> bool {
         }
     });
     any_alpha.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn unpremultiply_bgra8_in_place(bgra: &mut [u8]) {
+    for px in bgra.chunks_exact_mut(4) {
+        let a = u32::from(px[3]);
+        if a > 0 && a < 255 {
+            px[0] = ((u32::from(px[0]) * 255 + a / 2) / a).min(255) as u8;
+            px[1] = ((u32::from(px[1]) * 255 + a / 2) / a).min(255) as u8;
+            px[2] = ((u32::from(px[2]) * 255 + a / 2) / a).min(255) as u8;
+        }
+    }
+}
+
+fn apply_icc_and_premultiply(
+    bgra: &mut [u8],
+    icc_transform: Option<&Transform>,
+    has_alpha: bool,
+    alpha_is_premultiplied: bool,
+) {
+    if let Some(transform) = icc_transform {
+        if has_alpha && alpha_is_premultiplied {
+            unpremultiply_bgra8_in_place(bgra);
+            apply_icc_transform_to_bgra8_in_place(bgra, transform);
+            premultiply_bgra8_in_place(bgra);
+        } else {
+            apply_icc_transform_to_bgra8_in_place(bgra, transform);
+            if has_alpha {
+                premultiply_bgra8_in_place(bgra);
+            }
+        }
+    } else if has_alpha && !alpha_is_premultiplied {
+        premultiply_bgra8_in_place(bgra);
+    }
 }
 
 #[inline]
@@ -1304,6 +1331,10 @@ pub fn has_fast_scrub_preview(path: &Path) -> bool {
 /// "superscrubbing" without allocating or uploading full 24–60 MP frames.
 /// Returns `None` if no fast scrub preview is available for `path`.
 pub fn try_decode_fast_scrub_preview(path: &Path) -> Option<DecodedImage> {
+    contain_decoder_panic(None, || try_decode_fast_scrub_preview_inner(path))
+}
+
+fn try_decode_fast_scrub_preview_inner(path: &Path) -> Option<DecodedImage> {
     if is_cr3_extension(path) {
         return try_decode_cr3_compact_preview(path);
     }
@@ -1553,6 +1584,17 @@ pub fn decode_file_progressive(
     on_progressive: impl FnOnce(DecodedImage),
     should_continue_full: impl Fn() -> bool,
 ) -> Option<Result<DecodedImage, String>> {
+    contain_decoder_panic(Some(Err(DECODER_CRASHED.to_string())), || {
+        decode_file_progressive_inner(path, mode, on_progressive, should_continue_full)
+    })
+}
+
+fn decode_file_progressive_inner(
+    path: &Path,
+    mode: DecodeMode,
+    on_progressive: impl FnOnce(DecodedImage),
+    should_continue_full: impl Fn() -> bool,
+) -> Option<Result<DecodedImage, String>> {
     if mode == DecodeMode::FastPreview
         && is_cr3_extension(path)
         && let Some(idx) = crate::core::cr3::parse_cr3_header(path, true)
@@ -1657,12 +1699,43 @@ fn develop_raw_to_bgrx8_low_mem(mut raw_image: RawImage) -> Result<(u32, u32, Ve
     let out_w = crop.width();
     let out_h = crop.height();
 
+    let expected_raw_len = raw_image
+        .width
+        .checked_mul(raw_image.height)
+        .ok_or_else(|| "RAW sensor dimensions overflow".to_string())?;
+    let raw_data_len = match &raw_image.data {
+        RawImageData::Integer(v) => v.len(),
+        RawImageData::Float(v) => v.len(),
+    };
+    if raw_image.width == 0 || raw_image.height == 0 || raw_data_len != expected_raw_len {
+        return Err(format!(
+            "RAW sensor data length mismatch (got {raw_data_len}, expected {expected_raw_len})"
+        ));
+    }
+    if active_area
+        .x()
+        .checked_add(active_area.width())
+        .is_none_or(|e| e > raw_image.width)
+        || active_area
+            .y()
+            .checked_add(active_area.height())
+            .is_none_or(|e| e > raw_image.height)
+    {
+        return Err("RAW active area lies outside sensor dimensions".to_string());
+    }
+
     if active_area.width() < 16
         || active_area.height() < 16
         || out_w == 0
         || out_h == 0
-        || crop.x() + out_w > active_area.width()
-        || crop.y() + out_h > active_area.height()
+        || crop
+            .x()
+            .checked_add(out_w)
+            .is_none_or(|e| e > active_area.width())
+        || crop
+            .y()
+            .checked_add(out_h)
+            .is_none_or(|e| e > active_area.height())
     {
         return develop_raw_fallback(&raw_image);
     }
@@ -1689,6 +1762,15 @@ fn develop_raw_to_bgrx8_low_mem(mut raw_image: RawImage) -> Result<(u32, u32, Ve
             RawImageData::Integer(v) => v.into_iter().map(f32::from).collect(),
         };
     drop(raw_image);
+    let expected_f32_len = raw_w
+        .checked_mul(raw_h)
+        .ok_or_else(|| "RAW sensor dimensions overflow".to_string())?;
+    if f32_data.len() != expected_f32_len {
+        return Err(format!(
+            "RAW scaled sensor length mismatch (got {}, expected {expected_f32_len})",
+            f32_data.len()
+        ));
+    }
 
     let threads = std::thread::available_parallelism()
         .map(|n| n.get().clamp(1, 8))
@@ -1725,9 +1807,12 @@ fn develop_raw_to_bgrx8_low_mem(mut raw_image: RawImage) -> Result<(u32, u32, Ve
 
     let pixels = PixF32::new_with(f32_data, raw_w, raw_h);
 
-    let byte_len = out_w * out_h * 4;
+    let byte_len = out_w
+        .checked_mul(out_h)
+        .and_then(|p| p.checked_mul(4))
+        .ok_or_else(|| "RAW output buffer overflow".to_string())?;
     let mut bgra: Vec<u8> = Vec::with_capacity(byte_len);
-    let out_spare = bgra.spare_capacity_mut();
+    let out_spare = &mut bgra.spare_capacity_mut()[..byte_len];
     let lut = srgb_gamma_lut();
     let ppg = PPGDemosaic::new();
 
@@ -1754,6 +1839,12 @@ fn develop_raw_to_bgrx8_low_mem(mut raw_image: RawImage) -> Result<(u32, u32, Ve
         let rgb_strip = ppg.demosaic(&pixels, &cfa, &colors, strip_roi);
         let strip_w = rgb_strip.width;
         let valid_rows = y_out_end - y_out_start;
+        let min_src_len = (pad_top + valid_rows)
+            .checked_mul(strip_w)
+            .ok_or_else(|| "RAW demosaic strip overflow".to_string())?;
+        if strip_w < crop_x + out_w || rgb_strip.data.len() < min_src_len {
+            return Err("RAW demosaic strip dimensions mismatch".to_string());
+        }
         let dst_slice = &mut out_spare[y_out_start * out_w * 4..y_out_end * out_w * 4];
         let src_data = &rgb_strip.data;
         let chunk_rows = (valid_rows / threads).max(16);
@@ -1952,12 +2043,127 @@ fn decode_raw_file(path: &Path, mode: DecodeMode) -> Result<DecodedImage, String
 struct JxlDecoded {
     width: u32,
     height: u32,
-    bgra_straight: Vec<u8>,
+    bgra: Vec<u8>,
     has_alpha: bool,
+    alpha_is_premultiplied: bool,
     is_animated: bool,
     color_space: String,
     icc_to_apply: Option<Vec<u8>>,
     exif: ExifSummary,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum JxlChannelLayout {
+    Gray,
+    GrayAlpha,
+    Rgb,
+    Rgba,
+    Cmyk,
+    Cmyka,
+}
+
+/// Selects the semantic channel layout plus optional `Black` and `Alpha` plane indices
+/// (into `color_channels + extra_channel_index`) from JXL header extra-channel metadata,
+/// ignoring non-color/non-alpha extra channels (Depth, SpotColour, SelectionMask, etc.).
+fn jxl_select_channels(
+    color_channels: usize,
+    ec_types: &[jxl_oxide::ExtraChannelType],
+) -> Option<(JxlChannelLayout, Option<usize>, Option<(usize, bool)>)> {
+    let black_idx = if color_channels == 3 {
+        ec_types
+            .iter()
+            .position(|ty| matches!(ty, jxl_oxide::ExtraChannelType::Black))
+            .map(|i| color_channels + i)
+    } else {
+        None
+    };
+    let alpha_info = ec_types.iter().enumerate().find_map(|(i, ty)| match *ty {
+        jxl_oxide::ExtraChannelType::Alpha { alpha_associated } => {
+            Some((color_channels + i, alpha_associated))
+        }
+        _ => None,
+    });
+    let layout = match (color_channels, black_idx.is_some(), alpha_info.is_some()) {
+        (1, false, false) => JxlChannelLayout::Gray,
+        (1, false, true) => JxlChannelLayout::GrayAlpha,
+        (3, false, false) => JxlChannelLayout::Rgb,
+        (3, false, true) => JxlChannelLayout::Rgba,
+        (3, true, false) => JxlChannelLayout::Cmyk,
+        (3, true, true) => JxlChannelLayout::Cmyka,
+        _ => return None,
+    };
+    Some((layout, black_idx, alpha_info))
+}
+
+/// Opens a JPEG XL codestream/container while checking `ImageHeader` dimensions against
+/// `MAX_DECODE_PIXELS` before feeding frame payloads or allocating frame buffers.
+fn open_jxl_image_checked(bytes: &[u8]) -> Result<JxlImage, String> {
+    let mut uninit = JxlImage::builder()
+        .pool(jxl_oxide::JxlThreadPool::rayon_global())
+        .build_uninit();
+    let mut pos = 0usize;
+    let mut chunk = 4096usize;
+    let mut image = loop {
+        if pos >= bytes.len() {
+            return Err("JXL open failed: unexpected EOF before image header".to_string());
+        }
+        let end = pos.saturating_add(chunk).min(bytes.len());
+        let consumed = uninit
+            .feed_bytes(&bytes[pos..end])
+            .map_err(|e| format!("JXL open failed: {e}"))?;
+        pos += consumed;
+        match uninit
+            .try_init()
+            .map_err(|e| format!("JXL open failed: {e}"))?
+        {
+            jxl_oxide::InitializeResult::NeedMoreData(next) => {
+                uninit = next;
+                if consumed == 0 {
+                    if end == bytes.len() {
+                        return Err("JXL open failed: truncated image header".to_string());
+                    }
+                    chunk = chunk.saturating_mul(2);
+                } else {
+                    chunk = 4096;
+                }
+            }
+            jxl_oxide::InitializeResult::Initialized(img) => break img,
+        }
+    };
+
+    let w = u64::from(image.width());
+    let h = u64::from(image.height());
+    if w == 0 || h == 0 || w.saturating_mul(h) > MAX_DECODE_PIXELS {
+        return Err("JXL dimensions exceed safe memory limit".to_string());
+    }
+
+    // Boxes after the codestream can hold EXIF, so feed everything, but damage behind a complete
+    // image must not stop the image itself from opening.
+    while pos < bytes.len() {
+        match image.feed_bytes(&bytes[pos..]) {
+            Ok(0) => break,
+            Ok(consumed) => pos += consumed,
+            Err(_) if image.is_loading_done() => break,
+            Err(e) => return Err(format!("JXL open failed: {e}")),
+        }
+    }
+    if let Err(e) = image.finalize()
+        && !image.is_loading_done()
+    {
+        return Err(format!("JXL open failed: {e}"));
+    }
+    Ok(image)
+}
+
+fn check_jxl_frame_pixel_cap(image: &JxlImage, keyframe_idx: usize) -> Result<(), String> {
+    if let Some(fh) = image.frame_header(keyframe_idx) {
+        let fw = u64::from(fh.width);
+        let fh_h = u64::from(fh.height);
+        if fw == 0 || fh_h == 0 || fw.saturating_mul(fh_h) > MAX_DECODE_PIXELS {
+            return Err("JXL frame dimensions exceed safe memory limit".to_string());
+        }
+    }
+    Ok(())
 }
 
 #[inline(always)]
@@ -1965,211 +2171,105 @@ fn f32_to_u8_clamped(v: f32) -> u8 {
     (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
 }
 
-/// Converts a `jxl-oxide` interleaved `f32` `FrameBuffer` straight to BGRA8 in parallel across
-/// all CPU cores — eliminating the slow single-threaded `stream.write_to_buffer` (~120 ms -> ~3 ms!).
-fn jxl_f32_to_bgra8(src: &[f32], pixel_count: usize, channels: usize) -> (Vec<u8>, bool) {
-    let byte_len = pixel_count * 4;
-    let mut bgra: Vec<u8> = Vec::with_capacity(byte_len);
-    let out = bgra.spare_capacity_mut();
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get().clamp(1, 8))
-        .unwrap_or(1);
-    let any_alpha = std::sync::atomic::AtomicBool::new(false);
-
-    let convert_chunk = |s_chunk: &[f32], d_chunk: &mut [std::mem::MaybeUninit<u8>]| -> bool {
-        let mut local_alpha = false;
-        match channels {
-            1 => {
-                for (&v, dst) in s_chunk.iter().zip(d_chunk.chunks_exact_mut(4)) {
-                    let g = f32_to_u8_clamped(v);
-                    dst[0].write(g);
-                    dst[1].write(g);
-                    dst[2].write(g);
-                    dst[3].write(255);
-                }
-            }
-            2 => {
-                for (px, dst) in s_chunk.chunks_exact(2).zip(d_chunk.chunks_exact_mut(4)) {
-                    let g = f32_to_u8_clamped(px[0]);
-                    let a = f32_to_u8_clamped(px[1]);
-                    if a != 255 {
-                        local_alpha = true;
-                    }
-                    dst[0].write(g);
-                    dst[1].write(g);
-                    dst[2].write(g);
-                    dst[3].write(a);
-                }
-            }
-            3 => {
-                for (px, dst) in s_chunk.chunks_exact(3).zip(d_chunk.chunks_exact_mut(4)) {
-                    dst[0].write(f32_to_u8_clamped(px[2]));
-                    dst[1].write(f32_to_u8_clamped(px[1]));
-                    dst[2].write(f32_to_u8_clamped(px[0]));
-                    dst[3].write(255);
-                }
-            }
-            4 => {
-                for (px, dst) in s_chunk.chunks_exact(4).zip(d_chunk.chunks_exact_mut(4)) {
-                    let a = f32_to_u8_clamped(px[3]);
-                    if a != 255 {
-                        local_alpha = true;
-                    }
-                    dst[0].write(f32_to_u8_clamped(px[2]));
-                    dst[1].write(f32_to_u8_clamped(px[1]));
-                    dst[2].write(f32_to_u8_clamped(px[0]));
-                    dst[3].write(a);
-                }
-            }
-            _ => {
-                for (px, dst) in s_chunk.chunks_exact(channels).zip(d_chunk.chunks_exact_mut(4)) {
-                    let c = f32_to_u8_clamped(px[0]) as u32;
-                    let m = f32_to_u8_clamped(px[1]) as u32;
-                    let y = f32_to_u8_clamped(px[2]) as u32;
-                    let k = f32_to_u8_clamped(px[3]) as u32;
-                    let inv_k = 255 - k;
-                    dst[2].write((((255 - c) * inv_k + 127) / 255) as u8);
-                    dst[1].write((((255 - m) * inv_k + 127) / 255) as u8);
-                    dst[0].write((((255 - y) * inv_k + 127) / 255) as u8);
-                    if channels >= 5 {
-                        let a = f32_to_u8_clamped(px[4]);
-                        if a != 255 {
-                            local_alpha = true;
-                        }
-                        dst[3].write(a);
-                    } else {
-                        dst[3].write(255);
-                    }
-                }
-            }
-        }
-        local_alpha
-    };
-
-    if pixel_count < 262_144 || threads <= 1 {
-        let ha = convert_chunk(src, out);
-        unsafe {
-            bgra.set_len(byte_len);
-        }
-        return (bgra, ha);
-    }
-
-    let chunk_px = pixel_count.div_ceil(threads);
-    std::thread::scope(|s| {
-        for (s_chunk, d_chunk) in src
-            .chunks(chunk_px * channels)
-            .zip(out.chunks_mut(chunk_px * 4))
-        {
-            let flag = &any_alpha;
-            s.spawn(move || {
-                if convert_chunk(s_chunk, d_chunk) {
-                    flag.store(true, std::sync::atomic::Ordering::Relaxed);
-                }
-            });
-        }
-    });
-    // SAFETY: every element in `out[..byte_len]` was written above.
-    unsafe {
-        bgra.set_len(byte_len);
-    }
-    (bgra, any_alpha.load(std::sync::atomic::Ordering::Relaxed))
-}
-
-/// Converts `jxl-oxide` planar `f32` channels straight to BGRA8 in parallel across CPU cores
-/// (zero intermediate interleaved float buffer — eliminates ~65 ms single-threaded copy!).
+/// Converts `jxl-oxide` planar `f32` channels in canonical `layout` order straight to BGRA8
+/// in parallel across CPU cores (zero intermediate interleaved float buffer).
 fn jxl_planar_f32_to_bgra8(
     planes: &[&[f32]],
     pixel_count: usize,
+    layout: JxlChannelLayout,
 ) -> (Vec<u8>, bool) {
-    let channels = planes.len();
     let byte_len = pixel_count * 4;
     let mut bgra: Vec<u8> = Vec::with_capacity(byte_len);
-    let out = bgra.spare_capacity_mut();
+    let out = &mut bgra.spare_capacity_mut()[..byte_len];
     let threads = std::thread::available_parallelism()
         .map(|n| n.get().clamp(1, 8))
         .unwrap_or(1);
     let any_alpha = std::sync::atomic::AtomicBool::new(false);
 
-    let convert_range = |start: usize, end: usize, d_chunk: &mut [std::mem::MaybeUninit<u8>]| -> bool {
-        let mut local_alpha = false;
-        match channels {
-            1 => {
-                let p0 = &planes[0][start..end];
-                for (&v, dst) in p0.iter().zip(d_chunk.chunks_exact_mut(4)) {
-                    let g = f32_to_u8_clamped(v);
-                    dst[0].write(g);
-                    dst[1].write(g);
-                    dst[2].write(g);
-                    dst[3].write(255);
-                }
-            }
-            2 => {
-                let p0 = &planes[0][start..end];
-                let p1 = &planes[1][start..end];
-                for ((&v, &av), dst) in p0.iter().zip(p1.iter()).zip(d_chunk.chunks_exact_mut(4)) {
-                    let g = f32_to_u8_clamped(v);
-                    let a = f32_to_u8_clamped(av);
-                    if a != 255 {
-                        local_alpha = true;
-                    }
-                    dst[0].write(g);
-                    dst[1].write(g);
-                    dst[2].write(g);
-                    dst[3].write(a);
-                }
-            }
-            3 => {
-                let pr = &planes[0][start..end];
-                let pg = &planes[1][start..end];
-                let pb = &planes[2][start..end];
-                for (i, dst) in d_chunk.chunks_exact_mut(4).enumerate() {
-                    dst[0].write(f32_to_u8_clamped(pb[i]));
-                    dst[1].write(f32_to_u8_clamped(pg[i]));
-                    dst[2].write(f32_to_u8_clamped(pr[i]));
-                    dst[3].write(255);
-                }
-            }
-            4 => {
-                let pr = &planes[0][start..end];
-                let pg = &planes[1][start..end];
-                let pb = &planes[2][start..end];
-                let pa = &planes[3][start..end];
-                for (i, dst) in d_chunk.chunks_exact_mut(4).enumerate() {
-                    let a = f32_to_u8_clamped(pa[i]);
-                    if a != 255 {
-                        local_alpha = true;
-                    }
-                    dst[0].write(f32_to_u8_clamped(pb[i]));
-                    dst[1].write(f32_to_u8_clamped(pg[i]));
-                    dst[2].write(f32_to_u8_clamped(pr[i]));
-                    dst[3].write(a);
-                }
-            }
-            _ => {
-                for (i, dst) in d_chunk.chunks_exact_mut(4).enumerate() {
-                    let idx = start + i;
-                    let c = f32_to_u8_clamped(planes[0][idx]) as u32;
-                    let m = f32_to_u8_clamped(planes[1][idx]) as u32;
-                    let y = f32_to_u8_clamped(planes[2][idx]) as u32;
-                    let k = f32_to_u8_clamped(planes[3][idx]) as u32;
-                    let inv_k = 255 - k;
-                    dst[2].write((((255 - c) * inv_k + 127) / 255) as u8);
-                    dst[1].write((((255 - m) * inv_k + 127) / 255) as u8);
-                    dst[0].write((((255 - y) * inv_k + 127) / 255) as u8);
-                    if channels >= 5 {
-                        let a = f32_to_u8_clamped(planes[4][idx]);
-                        if a != 255 {
-                            local_alpha = true;
-                        }
-                        dst[3].write(a);
-                    } else {
+    let convert_range =
+        |start: usize, end: usize, d_chunk: &mut [std::mem::MaybeUninit<u8>]| -> bool {
+            let mut local_alpha = false;
+            match layout {
+                JxlChannelLayout::Gray => {
+                    let p0 = &planes[0][start..end];
+                    for (&v, dst) in p0.iter().zip(d_chunk.chunks_exact_mut(4)) {
+                        let g = f32_to_u8_clamped(v);
+                        dst[0].write(g);
+                        dst[1].write(g);
+                        dst[2].write(g);
                         dst[3].write(255);
                     }
                 }
+                JxlChannelLayout::GrayAlpha => {
+                    let p0 = &planes[0][start..end];
+                    let p1 = &planes[1][start..end];
+                    for ((&v, &av), dst) in
+                        p0.iter().zip(p1.iter()).zip(d_chunk.chunks_exact_mut(4))
+                    {
+                        let g = f32_to_u8_clamped(v);
+                        let a = f32_to_u8_clamped(av);
+                        if a != 255 {
+                            local_alpha = true;
+                        }
+                        dst[0].write(g);
+                        dst[1].write(g);
+                        dst[2].write(g);
+                        dst[3].write(a);
+                    }
+                }
+                JxlChannelLayout::Rgb => {
+                    let pr = &planes[0][start..end];
+                    let pg = &planes[1][start..end];
+                    let pb = &planes[2][start..end];
+                    for (i, dst) in d_chunk.chunks_exact_mut(4).enumerate() {
+                        dst[0].write(f32_to_u8_clamped(pb[i]));
+                        dst[1].write(f32_to_u8_clamped(pg[i]));
+                        dst[2].write(f32_to_u8_clamped(pr[i]));
+                        dst[3].write(255);
+                    }
+                }
+                JxlChannelLayout::Rgba => {
+                    let pr = &planes[0][start..end];
+                    let pg = &planes[1][start..end];
+                    let pb = &planes[2][start..end];
+                    let pa = &planes[3][start..end];
+                    for (i, dst) in d_chunk.chunks_exact_mut(4).enumerate() {
+                        let a = f32_to_u8_clamped(pa[i]);
+                        if a != 255 {
+                            local_alpha = true;
+                        }
+                        dst[0].write(f32_to_u8_clamped(pb[i]));
+                        dst[1].write(f32_to_u8_clamped(pg[i]));
+                        dst[2].write(f32_to_u8_clamped(pr[i]));
+                        dst[3].write(a);
+                    }
+                }
+                JxlChannelLayout::Cmyk | JxlChannelLayout::Cmyka => {
+                    let has_a = layout == JxlChannelLayout::Cmyka;
+                    for (i, dst) in d_chunk.chunks_exact_mut(4).enumerate() {
+                        let idx = start + i;
+                        let c = f32_to_u8_clamped(planes[0][idx]) as u32;
+                        let m = f32_to_u8_clamped(planes[1][idx]) as u32;
+                        let y = f32_to_u8_clamped(planes[2][idx]) as u32;
+                        let k = f32_to_u8_clamped(planes[3][idx]) as u32;
+                        // JPEG XL stores CMYK inverted: 0 is full ink, 1 is no ink.
+                        dst[2].write(((c * k + 127) / 255) as u8);
+                        dst[1].write(((m * k + 127) / 255) as u8);
+                        dst[0].write(((y * k + 127) / 255) as u8);
+                        if has_a {
+                            let a = f32_to_u8_clamped(planes[4][idx]);
+                            if a != 255 {
+                                local_alpha = true;
+                            }
+                            dst[3].write(a);
+                        } else {
+                            dst[3].write(255);
+                        }
+                    }
+                }
             }
-        }
-        local_alpha
-    };
+            local_alpha
+        };
 
     if pixel_count < 262_144 || threads <= 1 {
         let ha = convert_range(0, pixel_count, out);
@@ -2192,66 +2292,64 @@ fn jxl_planar_f32_to_bgra8(
             });
         }
     });
-    // SAFETY: every element in `out[..byte_len]` was written above.
+    // SAFETY: `out` has length `byte_len` and every element in `out[..byte_len]` was written above.
     unsafe {
         bgra.set_len(byte_len);
     }
     (bgra, any_alpha.load(std::sync::atomic::Ordering::Relaxed))
 }
 
-fn jxl_render_to_bgra8(
-    render: &jxl_oxide::Render,
-    orientation_is_identity: bool,
-) -> Result<(u32, u32, Vec<u8>, bool), String> {
-    let color_planes = render.image_planar();
-    if orientation_is_identity
-        && render.extra_channels().0.is_empty()
-        && let Some(first) = color_planes.first()
-    {
-        let width = first.width() as u32;
-        let height = first.height() as u32;
-        let pixel_count = (width as usize)
-            .checked_mul(height as usize)
-            .ok_or_else(|| "JXL image dimensions overflow".to_string())?;
-        let mut planes: Vec<&[f32]> = Vec::with_capacity(color_planes.len());
-        let mut all_ok = true;
-        for ch in &color_planes {
-            let b = ch.buf();
-            if b.len() < pixel_count {
-                all_ok = false;
-                break;
-            }
-            planes.push(&b[..pixel_count]);
-        }
-        if all_ok && !planes.is_empty() {
-            let (bgra, has_alpha) = jxl_planar_f32_to_bgra8(&planes, pixel_count);
-            return Ok((width, height, bgra, has_alpha));
-        }
-    }
+fn jxl_render_to_bgra8(render: &jxl_oxide::Render) -> Result<(u32, u32, Vec<u8>, bool, bool), String> {
+    let color_channels = render.color_channels().len();
+    let ec_types: Vec<jxl_oxide::ExtraChannelType> =
+        render.extra_channels().0.iter().map(|ec| ec.ty()).collect();
+    let (layout, black_idx, alpha_info) = jxl_select_channels(color_channels, &ec_types)
+        .ok_or_else(|| format!("Unsupported JXL color channel count ({color_channels})"))?;
 
-    let fb = render.image_all_channels();
-    let width = fb.width() as u32;
-    let height = fb.height() as u32;
-    let channels = fb.channels();
+    // `image_planar()` applies orientation and returns color planes followed by all extra planes.
+    let all_planes = render.image_planar();
+    let first = all_planes
+        .first()
+        .ok_or_else(|| "JXL render produced no channels".to_string())?;
+    let width = first.width() as u32;
+    let height = first.height() as u32;
     let pixel_count = (width as usize)
         .checked_mul(height as usize)
-        .ok_or_else(|| "JXL image dimensions overflow".to_string())?;
-    let expected_floats = pixel_count
-        .checked_mul(channels)
-        .ok_or_else(|| "JXL pixel buffer overflow".to_string())?;
-    let buf = fb.buf();
-    if buf.len() < expected_floats || channels == 0 {
-        return Err("JXL framebuffer truncated".to_string());
+        .filter(|&p| (p as u64) <= MAX_DECODE_PIXELS)
+        .ok_or_else(|| "JXL image dimensions exceed safe memory limit".to_string())?;
+
+    let mut selected_indices = Vec::with_capacity(5);
+    for ch in 0..color_channels {
+        selected_indices.push(ch);
     }
-    let (bgra, has_alpha) = jxl_f32_to_bgra8(&buf[..expected_floats], pixel_count, channels);
-    Ok((width, height, bgra, has_alpha))
+    if let Some(k_idx) = black_idx {
+        selected_indices.push(k_idx);
+    }
+    let alpha_is_premultiplied = if let Some((a_idx, associated)) = alpha_info {
+        selected_indices.push(a_idx);
+        associated
+    } else {
+        false
+    };
+
+    let mut planes: Vec<&[f32]> = Vec::with_capacity(selected_indices.len());
+    for idx in selected_indices {
+        let fb = all_planes
+            .get(idx)
+            .ok_or_else(|| "JXL channel buffer missing".to_string())?;
+        let buf = fb.buf();
+        if buf.len() < pixel_count {
+            return Err("JXL framebuffer truncated".to_string());
+        }
+        planes.push(&buf[..pixel_count]);
+    }
+
+    let (bgra, has_alpha) = jxl_planar_f32_to_bgra8(&planes, pixel_count, layout);
+    Ok((width, height, bgra, has_alpha, alpha_is_premultiplied))
 }
 
 fn decode_jxl_bytes(bytes: &[u8]) -> Result<JxlDecoded, String> {
-    let mut image = JxlImage::builder()
-        .pool(jxl_oxide::JxlThreadPool::rayon_global())
-        .read(Cursor::new(bytes))
-        .map_err(|e| format!("JXL open failed: {e}"))?;
+    let mut image = open_jxl_image_checked(bytes)?;
 
     let exif = match image.aux_boxes().first_exif() {
         Ok(AuxBoxData::Data(raw_exif)) => {
@@ -2278,15 +2376,17 @@ fn decode_jxl_bytes(bytes: &[u8]) -> Result<JxlDecoded, String> {
         "sRGB".to_string()
     };
 
-    image.request_color_encoding(EnumColourEncoding::srgb(RenderingIntent::Perceptual));
+    let is_cmyk = image.pixel_format().has_black();
+    if !is_cmyk {
+        image.request_color_encoding(EnumColourEncoding::srgb(RenderingIntent::Perceptual));
+    }
 
-    let orientation_is_identity = image.image_header().metadata.orientation == 1;
+    check_jxl_frame_pixel_cap(&image, 0)?;
     let render = image
         .render_frame(0)
         .map_err(|e| format!("JXL render failed: {e}"))?;
 
-    let (width, height, bgra_straight, has_alpha) =
-        jxl_render_to_bgra8(&render, orientation_is_identity)?;
+    let (width, height, bgra, has_alpha, alpha_is_premultiplied) = jxl_render_to_bgra8(&render)?;
     // Release multi-plane f32 framebuffer immediately (can be 100+ MB on high-MP JXL).
     drop(render);
 
@@ -2294,14 +2394,18 @@ fn decode_jxl_bytes(bytes: &[u8]) -> Result<JxlDecoded, String> {
         && image.num_loaded_keyframes() > 1;
     let rendered_icc = image.rendered_icc();
     drop(image);
-    let icc_to_apply = (!rendered_icc.is_empty() && !is_standard_srgb_icc(&rendered_icc))
-        .then_some(rendered_icc);
+    // CMYK JXL pixels are converted directly to sRGB BGRA8 above; never hand a CMYK ICC profile to qcms BGRA8.
+    let icc_to_apply = (!is_cmyk
+        && !rendered_icc.is_empty()
+        && !is_standard_srgb_icc(&rendered_icc))
+    .then_some(rendered_icc);
 
     Ok(JxlDecoded {
         width,
         height,
-        bgra_straight,
+        bgra,
         has_alpha,
+        alpha_is_premultiplied,
         is_animated,
         color_space: original_label,
         icc_to_apply,
@@ -2465,8 +2569,22 @@ fn decode_heic_bytes(bytes: &[u8]) -> Result<HeicDecoded, String> {
     })
 }
 
+/// Runs a decoder so that a panic inside it (a third-party codec hitting a malformed file)
+/// becomes `on_panic` instead of taking the viewer or its worker thread down.
+pub fn contain_decoder_panic<T>(on_panic: T, decode: impl FnOnce() -> T) -> T {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(decode)).unwrap_or(on_panic)
+}
+
+const DECODER_CRASHED: &str = "This file is damaged or unsupported (the decoder crashed on it)";
+
 /// Decodes an image file with the requested mode (`FastPreview` or `RawDemosaic`).
 pub fn decode_file_with_mode(path: &Path, mode: DecodeMode) -> Result<DecodedImage, String> {
+    contain_decoder_panic(Err(DECODER_CRASHED.to_string()), || {
+        decode_file_with_mode_inner(path, mode)
+    })
+}
+
+fn decode_file_with_mode_inner(path: &Path, mode: DecodeMode) -> Result<DecodedImage, String> {
     if is_raw_extension(path) {
         return decode_raw_file(path, mode);
     }
@@ -2613,7 +2731,12 @@ pub fn might_be_animated(path: &Path, header: &[u8]) -> bool {
     ext == "jxl" || is_jxl_magic(header)
 }
 
-fn collect_animation_frames<I>(path: &Path, iter: I) -> Option<DecodedAnimation>
+fn collect_animation_frames<I>(
+    path: &Path,
+    mut iter: I,
+    icc_transform: Option<&Transform>,
+    should_continue: &dyn Fn() -> bool,
+) -> Option<DecodedAnimation>
 where
     I: Iterator<Item = image::ImageResult<image::Frame>>,
 {
@@ -2623,7 +2746,13 @@ where
     let mut anim_w = 0u32;
     let mut anim_h = 0u32;
 
-    for frame_res in iter {
+    loop {
+        if !should_continue() {
+            return None;
+        }
+        let Some(frame_res) = iter.next() else {
+            break;
+        };
         let Ok(frame) = frame_res else {
             break;
         };
@@ -2636,6 +2765,9 @@ where
         let (fw, fh) = rgba.dimensions();
         let mut bgra = rgba.into_raw();
         let has_alpha = rgba8_to_bgra8_in_place(&mut bgra);
+        if let Some(transform) = icc_transform {
+            apply_icc_transform_to_bgra8_in_place(&mut bgra, transform);
+        }
         if has_alpha {
             premultiply_bgra8_in_place(&mut bgra);
         }
@@ -2661,12 +2793,21 @@ where
     })
 }
 
-fn decode_jxl_animation(path: &Path, bytes: &[u8]) -> Option<DecodedAnimation> {
+fn jxl_frame_delay_ms(duration_ticks: u32, tps_num: u32, tps_den: u32) -> u32 {
+    if duration_ticks == 0 || tps_num == 0 {
+        return 100;
+    }
+    let ms = (u128::from(duration_ticks) * 1000 * u128::from(tps_den)) / u128::from(tps_num);
+    ms.clamp(16, 60_000) as u32
+}
+
+fn decode_jxl_animation(
+    path: &Path,
+    bytes: &[u8],
+    should_continue: &dyn Fn() -> bool,
+) -> Option<DecodedAnimation> {
     const MAX_ANIM_RAM_BYTES: usize = 256 * 1024 * 1024;
-    let mut image = JxlImage::builder()
-        .pool(jxl_oxide::JxlThreadPool::rayon_global())
-        .read(Cursor::new(bytes))
-        .ok()?;
+    let mut image = open_jxl_image_checked(bytes).ok()?;
     let (tps_num, tps_den) = {
         let anim = image.image_header().metadata.animation.as_ref()?;
         (anim.tps_numerator, anim.tps_denominator)
@@ -2675,41 +2816,44 @@ fn decode_jxl_animation(path: &Path, bytes: &[u8]) -> Option<DecodedAnimation> {
     if num_frames <= 1 || tps_num == 0 {
         return None;
     }
-    image.request_color_encoding(EnumColourEncoding::srgb(RenderingIntent::Perceptual));
+    let is_cmyk = image.pixel_format().has_black();
+    if !is_cmyk {
+        image.request_color_encoding(EnumColourEncoding::srgb(RenderingIntent::Perceptual));
+    }
     let rendered_icc = image.rendered_icc();
-    let icc_to_apply = (!rendered_icc.is_empty() && !is_standard_srgb_icc(&rendered_icc))
-        .then_some(rendered_icc);
+    let icc_transform = (!is_cmyk && !rendered_icc.is_empty())
+        .then(|| build_bgra8_icc_transform(&rendered_icc))
+        .flatten();
 
-    let orientation_is_identity = image.image_header().metadata.orientation == 1;
     let mut frames = Vec::with_capacity(num_frames);
     let mut total_bytes = 0usize;
     let mut anim_w = 0u32;
     let mut anim_h = 0u32;
 
     for idx in 0..num_frames {
+        if !should_continue() {
+            return None;
+        }
+        if check_jxl_frame_pixel_cap(&image, idx).is_err() {
+            break;
+        }
         let Ok(render) = image.render_frame(idx) else {
             break;
         };
-        let dur_ticks = u64::from(render.duration());
-        let raw_ms = if dur_ticks == 0 {
-            100u32
-        } else {
-            ((dur_ticks * 1000 * u64::from(tps_den)) / u64::from(tps_num)).clamp(16, 60_000) as u32
-        };
+        let raw_ms = jxl_frame_delay_ms(render.duration(), tps_num, tps_den);
 
-        let Ok((w, h, mut bgra, has_alpha)) =
-            jxl_render_to_bgra8(&render, orientation_is_identity)
+        let Ok((w, h, mut bgra, has_alpha, alpha_is_premultiplied)) = jxl_render_to_bgra8(&render)
         else {
             continue;
         };
         // Release float32 render buffer before post-processing and frame storage.
         drop(render);
-        if let Some(ref icc_bytes) = icc_to_apply {
-            apply_icc_to_bgra8_in_place(&mut bgra, icc_bytes);
-        }
-        if has_alpha {
-            premultiply_bgra8_in_place(&mut bgra);
-        }
+        apply_icc_and_premultiply(
+            &mut bgra,
+            icc_transform.as_ref(),
+            has_alpha,
+            alpha_is_premultiplied,
+        );
         let (tw, th, bgra) = downscale_bgra_if_oversized(w, h, bgra);
         if total_bytes + bgra.len() > MAX_ANIM_RAM_BYTES && !frames.is_empty() {
             break;
@@ -2733,30 +2877,48 @@ fn decode_jxl_animation(path: &Path, bytes: &[u8]) -> Option<DecodedAnimation> {
 }
 
 /// Decodes multi-frame GIF, animated WebP, APNG, or animated JPEG XL on a background thread
-/// (returns `None` for still images).
-pub fn decode_animation(path: &Path) -> Option<DecodedAnimation> {
+/// (returns `None` for still images). Checks `should_continue` before each frame and returns
+/// `None` as soon as it says no.
+pub fn decode_animation_while(
+    path: &Path,
+    should_continue: &dyn Fn() -> bool,
+) -> Option<DecodedAnimation> {
+    contain_decoder_panic(None, || decode_animation_inner(path, should_continue))
+}
+
+fn decode_animation_inner(
+    path: &Path,
+    should_continue: &dyn Fn() -> bool,
+) -> Option<DecodedAnimation> {
+    if !should_continue() {
+        return None;
+    }
     let bytes = fs::read(path).ok()?;
     if !might_be_animated(path, &bytes) {
         return None;
     }
     if bytes.starts_with(b"GIF8") {
         let dec = image::codecs::gif::GifDecoder::new(Cursor::new(bytes)).ok()?;
-        collect_animation_frames(path, dec.into_frames())
+        collect_animation_frames(path, dec.into_frames(), None, should_continue)
     } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        let dec = image::codecs::webp::WebPDecoder::new(Cursor::new(bytes)).ok()?;
+        let mut dec = image::codecs::webp::WebPDecoder::new(Cursor::new(bytes)).ok()?;
         if !dec.has_animation() {
             return None;
         }
-        collect_animation_frames(path, dec.into_frames())
+        let icc = dec.icc_profile().ok().flatten();
+        let transform = icc.as_deref().and_then(build_bgra8_icc_transform);
+        collect_animation_frames(path, dec.into_frames(), transform.as_ref(), should_continue)
     } else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") && png_has_actl_chunk(&bytes) {
-        let dec = image::codecs::png::PngDecoder::new(Cursor::new(bytes)).ok()?;
+        let mut dec = image::codecs::png::PngDecoder::new(Cursor::new(bytes)).ok()?;
         if !dec.is_apng().unwrap_or(false) {
             return None;
         }
+        let icc = dec.icc_profile().ok().flatten();
+        let transform = icc.as_deref().and_then(build_bgra8_icc_transform);
         let apng = dec.apng().ok()?;
-        collect_animation_frames(path, apng.into_frames())
+        collect_animation_frames(path, apng.into_frames(), transform.as_ref(), should_continue)
     } else if is_jxl_magic(&bytes) {
-        decode_jxl_animation(path, &bytes)
+        decode_jxl_animation(path, &bytes, should_continue)
     } else {
         None
     }
@@ -2777,14 +2939,15 @@ pub fn decode_for_thumbnail_fallback(path: &Path, max_dim: u32) -> Option<(u32, 
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("jxl"));
 
-    let (w, h, bgra_straight, has_alpha, icc_to_apply, base_orientation) =
+    let (w, h, bgra_pixels, has_alpha, alpha_is_premultiplied, icc_to_apply, base_orientation) =
         if ext_is_jxl || is_jxl_magic(&bytes) {
             let jxl = decode_jxl_bytes(&bytes).ok()?;
             (
                 jxl.width,
                 jxl.height,
-                jxl.bgra_straight,
+                jxl.bgra,
                 jxl.has_alpha,
+                jxl.alpha_is_premultiplied,
                 jxl.icc_to_apply,
                 ViewTransform::IDENTITY,
             )
@@ -2795,6 +2958,7 @@ pub fn decode_for_thumbnail_fallback(path: &Path, max_dim: u32) -> Option<(u32, 
                 avif.height,
                 avif.bgra_straight,
                 avif.has_alpha,
+                false,
                 avif.icc_profile,
                 avif.orientation,
             )
@@ -2805,6 +2969,7 @@ pub fn decode_for_thumbnail_fallback(path: &Path, max_dim: u32) -> Option<(u32, 
                 heic.height,
                 heic.bgra_straight,
                 heic.has_alpha,
+                false,
                 heic.icc,
                 ViewTransform::IDENTITY,
             )
@@ -2820,12 +2985,21 @@ pub fn decode_for_thumbnail_fallback(path: &Path, max_dim: u32) -> Option<(u32, 
                 psd.height,
                 psd.bgra_straight,
                 psd.has_alpha,
+                false,
                 psd.icc_profile,
                 orient,
             )
         } else if is_cur_extension(path) || is_cur_magic(&bytes) {
             let (w, h, bgra_straight, has_alpha) = decode_cur_bytes(&bytes).ok()?;
-            (w, h, bgra_straight, has_alpha, None, ViewTransform::IDENTITY)
+            (
+                w,
+                h,
+                bgra_straight,
+                has_alpha,
+                false,
+                None,
+                ViewTransform::IDENTITY,
+            )
         } else if is_jpeg_magic(&bytes) {
             let exif_summary = parse_exif_from_container(&bytes);
             let (w, h, bgra_straight, icc) = decode_jpeg_direct_bgra(&bytes).ok()?;
@@ -2833,6 +3007,7 @@ pub fn decode_for_thumbnail_fallback(path: &Path, max_dim: u32) -> Option<(u32, 
                 w,
                 h,
                 bgra_straight,
+                false,
                 false,
                 icc,
                 ViewTransform::from_exif(exif_summary.orientation),
@@ -2851,6 +3026,7 @@ pub fn decode_for_thumbnail_fallback(path: &Path, max_dim: u32) -> Option<(u32, 
                 h,
                 bgra_straight,
                 has_alpha,
+                false,
                 icc,
                 ViewTransform::from_exif(exif_summary.orientation),
             )
@@ -2861,17 +3037,18 @@ pub fn decode_for_thumbnail_fallback(path: &Path, max_dim: u32) -> Option<(u32, 
     let (tw, th, mut thumb_bgra) = crate::core::thumbnails::build_oriented_thumbnail(
         w,
         h,
-        &bgra_straight,
+        &bgra_pixels,
         base_orientation,
         max_dim,
     );
-    drop(bgra_straight);
-    if let Some(ref icc_bytes) = icc_to_apply {
-        apply_icc_to_bgra8_in_place(&mut thumb_bgra, icc_bytes);
-    }
-    if has_alpha {
-        premultiply_bgra8_in_place(&mut thumb_bgra);
-    }
+    drop(bgra_pixels);
+    let icc_transform = icc_to_apply.as_deref().and_then(build_bgra8_icc_transform);
+    apply_icc_and_premultiply(
+        &mut thumb_bgra,
+        icc_transform.as_ref(),
+        has_alpha,
+        alpha_is_premultiplied,
+    );
     Some((tw, th, thumb_bgra, has_alpha))
 }
 
@@ -2908,6 +3085,7 @@ struct RawDecodedImage {
     natural_height: u32,
     bgra: Vec<u8>,
     has_alpha: bool,
+    alpha_is_premultiplied: bool,
     is_animated: bool,
     icc_to_apply: Option<Vec<u8>>,
     color_space: String,
@@ -2933,6 +3111,7 @@ fn decode_raw_bytes(
         natural_height,
         bgra,
         has_alpha,
+        alpha_is_premultiplied,
         is_animated,
         icc_to_apply,
         color_space,
@@ -2945,8 +3124,9 @@ fn decode_raw_bytes(
         (
             jxl.width,
             jxl.height,
-            jxl.bgra_straight,
+            jxl.bgra,
             jxl.has_alpha,
+            jxl.alpha_is_premultiplied,
             jxl.is_animated,
             jxl.icc_to_apply,
             jxl.color_space,
@@ -2957,23 +3137,28 @@ fn decode_raw_bytes(
         )
     } else if is_avif_extension(path) || is_avif_magic(bytes) {
         let avif = crate::core::avif::decode_avif_bytes(bytes)?;
+        let exif_summary = parse_exif_from_container(bytes);
         let color_space = if let Some(ref icc_bytes) = avif.icc_profile {
             friendly_icc_label(icc_bytes)
         } else {
-            "sRGB".to_string()
+            exif_summary
+                .exif_color_space
+                .unwrap_or_else(|| "sRGB".to_string())
         };
+        // Per MIAF/AVIF spec, container `irot`/`imir` orientation stays authoritative over EXIF.
         (
             avif.width,
             avif.height,
             avif.bgra_straight,
             avif.has_alpha,
             false,
+            false,
             avif.icc_profile,
             color_space,
             "AVIF",
             avif.orientation,
-            None,
-            ExifDetails::default(),
+            exif_summary.date_taken,
+            exif_summary.details,
         )
     } else if is_heic_extension(path) || is_heic_magic(bytes) {
         let heic = decode_heic_bytes(bytes)?;
@@ -2989,6 +3174,7 @@ fn decode_raw_bytes(
             heic.height,
             heic.bgra_straight,
             heic.has_alpha,
+            false,
             false,
             heic.icc,
             color_space,
@@ -3020,6 +3206,7 @@ fn decode_raw_bytes(
             psd.bgra_straight,
             psd.has_alpha,
             false,
+            false,
             psd.icc_profile,
             color_space,
             "PSD",
@@ -3034,6 +3221,7 @@ fn decode_raw_bytes(
             h,
             bgra_straight,
             has_alpha,
+            false,
             false,
             None,
             "sRGB".to_string(),
@@ -3056,6 +3244,7 @@ fn decode_raw_bytes(
             w,
             h,
             bgra_straight,
+            false,
             false,
             false,
             icc,
@@ -3102,6 +3291,7 @@ fn decode_raw_bytes(
             h,
             bgra_straight,
             has_alpha,
+            false,
             is_anim,
             icc,
             color_space,
@@ -3117,6 +3307,7 @@ fn decode_raw_bytes(
         natural_height,
         bgra,
         has_alpha,
+        alpha_is_premultiplied,
         is_animated,
         icc_to_apply,
         color_space,
@@ -3129,12 +3320,16 @@ fn decode_raw_bytes(
 }
 
 fn finalize_raw_decoded(mut raw: RawDecodedImage) -> DecodedImage {
-    if let Some(ref icc_bytes) = raw.icc_to_apply {
-        apply_icc_to_bgra8_in_place(&mut raw.bgra, icc_bytes);
-    }
-    if raw.has_alpha {
-        premultiply_bgra8_in_place(&mut raw.bgra);
-    }
+    let icc_transform = raw
+        .icc_to_apply
+        .as_deref()
+        .and_then(build_bgra8_icc_transform);
+    apply_icc_and_premultiply(
+        &mut raw.bgra,
+        icc_transform.as_ref(),
+        raw.has_alpha,
+        raw.alpha_is_premultiplied,
+    );
     let (texture_width, texture_height, bgra) =
         downscale_bgra_if_oversized(raw.natural_width, raw.natural_height, raw.bgra);
 
@@ -3289,7 +3484,7 @@ mod tests {
             enc.encode_frame(f1).unwrap();
             enc.encode_frame(f2).unwrap();
         }
-        let anim = decode_animation(&tmp).expect("2-frame GIF should decode as animation");
+        let anim = decode_animation_while(&tmp, &|| true).expect("2-frame GIF should decode as animation");
         let _ = fs::remove_file(&tmp);
         assert_eq!(anim.frames.len(), 2);
         assert_eq!((anim.width, anim.height), (4, 4));
@@ -3748,5 +3943,183 @@ mod tests {
             assert_eq!(fast.meta.base_orientation, ViewTransform::ROTATE_CCW);
             assert_eq!(fast.meta.date_label.as_deref(), Some("2026/05/31 18:36:14"));
         }
+    }
+
+    #[test]
+    fn jxl_channel_selection_and_planar_conversion() {
+        use jxl_oxide::ExtraChannelType;
+
+        // RGB + Depth only -> Rgb (depth ignored, no alpha)
+        let sel = jxl_select_channels(3, &[ExtraChannelType::Depth]).unwrap();
+        assert_eq!(sel, (JxlChannelLayout::Rgb, None, None));
+
+        // RGB + Depth + associated Alpha -> Rgba, picks index 4, associated = true
+        let sel = jxl_select_channels(
+            3,
+            &[
+                ExtraChannelType::Depth,
+                ExtraChannelType::Alpha {
+                    alpha_associated: true,
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(sel, (JxlChannelLayout::Rgba, None, Some((4, true))));
+
+        // CMYK with Alpha before Black + SpotColour -> Cmyka, black=4, alpha=(3, false)
+        let sel = jxl_select_channels(
+            3,
+            &[
+                ExtraChannelType::Alpha {
+                    alpha_associated: false,
+                },
+                ExtraChannelType::Black,
+                ExtraChannelType::SpotColour {
+                    red: 1.0,
+                    green: 0.0,
+                    blue: 0.0,
+                    solidity: 1.0,
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(sel, (JxlChannelLayout::Cmyka, Some(4), Some((3, false))));
+
+        // CMYK without alpha (4 channels total) must select Cmyk, NOT Rgba
+        let sel = jxl_select_channels(3, &[ExtraChannelType::Black]).unwrap();
+        assert_eq!(sel, (JxlChannelLayout::Cmyk, Some(3), None));
+
+        // Planar conversion: odd size + multithreaded size (> 262_144) to exercise spare_capacity_mut slicing
+        let r = vec![1.0f32, 0.5, 0.0];
+        let g = vec![0.0f32, 0.25, 0.5];
+        let b = vec![0.5f32, 0.0, 1.0];
+        let a = vec![1.0f32, 0.5, 0.0];
+        let (bgra, has_alpha) =
+            jxl_planar_f32_to_bgra8(&[&r, &g, &b, &a], 3, JxlChannelLayout::Rgba);
+        assert!(has_alpha);
+        assert_eq!(bgra.len(), 12);
+        assert_eq!(&bgra[0..4], &[128, 0, 255, 255]);
+        assert_eq!(&bgra[4..8], &[0, 64, 128, 128]);
+        assert_eq!(&bgra[8..12], &[255, 128, 0, 0]);
+
+        let big_n = 262_145usize;
+        let br = vec![0.25f32; big_n];
+        let bg = vec![0.5f32; big_n];
+        let bb = vec![0.75f32; big_n];
+        let (big_bgra, big_alpha) =
+            jxl_planar_f32_to_bgra8(&[&br, &bg, &bb], big_n, JxlChannelLayout::Rgb);
+        assert!(!big_alpha);
+        assert_eq!(big_bgra.len(), big_n * 4);
+        assert_eq!(&big_bgra[big_bgra.len() - 4..], &[191, 128, 64, 255]);
+
+        // Associated alpha must NOT be premultiplied twice in apply_icc_and_premultiply
+        let mut premul = vec![0u8, 64, 128, 128];
+        apply_icc_and_premultiply(&mut premul, None, true, true);
+        assert_eq!(premul, vec![0, 64, 128, 128]);
+
+        // Straight alpha IS premultiplied once
+        let mut straight = vec![0u8, 128, 255, 128];
+        apply_icc_and_premultiply(&mut straight, None, true, false);
+        assert_eq!(straight, vec![0, 64, 128, 128]);
+    }
+
+    #[test]
+    fn jxl_cmyk_treats_zero_as_full_ink() {
+        // White (no ink), black (full K), cyan (full C only).
+        let c = [1.0f32, 1.0, 0.0];
+        let m = [1.0f32, 1.0, 1.0];
+        let y = [1.0f32, 1.0, 1.0];
+        let k = [1.0f32, 0.0, 1.0];
+        let (bgra, has_alpha) =
+            jxl_planar_f32_to_bgra8(&[&c, &m, &y, &k], 3, JxlChannelLayout::Cmyk);
+        assert!(!has_alpha);
+        assert_eq!(&bgra[0..4], &[255, 255, 255, 255]);
+        assert_eq!(&bgra[4..8], &[0, 0, 0, 255]);
+        assert_eq!(&bgra[8..12], &[255, 255, 0, 255]);
+    }
+
+    #[test]
+    fn jxl_with_junk_after_the_image_still_opens() {
+        for name in ["Eichhörnchen.jxl", "Tropical-Floral-Pattern-jxl.jxl"] {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("test_assets")
+                .join(name);
+            let Ok(mut bytes) = fs::read(&path) else {
+                continue;
+            };
+            let clean = open_jxl_image_checked(&bytes).expect("clean file opens");
+            assert!(clean.is_loading_done());
+            // Box length 3 is invalid (shorter than its own header).
+            bytes.extend_from_slice(&[0, 0, 0, 3, b'j', b'u', b'n', b'k', 1, 2, 3, 4, 5]);
+            let junk = open_jxl_image_checked(&bytes).expect("trailing junk is tolerated");
+            assert!(junk.is_loading_done());
+            assert_eq!((junk.width(), junk.height()), (clean.width(), clean.height()));
+        }
+    }
+
+    #[test]
+    fn jxl_animation_delay_computes_in_u128_without_overflow() {
+        // u32::MAX * 1000 * u32::MAX overflows u64; must not panic and clamps to 60_000 ms.
+        assert_eq!(jxl_frame_delay_ms(u32::MAX, 1, u32::MAX), 60_000);
+        // 1_000_000_000 * 1000 * 100_000_000 = 10^20 > u64::MAX; result clamps to 60_000 ms.
+        assert_eq!(
+            jxl_frame_delay_ms(1_000_000_000, 2_000_000_000, 100_000_000),
+            60_000
+        );
+        // Product overflows u64 (10^9 * 1000 * 10^8 = 10^20) yet final quotient is exact: 500 ms.
+        assert_eq!(
+            jxl_frame_delay_ms(100_000_000, 2_000_000_000, 10_000),
+            500_000u32.clamp(16, 60_000)
+        );
+        // 1_000_000_000 * 1000 * 50_000_000 = 5e19 > u64::MAX; divided by 2e9 = 25e9 -> clamps to 60_000.
+        // 4_000_000 * 1000 * 10_000_000 = 4e16 (fits u64), while 2_000_000_000 * 1000 * 10_000_000 = 2e19 > u64::MAX.
+        assert_eq!(jxl_frame_delay_ms(1, 2, 1), 500);
+        // Zero duration defaults to 100 ms; tiny duration clamps up to 16 ms.
+        assert_eq!(jxl_frame_delay_ms(0, 1000, 1), 100);
+        assert_eq!(jxl_frame_delay_ms(1, 1000, 1), 16);
+        // 24000/1001 fps: 1 tick = ~41.7 ms -> 41 ms.
+        assert_eq!(jxl_frame_delay_ms(1, 24_000, 1001), 41);
+    }
+
+    #[test]
+    fn decode_animation_while_honors_cancellation() {
+        let f1 = image::Frame::from_parts(
+            image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 0, 0, 255])),
+            0,
+            0,
+            image::Delay::from_numer_denom_ms(50, 1),
+        );
+        let f2 = image::Frame::from_parts(
+            image::RgbaImage::from_pixel(4, 4, image::Rgba([0, 255, 0, 255])),
+            0,
+            0,
+            image::Delay::from_numer_denom_ms(50, 1),
+        );
+        let tmp = std::env::temp_dir().join(format!(
+            "imgview_anim_cancel_test_{}.gif",
+            std::process::id()
+        ));
+        {
+            let file = fs::File::create(&tmp).unwrap();
+            let mut enc = image::codecs::gif::GifEncoder::new(file);
+            enc.encode_frame(f1).unwrap();
+            enc.encode_frame(f2).unwrap();
+        }
+        let cancelled = decode_animation_while(&tmp, &|| false);
+        assert!(cancelled.is_none(), "cancelled animation should return None");
+
+        let checks = std::sync::atomic::AtomicUsize::new(0);
+        let cancelled_mid = decode_animation_while(&tmp, &|| {
+            // Allow entry check + frame 0, then cancel before frame 1.
+            checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 2
+        });
+        assert!(
+            cancelled_mid.is_none(),
+            "mid-decode cancellation should return None"
+        );
+
+        let completed = decode_animation_while(&tmp, &|| true);
+        let _ = fs::remove_file(&tmp);
+        assert_eq!(completed.expect("uncancelled animation").frames.len(), 2);
     }
 }

@@ -1,7 +1,12 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// A config file exists but could not be read, so the settings in memory are not the user's.
+static CONFIG_UNREAD: AtomicBool = AtomicBool::new(false);
 
 /// Ordered metadata fields that can appear in the Windows 11 titlebar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -96,6 +101,13 @@ pub enum Action {
     OpenFile,
     OpenSettings,
     CloseWindow,
+    // Keep new actions last: `action_for_chord` returns the first match in this order, so a chord
+    // the user already assigned wins over the default of an action added later.
+    #[serde(alias = "CycleSort")]
+    ToggleSortMenu,
+    ReverseSort,
+    ToggleOverview,
+    MoveToFolder,
 }
 
 impl Action {
@@ -144,6 +156,10 @@ impl Action {
             Self::OpenFile => "Open File",
             Self::OpenSettings => "Open Settings",
             Self::CloseWindow => "Close Window",
+            Self::ToggleSortMenu => "Toggle Sort Dropdown",
+            Self::ReverseSort => "Reverse Sort Order",
+            Self::ToggleOverview => "Toggle Folder Overview",
+            Self::MoveToFolder => "Move to Folder",
         }
     }
 }
@@ -241,6 +257,57 @@ impl TrackpadZoomModifier {
             Self::Ctrl => "Ctrl",
             Self::Alt => "Alt",
             Self::Shift => "Shift",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum SortKey {
+    #[default]
+    Name,
+    DateModified,
+    Size,
+}
+
+impl SortKey {
+    pub const ALL: [Self; 3] = [Self::Name, Self::DateModified, Self::Size];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Name => "Name",
+            Self::DateModified => "Date modified",
+            Self::Size => "Size",
+        }
+    }
+
+    pub fn direction_label(self, descending: bool) -> &'static str {
+        match (self, descending) {
+            (Self::Name, false) => "A–Z",
+            (Self::Name, true) => "Z–A",
+            (Self::DateModified, false) => "Oldest first",
+            (Self::DateModified, true) => "Newest first",
+            (Self::Size, false) => "Smallest first",
+            (Self::Size, true) => "Largest first",
+        }
+    }
+}
+
+/// Folder sort order: key plus direction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SortOrder {
+    pub key: SortKey,
+    pub descending: bool,
+}
+
+impl SortOrder {
+    pub fn label(self) -> &'static str {
+        match (self.key, self.descending) {
+            (SortKey::Name, false) => "Name (A–Z)",
+            (SortKey::Name, true) => "Name (Z–A)",
+            (SortKey::DateModified, false) => "Date modified (oldest first)",
+            (SortKey::DateModified, true) => "Date modified (newest first)",
+            (SortKey::Size, false) => "Size (smallest first)",
+            (SortKey::Size, true) => "Size (largest first)",
         }
     }
 }
@@ -365,6 +432,8 @@ pub struct AppConfig {
     pub gallery_star_badges: bool,
     pub gallery_filenames: bool,
     pub gallery_thumbnail_fill: bool,
+    /// Card size step of the folder overview (index into `OVERVIEW_CARD_WIDTHS`).
+    pub overview_card_size: u8,
     pub show_toasts: bool,
     pub canvas_background: CanvasBackground,
     pub accent_color: AccentColor,
@@ -376,6 +445,8 @@ pub struct AppConfig {
     pub trackpad_pan: bool,
     pub trackpad_zoom_modifier: TrackpadZoomModifier,
     pub slideshow_interval_ms: u32,
+    pub sort_key: SortKey,
+    pub sort_descending: bool,
     pub window_x: Option<i32>,
     pub window_y: Option<i32>,
     pub window_width: u32,
@@ -404,6 +475,7 @@ impl Default for AppConfig {
             gallery_star_badges: true,
             gallery_filenames: true,
             gallery_thumbnail_fill: false,
+            overview_card_size: 1,
             show_toasts: true,
             canvas_background: CanvasBackground::Dark,
             accent_color: AccentColor::Blue,
@@ -415,6 +487,8 @@ impl Default for AppConfig {
             trackpad_pan: true,
             trackpad_zoom_modifier: TrackpadZoomModifier::Ctrl,
             slideshow_interval_ms: 3000,
+            sort_key: SortKey::Name,
+            sort_descending: false,
             window_x: None,
             window_y: None,
             window_width: 1280,
@@ -491,10 +565,37 @@ pub fn default_keybinds() -> BTreeMap<Action, KeyChord> {
     map.insert(Action::OpenFile, KeyChord::ctrl("O"));
     map.insert(Action::OpenSettings, KeyChord::ctrl(","));
     map.insert(Action::CloseWindow, KeyChord::ctrl("W"));
+    map.insert(Action::ToggleSortMenu, KeyChord::new("O"));
+    map.insert(
+        Action::ReverseSort,
+        KeyChord {
+            ctrl: false,
+            shift: true,
+            alt: false,
+            key: "O".to_string(),
+        },
+    );
+    map.insert(
+        Action::ToggleOverview,
+        KeyChord {
+            ctrl: false,
+            shift: true,
+            alt: false,
+            key: "G".to_string(),
+        },
+    );
+    map.insert(Action::MoveToFolder, KeyChord::new("M"));
     map
 }
 
 impl AppConfig {
+    pub fn sort_order(&self) -> SortOrder {
+        SortOrder {
+            key: self.sort_key,
+            descending: self.sort_descending,
+        }
+    }
+
     pub fn reset_keybinds(&mut self) {
         self.keybinds = default_keybinds();
     }
@@ -583,6 +684,16 @@ impl AppConfig {
         if !chord.ctrl && !chord.shift && !chord.alt && chord.key == "NumpadSubtract" {
             return Some(Action::ZoomOut);
         }
+        // Numpad digits act like the top-row digits (star ratings by default).
+        if let Some(digit) = chord.key.strip_prefix("Numpad")
+            && digit.len() == 1
+            && digit.as_bytes()[0].is_ascii_digit()
+        {
+            return self.action_for_chord(&KeyChord {
+                key: digit.to_string(),
+                ..chord.clone()
+            });
+        }
         None
     }
 
@@ -633,53 +744,21 @@ impl AppConfig {
             return Err("Invalid config JSON: root value must be an object".to_string());
         };
 
-        let mut cfg = Self::default();
-
-        fn load_field<T: for<'de> Deserialize<'de>>(
-            map: &serde_json::Map<String, serde_json::Value>,
-            key: &str,
-            slot: &mut T,
-        ) {
-            if let Some(v) = map.get(key)
-                && let Ok(parsed) = serde_json::from_value::<T>(v.clone())
-            {
-                *slot = parsed;
+        // Merge field by field onto the defaults. Driven by the serialized schema rather than a
+        // hand-written list, so newly added settings are covered automatically.
+        let mut merged = serde_json::to_value(Self::default())
+            .map_err(|e| format!("Failed to build default config: {e}"))?;
+        for (key, val) in map {
+            let Some(previous) = merged.get(key).cloned() else {
+                continue; // not a known setting
+            };
+            merged[key.as_str()] = val.clone();
+            if serde_json::from_value::<Self>(merged.clone()).is_err() {
+                merged[key.as_str()] = previous;
             }
         }
-
-        load_field(map, "single_instance", &mut cfg.single_instance);
-        load_field(map, "gallery_visible", &mut cfg.gallery_visible);
-        load_field(map, "gallery_overflow", &mut cfg.gallery_overflow);
-        load_field(map, "toolbar_visible", &mut cfg.toolbar_visible);
-        load_field(
-            map,
-            "checkerboard_transparency",
-            &mut cfg.checkerboard_transparency,
-        );
-        load_field(map, "enable_xmp_sidecars", &mut cfg.enable_xmp_sidecars);
-        load_field(
-            map,
-            "preserve_mtime_on_rate",
-            &mut cfg.preserve_mtime_on_rate,
-        );
-        load_field(map, "auto_advance_on_rate", &mut cfg.auto_advance_on_rate);
-        load_field(map, "double_click_action", &mut cfg.double_click_action);
-        load_field(map, "wheel_behavior", &mut cfg.wheel_behavior);
-        load_field(map, "trackpad_pan", &mut cfg.trackpad_pan);
-        load_field(
-            map,
-            "trackpad_zoom_modifier",
-            &mut cfg.trackpad_zoom_modifier,
-        );
-        load_field(map, "slideshow_interval_ms", &mut cfg.slideshow_interval_ms);
-        load_field(map, "window_x", &mut cfg.window_x);
-        load_field(map, "window_y", &mut cfg.window_y);
-        load_field(map, "window_width", &mut cfg.window_width);
-        load_field(map, "window_height", &mut cfg.window_height);
-        load_field(map, "window_maximized", &mut cfg.window_maximized);
-        load_field(map, "file_manager", &mut cfg.file_manager);
-        load_field(map, "rustyfiles_path", &mut cfg.rustyfiles_path);
-        load_field(map, "titlebar_separator", &mut cfg.titlebar_separator);
+        let mut cfg: Self =
+            serde_json::from_value(merged).map_err(|e| format!("Invalid config: {e}"))?;
 
         if let Some(arr) = map.get("titlebar_fields").and_then(|v| v.as_array()) {
             cfg.titlebar_fields = arr
@@ -712,9 +791,31 @@ impl AppConfig {
         Ok(cfg)
     }
 
+    /// Reads the config, or `None` if it can't be read or parsed right now.
+    pub fn try_load(path: &Path) -> Option<Self> {
+        Self::parse_resilient(&fs::read_to_string(path).ok()?).ok()
+    }
+
     pub fn load_or_default(path: &Path) -> Self {
-        let Ok(raw) = fs::read_to_string(path) else {
-            return Self::default();
+        let mut read = fs::read_to_string(path);
+        for _ in 0..5 {
+            // Another instance or a backup program may be busy with it for a moment.
+            if !read.as_ref().is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            read = fs::read_to_string(path);
+        }
+        let raw = match read {
+            Ok(raw) => raw,
+            Err(e) => {
+                // The settings exist but can't be read. Saving later must not replace them with
+                // these defaults without keeping a copy.
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    CONFIG_UNREAD.store(true, Ordering::Relaxed);
+                }
+                return Self::default();
+            }
         };
         match Self::parse_resilient(&raw) {
             Ok(cfg) => cfg,
@@ -733,13 +834,21 @@ impl AppConfig {
         }
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        if CONFIG_UNREAD.load(Ordering::Relaxed) {
+            if path.exists() {
+                fs::copy(path, path.with_extension("json.unread.bak"))?;
+            }
+            CONFIG_UNREAD.store(false, Ordering::Relaxed);
+        }
         let file_name = path
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("config.json");
         let tmp_path = path.with_file_name(format!("{file_name}.{}.tmp", std::process::id()));
-        fs::write(&tmp_path, json)?;
-        if let Err(err) = fs::rename(&tmp_path, path) {
+        // Flush before the rename, or a power cut can leave an empty config behind.
+        let written = fs::File::create(&tmp_path)
+            .and_then(|mut f| f.write_all(json.as_bytes()).and_then(|()| f.sync_all()));
+        if let Err(err) = written.and_then(|()| fs::rename(&tmp_path, path)) {
             let _ = fs::remove_file(&tmp_path);
             return Err(err);
         }
@@ -768,6 +877,12 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sort_shortcut_saved_under_its_old_name_is_kept() {
+        let action: Action = serde_json::from_str("\"CycleSort\"").unwrap();
+        assert_eq!(action, Action::ToggleSortMenu);
+    }
 
     #[test]
     fn default_keybinds_have_no_collisions() {
@@ -876,6 +991,40 @@ mod tests {
         assert_eq!(parsed.keybinds[&Action::RotateCw], KeyChord::new("K"));
         // Missing default keybinds are still backfilled.
         assert_eq!(parsed.keybinds[&Action::ToggleFullscreen], KeyChord::new("F11"));
+    }
+
+    #[test]
+    fn one_bad_field_never_resets_any_other_setting() {
+        let custom = AppConfig {
+            gallery_accepted_border: false,
+            gallery_rejected_dim: false,
+            gallery_flag_dots: false,
+            gallery_star_badges: false,
+            gallery_filenames: false,
+            gallery_thumbnail_fill: true,
+            overview_card_size: 3,
+            show_toasts: false,
+            canvas_background: CanvasBackground::MidGray,
+            accent_color: AccentColor::Rose,
+            sort_key: SortKey::Size,
+            sort_descending: true,
+            slideshow_interval_ms: 7000,
+            ..AppConfig::default()
+        };
+        let mut value = serde_json::to_value(&custom).unwrap();
+        value["wheel_behavior"] = "NotAVariant".into();
+        let parsed = AppConfig::parse_resilient(&value.to_string()).unwrap();
+        let mut expected = serde_json::to_value(&custom).unwrap();
+        expected["wheel_behavior"] = "Zoom".into();
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), expected);
+    }
+
+    #[test]
+    fn numpad_digits_rate_like_top_row_digits() {
+        let cfg = AppConfig::default();
+        assert_eq!(cfg.action_for_chord(&KeyChord::new("Numpad3")), Some(Action::Rate3));
+        assert_eq!(cfg.action_for_chord(&KeyChord::new("Numpad0")), Some(Action::ClearRating));
+        assert_eq!(cfg.action_for_chord(&KeyChord::new("Numpad9")), None);
     }
 
     #[test]

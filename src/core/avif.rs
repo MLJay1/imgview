@@ -190,6 +190,9 @@ fn parse_avif_container_meta(bytes: &[u8]) -> AvifContainerMeta {
     out
 }
 
+/// Maximum decoded pixel count (256 Mi px = 16384 × 16384), matching the other decoders.
+const MAX_AVIF_PIXELS: u64 = 256 * 1024 * 1024;
+
 struct Rav1dCtx {
     ctx: Option<Dav1dContext>,
     pic: Option<Dav1dPicture>,
@@ -204,6 +207,7 @@ impl Rav1dCtx {
             settings.n_threads = threads.clamp(1, 32) as _;
             settings.max_frame_delay = 1;
             settings.apply_grain = 1;
+            settings.frame_size_limit = MAX_AVIF_PIXELS as u32;
 
             let mut ctx = None;
             let res = dav1d_open(Some(NonNull::from(&mut ctx)), Some(NonNull::from(settings)));
@@ -387,6 +391,20 @@ pub fn decode_avif_bytes(bytes: &[u8]) -> Result<AvifDecoded, String> {
     let container_meta = parse_avif_container_meta(bytes);
     let mut avif = avif_parse::read_avif(&mut Cursor::new(bytes))
         .map_err(|e| format!("AVIF parse failed: {e}"))?;
+    if let Ok(meta) = avif.primary_item_metadata()
+        && u64::from(meta.max_frame_width.get())
+            .saturating_mul(u64::from(meta.max_frame_height.get()))
+            > MAX_AVIF_PIXELS
+    {
+        return Err("AVIF dimensions exceed safe memory limit".to_string());
+    }
+    if let Ok(Some(meta)) = avif.alpha_item_metadata()
+        && u64::from(meta.max_frame_width.get())
+            .saturating_mul(u64::from(meta.max_frame_height.get()))
+            > MAX_AVIF_PIXELS
+    {
+        return Err("AVIF alpha dimensions exceed safe memory limit".to_string());
+    }
     let threads = std::thread::available_parallelism()
         .map_or(4, |n| n.get())
         .min(16);
@@ -400,6 +418,9 @@ pub fn decode_avif_bytes(bytes: &[u8]) -> Result<AvifDecoded, String> {
     let height = pic.p.h.max(0) as u32;
     if width == 0 || height == 0 {
         return Err("AVIF image has zero dimensions".to_string());
+    }
+    if u64::from(width).saturating_mul(u64::from(height)) > MAX_AVIF_PIXELS {
+        return Err("AVIF dimensions exceed safe memory limit".to_string());
     }
     let layout = pic.p.layout;
     let range = pic_range(pic);

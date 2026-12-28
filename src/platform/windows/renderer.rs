@@ -8,12 +8,14 @@ use crate::core::decode::{DecodeMode, ImageMeta};
 use crate::core::folder::{FilterOption, GalleryFilter};
 use crate::core::histogram::HistogramData;
 use crate::core::metadata::{ImageRatingMeta, PICK_ACCEPTED, PICK_REJECTED};
+use crate::core::overview::{check_rect, OverviewFrame, OverviewHit, OVERVIEW_BAR_HEIGHT_DIP};
 use crate::core::thumbnails::DecodedThumbnail;
 use crate::core::ui::{
     compute_filter_menu_layout, compute_search_bar_layout, compute_settings_layout,
+    compute_sort_menu_layout, sort_menu_footer,
     fill_src_rect_for_bounds, fit_rect_inside, format_exposure_summary, format_file_size,
     ordered_titlebar_fields, truncate_middle, DipRect, FilterMenuHit, FilterMenuState,
-    GalleryState, SearchBarState, SettingsState, SettingsTab, ToolbarIcon, ToolbarLayout,
+    GalleryItemLayout, GalleryState, SearchBarState, SortMenuState, SettingsState, SettingsTab, ToolbarIcon, ToolbarLayout,
     TooltipState, GALLERY_HEIGHT_DIP, SEARCH_BAR_HEIGHT_DIP, SEPARATORS, TITLEBAR_ROW_H_DIP,
     TITLEBAR_ROW_PITCH_DIP, TOOLBAR_HEIGHT_DIP,
 };
@@ -61,6 +63,9 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
 use windows::Win32::Foundation::E_INVALIDARG;
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 use windows::core::{w, Error, Interface, Result};
 use windows_numerics::Matrix3x2;
@@ -68,6 +73,8 @@ use windows_numerics::Matrix3x2;
 const MAX_VRAM_CACHE_BYTES: usize = 400 * 1024 * 1024;
 const MAX_VRAM_TEXTURES: usize = 16;
 const MAX_VRAM_THUMBNAILS: usize = 1024;
+/// Several screens full even with the largest cards on a 4K monitor.
+const MAX_OVERVIEW_THUMB_BYTES: usize = 192 * 1024 * 1024;
 const GPU_TRIM_EVICTION_THRESHOLD_BYTES: usize = 64 * 1024 * 1024;
 
 struct CachedGpuEntry {
@@ -82,6 +89,22 @@ struct CachedThumbEntry {
     height: u32,
     has_alpha: bool,
     last_used: std::cell::Cell<u64>,
+}
+
+/// Sharper thumbnail for the folder overview, kept apart from the strip's so that opening the
+/// overview never evicts anything normal viewing relies on.
+struct OverviewThumb {
+    entry: CachedThumbEntry,
+    /// Size it was decoded for; the image itself may be smaller.
+    dim: u32,
+    bytes: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CardHighlight {
+    None,
+    Accent,
+    Cursor,
 }
 
 struct DevSlot(Option<DeviceResources>);
@@ -122,6 +145,8 @@ struct DeviceResources {
     d2d_device: ID2D1Device,
     d2d_context: ID2D1DeviceContext,
     swap_chain: Option<IDXGISwapChain1>,
+    /// Allocated back buffer size; larger than the window while it is being resized.
+    buffer_px: (u32, u32),
     target_bitmap: Option<ID2D1Bitmap1>,
     bar_brush: ID2D1SolidColorBrush,
     border_brush: ID2D1SolidColorBrush,
@@ -161,6 +186,7 @@ pub struct RenderFrameParams<'a> {
     pub gallery_total_count: usize,
     pub gallery_filter: &'a GalleryFilter,
     pub filter_menu: &'a FilterMenuState,
+    pub sort_menu: &'a SortMenuState,
     pub search_bar: &'a SearchBarState,
     pub active_folder_index: Option<usize>,
     pub ratings: &'a HashMap<PathBuf, ImageRatingMeta>,
@@ -176,6 +202,8 @@ pub struct RenderFrameParams<'a> {
     pub interactive_motion: bool,
     pub status_hint: Option<&'a str>,
     pub suppress_empty_prompt: bool,
+    /// Set while the folder overview covers the canvas and gallery strip.
+    pub overview: Option<OverviewFrame<'a>>,
 }
 
 pub struct D2DRenderer {
@@ -189,6 +217,8 @@ pub struct D2DRenderer {
     evicted_bytes_since_trim: usize,
     thumb_cache: HashMap<PathBuf, CachedThumbEntry>,
     thumb_use_tick: std::cell::Cell<u64>,
+    overview_thumbs: HashMap<PathBuf, OverviewThumb>,
+    overview_thumb_bytes: usize,
     text_res: Option<LazyTextResources>,
     width_px: u32,
     height_px: u32,
@@ -200,6 +230,46 @@ pub(crate) fn is_device_lost_error(err: &Error) -> bool {
     code == D2DERR_RECREATE_TARGET
         || code == DXGI_ERROR_DEVICE_REMOVED
         || code == DXGI_ERROR_DEVICE_RESET
+}
+
+/// Back buffer size to allocate for a window of `size`, or `None` to keep the current buffers.
+/// While `live` resizing, buffers only ever grow, straight to the monitor size, because every
+/// reallocation waits for the GPU. Otherwise they match the window exactly.
+fn plan_back_buffer(
+    current: (u32, u32),
+    size: (u32, u32),
+    live: bool,
+    monitor: impl FnOnce() -> (u32, u32),
+) -> Option<(u32, u32)> {
+    if !live {
+        return (current != size).then_some(size);
+    }
+    if size.0 <= current.0 && size.1 <= current.1 {
+        return None;
+    }
+    let monitor = monitor();
+    Some((
+        size.0.max(current.0).max(monitor.0),
+        size.1.max(current.1).max(monitor.1),
+    ))
+}
+
+fn monitor_size_px(hwnd: HWND) -> (u32, u32) {
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if !GetMonitorInfoW(monitor, &mut mi).as_bool() {
+            return (0, 0);
+        }
+    }
+    let r = mi.rcMonitor;
+    (
+        (r.right - r.left).max(0) as u32,
+        (r.bottom - r.top).max(0) as u32,
+    )
 }
 
 fn rgba(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
@@ -397,6 +467,7 @@ impl DeviceResources {
                 d2d_device,
                 d2d_context,
                 swap_chain: Some(swap_chain),
+                buffer_px: (width_px, height_px),
                 target_bitmap: None,
                 bar_brush,
                 border_brush,
@@ -509,6 +580,8 @@ impl D2DRenderer {
                 evicted_bytes_since_trim: 0,
                 thumb_cache: HashMap::new(),
                 thumb_use_tick: std::cell::Cell::new(0),
+                overview_thumbs: HashMap::new(),
+                overview_thumb_bytes: 0,
                 text_res: None,
                 width_px,
                 height_px,
@@ -525,6 +598,8 @@ impl D2DRenderer {
         self.vram_bytes = 0;
         self.evicted_bytes_since_trim = 0;
         self.thumb_cache.clear();
+        self.overview_thumbs.clear();
+        self.overview_thumb_bytes = 0;
         // Drop the old flip-model IDXGISwapChain1 and D3D/D2D devices BEFORE recreating on `self.hwnd`!
         self.dev.0 = None;
         unsafe {
@@ -538,25 +613,53 @@ impl D2DRenderer {
         Ok(())
     }
 
+    /// Fails with a device-lost error while a lost device has not been recreated yet.
+    fn ensure_device(&self) -> Result<()> {
+        if self.dev.0.is_some() {
+            Ok(())
+        } else {
+            Err(Error::from(DXGI_ERROR_DEVICE_REMOVED))
+        }
+    }
+
     pub fn clear_thumbnails(&mut self) {
         self.thumb_cache.clear();
     }
 
     pub fn set_dpi(&mut self, dpi: f32) {
         self.dpi = dpi.max(96.0);
+        if self.ensure_device().is_err() {
+            return;
+        }
         unsafe {
             self.dev.d2d_context.SetDpi(self.dpi, self.dpi);
         }
     }
 
-    pub fn resize(&mut self, width_px: u32, height_px: u32) -> Result<()> {
+    /// Adapts the surface to a new window size. During a `live` resize the buffers may be larger
+    /// than the window instead of being reallocated for every step: `DXGI_SCALING_NONE` shows them
+    /// unscaled from the top left and clips the rest. (`SetSourceSize` would stretch the picture.)
+    /// Call again with `live` off afterwards to release the excess.
+    pub fn resize(&mut self, width_px: u32, height_px: u32, live: bool) -> Result<()> {
         let w = width_px.max(1);
         let h = height_px.max(1);
-        if w == self.width_px && h == self.height_px {
+        let same_size = w == self.width_px && h == self.height_px;
+        if same_size && (live || !self.has_spare_buffer()) {
             return Ok(());
         }
         self.width_px = w;
         self.height_px = h;
+        self.ensure_device()?;
+        let hwnd = self.hwnd;
+        if let Some((bw, bh)) =
+            plan_back_buffer(self.dev.buffer_px, (w, h), live, || monitor_size_px(hwnd))
+        {
+            unsafe { self.reallocate_buffers(bw, bh)? };
+        }
+        Ok(())
+    }
+
+    unsafe fn reallocate_buffers(&mut self, w: u32, h: u32) -> Result<()> {
         unsafe {
             self.dev.d2d_context.SetTarget(None);
             self.dev.target_bitmap = None;
@@ -569,9 +672,22 @@ impl D2DRenderer {
                     DXGI_SWAP_CHAIN_FLAG(0),
                 )?;
             }
-            self.dev.bind_backbuffer(self.dpi)?;
+            self.dev.buffer_px = (w, h);
+            self.dev.bind_backbuffer(self.dpi)
         }
-        Ok(())
+    }
+
+    /// Whether a live resize left buffers larger than the window.
+    pub fn has_spare_buffer(&self) -> bool {
+        self.dev
+            .0
+            .as_ref()
+            .is_some_and(|d| d.buffer_px != (self.width_px, self.height_px))
+    }
+
+    #[inline]
+    pub fn client_size_px(&self) -> (u32, u32) {
+        (self.width_px, self.height_px)
     }
 
     #[inline]
@@ -618,6 +734,9 @@ impl D2DRenderer {
     /// Releases D2D's internal freed-surface cache and asks DXGI/WDDM to trim deferred GPU
     /// memory backing evicted textures (reclaims 125–250+ MB after scrubbing large CR3s).
     pub fn trim_gpu_memory(&mut self) {
+        if self.ensure_device().is_err() {
+            return;
+        }
         unsafe {
             self.dev.d2d_device.ClearResources(0);
             let _ = self.dev.d2d_context.Flush(None, None);
@@ -643,6 +762,7 @@ impl D2DRenderer {
             self.vram_lru.clear();
             self.vram_bytes = 0;
         }
+        self.clear_overview_thumbnails();
         self.trim_gpu_memory();
     }
 
@@ -655,6 +775,7 @@ impl D2DRenderer {
         bgra: &[u8],
         has_alpha: bool,
     ) -> Result<()> {
+        self.ensure_device()?;
         let Some(row_bytes) = width.checked_mul(4) else {
             return Err(Error::from(E_INVALIDARG));
         };
@@ -717,6 +838,7 @@ impl D2DRenderer {
         bgra: &[u8],
         has_alpha: bool,
     ) -> Result<()> {
+        self.ensure_device()?;
         let bmp = unsafe {
             upload_bgra_to_d2d_bitmap(
                 &self.dev.d3d_device,
@@ -814,7 +936,15 @@ impl D2DRenderer {
             }
             self.vram_lru.retain(|x| x != &k);
         }
+        // Keep drawing the current bitmap, but forget its key so that a fresh decode of the same
+        // file is shown instead of being treated as already on screen.
+        if self.current_key.as_ref().is_some_and(|k| k.path == path) {
+            self.current_key = None;
+        }
         self.thumb_cache.remove(path);
+        if let Some(old) = self.overview_thumbs.remove(path) {
+            self.overview_thumb_bytes -= old.bytes;
+        }
     }
 
     /// Uploads `bgra` into VRAM and inserts into the LRU GPU cache.
@@ -829,6 +959,7 @@ impl D2DRenderer {
         bgra: &[u8],
         activate: bool,
     ) -> Result<bool> {
+        self.ensure_device()?;
         let bytes = (meta.texture_width as usize) * (meta.texture_height as usize) * 4;
         let active_path: Option<PathBuf> = if activate {
             Some(key.path.clone())
@@ -997,6 +1128,7 @@ impl D2DRenderer {
     }
 
     pub fn upload_thumbnail(&mut self, thumb: &DecodedThumbnail) -> Result<()> {
+        self.ensure_device()?;
         let bmp = unsafe {
             upload_bgra_to_d2d_bitmap(
                 &self.dev.d3d_device,
@@ -1034,6 +1166,73 @@ impl D2DRenderer {
             },
         );
         Ok(())
+    }
+
+    /// Whether an overview thumbnail of at least this decode size is loaded.
+    pub fn has_overview_thumbnail(&self, path: &Path, dim: u32) -> bool {
+        self.overview_thumbs.get(path).is_some_and(|t| t.dim >= dim)
+    }
+
+    pub fn upload_overview_thumbnail(&mut self, thumb: &DecodedThumbnail, dim: u32) -> Result<()> {
+        self.ensure_device()?;
+        let bitmap = unsafe {
+            upload_bgra_to_d2d_bitmap(
+                &self.dev.d3d_device,
+                &self.dev.d2d_context,
+                thumb.width,
+                thumb.height,
+                &thumb.bgra,
+                thumb.has_alpha,
+            )?
+        };
+        let tick = self.thumb_use_tick.get().wrapping_add(1);
+        self.thumb_use_tick.set(tick);
+        let bytes = thumb.width as usize * thumb.height as usize * 4;
+        let entry = CachedThumbEntry {
+            bitmap,
+            width: thumb.width,
+            height: thumb.height,
+            has_alpha: thumb.has_alpha,
+            last_used: std::cell::Cell::new(tick),
+        };
+        self.overview_thumb_bytes += bytes;
+        if let Some(old) = self
+            .overview_thumbs
+            .insert(thumb.path.clone(), OverviewThumb { entry, dim, bytes })
+        {
+            self.overview_thumb_bytes -= old.bytes;
+        }
+        if self.overview_thumb_bytes > MAX_OVERVIEW_THUMB_BYTES {
+            // Drop a fifth at once, so that sorting by age is rarely needed.
+            let mut by_age: Vec<(u64, PathBuf)> = self
+                .overview_thumbs
+                .iter()
+                .map(|(p, t)| (t.entry.last_used.get(), p.clone()))
+                .collect();
+            by_age.sort_unstable();
+            for (_, path) in by_age {
+                if self.overview_thumb_bytes <= MAX_OVERVIEW_THUMB_BYTES / 5 * 4 {
+                    break;
+                }
+                if let Some(old) = self.overview_thumbs.remove(&path) {
+                    self.overview_thumb_bytes -= old.bytes;
+                    self.evicted_bytes_since_trim =
+                        self.evicted_bytes_since_trim.saturating_add(old.bytes);
+                }
+            }
+            if self.evicted_bytes_since_trim >= GPU_TRIM_EVICTION_THRESHOLD_BYTES {
+                self.trim_gpu_memory();
+            }
+        }
+        Ok(())
+    }
+
+    /// Frees everything the folder overview loaded.
+    pub fn clear_overview_thumbnails(&mut self) {
+        self.evicted_bytes_since_trim = self
+            .evicted_bytes_since_trim
+            .saturating_add(std::mem::take(&mut self.overview_thumb_bytes));
+        self.overview_thumbs = HashMap::new();
     }
 
     fn ensure_text_resources(&mut self) -> Result<()> {
@@ -1106,6 +1305,9 @@ impl D2DRenderer {
     }
 
     pub fn render(&mut self, p: &RenderFrameParams<'_>) -> Result<RenderOutcome> {
+        if self.ensure_device().is_err() {
+            return Ok(RenderOutcome::DeviceLost);
+        }
         let show_gallery = p.show_gallery;
         let show_toolbar = p.show_toolbar;
         let viewport_px = self.canvas_viewport_px(show_toolbar, show_gallery);
@@ -1117,16 +1319,26 @@ impl D2DRenderer {
         }
         let show_empty_text =
             self.current_image.is_none() && (p.status_hint.is_some() || !p.suppress_empty_prompt);
-        let show_filter_badge = p.gallery_filter.is_active() && !p.filter_menu.open;
+        let show_filter_badge =
+            p.gallery_filter.is_active() && !p.filter_menu.open && p.overview.is_none();
+        let bottom_bar_h = if p.overview.is_some() {
+            OVERVIEW_BAR_HEIGHT_DIP
+        } else if show_gallery {
+            GALLERY_HEIGHT_DIP
+        } else {
+            0.0
+        };
         if show_empty_text
             || show_gallery
             || show_filter_badge
             || p.filter_menu.open
+            || p.sort_menu.open
             || p.search_bar.open
             || p.info_hud_visible
             || p.toast_message.is_some()
             || p.tooltip.is_some()
             || p.settings.open
+            || p.overview.is_some()
         {
             let _ = self.ensure_text_resources();
         }
@@ -1234,6 +1446,16 @@ impl D2DRenderer {
                 );
             }
 
+            if let Some(view) = &p.overview {
+                self.draw_overview(
+                    view,
+                    p.gallery_items,
+                    p.ratings,
+                    p.config,
+                    p.gallery_filter.is_active() || !p.search_bar.query.trim().is_empty(),
+                );
+            }
+
             if show_toolbar {
                 self.draw_toolbar(
                     client_w_dip,
@@ -1260,7 +1482,7 @@ impl D2DRenderer {
                 self.draw_search_bar(
                     client_w_dip,
                     client_h_dip,
-                    show_gallery,
+                    bottom_bar_h,
                     p.search_bar,
                     p.gallery_items.len(),
                     p.gallery_total_count,
@@ -1283,7 +1505,7 @@ impl D2DRenderer {
                 self.draw_filter_badge(
                     client_w_dip,
                     client_h_dip,
-                    show_gallery,
+                    bottom_bar_h,
                     p.search_bar.open,
                     &badge,
                 );
@@ -1309,7 +1531,7 @@ impl D2DRenderer {
             }
 
             if let Some(toast) = p.toast_message {
-                self.draw_toast(client_w_dip, client_h_dip, show_gallery, p.search_bar.open, toast);
+                self.draw_toast(client_w_dip, client_h_dip, bottom_bar_h, p.search_bar.open, toast);
             }
 
             if p.filter_menu.open {
@@ -1324,6 +1546,10 @@ impl D2DRenderer {
                     p.gallery_items.len(),
                     p.gallery_total_count,
                 );
+            }
+
+            if p.sort_menu.open {
+                self.draw_sort_menu(client_w_dip, client_h_dip, show_toolbar, p.toolbar, p.sort_menu, p.config);
             }
 
             if p.settings.open {
@@ -1500,138 +1726,21 @@ impl D2DRenderer {
                 let Some(path) = items.get(card.index) else {
                     continue;
                 };
-                let rating_meta = ratings.get(path).copied().unwrap_or_default();
-                let is_active = active_index == Some(card.index);
-                let is_hovered = gallery.hovered_index == Some(card.index);
-                let rr = to_rounded(card.card_rect, 6.0);
-
-                if is_active {
-                    ctx.FillRoundedRectangle(&rr, &self.dev.accent_fill_brush);
-                    ctx.DrawRoundedRectangle(&rr, &self.dev.accent_border_brush, 1.25, None);
+                let highlight = if active_index == Some(card.index) {
+                    CardHighlight::Accent
                 } else {
-                    if is_hovered {
-                        ctx.FillRoundedRectangle(&rr, &self.dev.hover_brush);
-                    }
-                    if config.gallery_accepted_border && rating_meta.pick_label == PICK_ACCEPTED {
-                        ctx.DrawRoundedRectangle(&rr, &self.dev.pick_green_brush, 1.0, None);
-                    }
-                }
-
-                // Expand thumbnail into label area cleanly when gallery filenames are hidden.
-                let thumb_rect = if config.gallery_filenames {
-                    card.thumb_rect
-                } else {
-                    DipRect {
-                        bottom: card.label_rect.bottom,
-                        ..card.thumb_rect
-                    }
+                    CardHighlight::None
                 };
-
-                // Thumbnail box backdrop
-                let thumb_rr = to_rounded(thumb_rect, 3.0);
-                ctx.FillRoundedRectangle(&thumb_rr, &self.dev.pill_bg_brush);
-
-                if let Some(entry) = self.thumb_cache.get(path) {
-                    let tick = self.thumb_use_tick.get().wrapping_add(1);
-                    self.thumb_use_tick.set(tick);
-                    entry.last_used.set(tick);
-                    let (dst, src) = if config.gallery_thumbnail_fill {
-                        let (sl, st, sr, sb) =
-                            fill_src_rect_for_bounds(thumb_rect, entry.width, entry.height);
-                        (
-                            thumb_rect,
-                            D2D_RECT_F {
-                                left: sl,
-                                top: st,
-                                right: sr,
-                                bottom: sb,
-                            },
-                        )
-                    } else {
-                        (
-                            fit_rect_inside(thumb_rect, entry.width, entry.height),
-                            D2D_RECT_F {
-                                left: 0.0,
-                                top: 0.0,
-                                right: entry.width as f32,
-                                bottom: entry.height as f32,
-                            },
-                        )
-                    };
-                    let opacity =
-                        if config.gallery_rejected_dim && rating_meta.pick_label == PICK_REJECTED {
-                            0.46
-                        } else {
-                            1.0
-                        };
-                    ctx.DrawBitmap(
-                        &entry.bitmap,
-                        Some(&to_d2d_rect(dst)),
-                        opacity,
-                        D2D1_INTERPOLATION_MODE_LINEAR,
-                        Some(&src),
-                        None,
-                    );
-                }
-
-                // Culling badges: emerald/red Pick/Reject dot (top-right) and gold ★N pill (bottom-left)
-                if config.gallery_flag_dots
-                    && (rating_meta.pick_label == PICK_ACCEPTED
-                        || rating_meta.pick_label == PICK_REJECTED)
-                {
-                    let dot_brush = if rating_meta.pick_label == PICK_ACCEPTED {
-                        &self.dev.pick_green_brush
-                    } else {
-                        &self.dev.reject_red_brush
-                    };
-                    let dot = D2D1_ELLIPSE {
-                        point: D2D_POINT_2F {
-                            x: thumb_rect.right - 6.0,
-                            y: thumb_rect.top + 6.0,
-                        },
-                        radiusX: 3.5,
-                        radiusY: 3.5,
-                    };
-                    ctx.FillEllipse(&dot, dot_brush);
-                }
-                if config.gallery_star_badges
-                    && rating_meta.rating > 0
-                    && let Some(tr) = &self.text_res
-                {
-                    let pill = DipRect::new(
-                        thumb_rect.left + 2.0,
-                        thumb_rect.bottom - 14.0,
-                        24.0,
-                        12.5,
-                    );
-                    let pill_rr = to_rounded(pill, 3.0);
-                    ctx.FillRoundedRectangle(&pill_rr, &self.dev.badge_bg_brush);
-                    let star_txt = format!("★{}", rating_meta.rating.min(5));
-                    draw_text(
-                        ctx,
-                        &star_txt,
-                        &tr.small_center,
-                        pill,
-                        &self.dev.star_gold_brush,
-                        true,
-                    );
-                }
-
-                if config.gallery_filenames
-                    && let Some(tr) = &self.text_res
-                {
-                    let name = path
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_default();
-                    let truncated = truncate_middle(&name, 11);
-                    let brush = if is_active {
-                        &self.dev.text_brush
-                    } else {
-                        &self.dev.text_muted_brush
-                    };
-                    draw_text(ctx, &truncated, &tr.small_center, card.label_rect, brush, true);
-                }
+                self.draw_card(
+                    &card,
+                    path,
+                    self.thumb_cache.get(path),
+                    ratings.get(path).copied().unwrap_or_default(),
+                    highlight,
+                    gallery.hovered_index == Some(card.index),
+                    11,
+                    config,
+                );
             }
 
             // Gallery scrollbar indicator when items overflow width
@@ -1653,11 +1762,286 @@ impl D2DRenderer {
         }
     }
 
+    /// One thumbnail card, shared by the gallery strip and the folder overview.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_card(
+        &self,
+        card: &GalleryItemLayout,
+        path: &Path,
+        entry: Option<&CachedThumbEntry>,
+        rating_meta: ImageRatingMeta,
+        highlight: CardHighlight,
+        is_hovered: bool,
+        name_chars: usize,
+        config: &AppConfig,
+    ) {
+        let ctx = &self.dev.d2d_context;
+        unsafe {
+            let rr = to_rounded(card.card_rect, 6.0);
+
+            let is_active = highlight == CardHighlight::Accent;
+            if is_active {
+                ctx.FillRoundedRectangle(&rr, &self.dev.accent_fill_brush);
+                ctx.DrawRoundedRectangle(&rr, &self.dev.accent_border_brush, 1.25, None);
+            } else {
+                if is_hovered {
+                    ctx.FillRoundedRectangle(&rr, &self.dev.hover_brush);
+                }
+                if config.gallery_accepted_border && rating_meta.pick_label == PICK_ACCEPTED {
+                    ctx.DrawRoundedRectangle(&rr, &self.dev.pick_green_brush, 1.0, None);
+                }
+                if highlight == CardHighlight::Cursor {
+                    ctx.DrawRoundedRectangle(&rr, &self.dev.text_muted_brush, 1.25, None);
+                }
+            }
+
+            // Expand thumbnail into label area cleanly when gallery filenames are hidden.
+            let thumb_rect = if config.gallery_filenames {
+                card.thumb_rect
+            } else {
+                DipRect {
+                    bottom: card.label_rect.bottom,
+                    ..card.thumb_rect
+                }
+            };
+
+            // Thumbnail box backdrop
+            let thumb_rr = to_rounded(thumb_rect, 3.0);
+            ctx.FillRoundedRectangle(&thumb_rr, &self.dev.pill_bg_brush);
+
+            if let Some(entry) = entry {
+                let tick = self.thumb_use_tick.get().wrapping_add(1);
+                self.thumb_use_tick.set(tick);
+                entry.last_used.set(tick);
+                let (dst, src) = if config.gallery_thumbnail_fill {
+                    let (sl, st, sr, sb) =
+                        fill_src_rect_for_bounds(thumb_rect, entry.width, entry.height);
+                    (
+                        thumb_rect,
+                        D2D_RECT_F {
+                            left: sl,
+                            top: st,
+                            right: sr,
+                            bottom: sb,
+                        },
+                    )
+                } else {
+                    (
+                        fit_rect_inside(thumb_rect, entry.width, entry.height),
+                        D2D_RECT_F {
+                            left: 0.0,
+                            top: 0.0,
+                            right: entry.width as f32,
+                            bottom: entry.height as f32,
+                        },
+                    )
+                };
+                let opacity =
+                    if config.gallery_rejected_dim && rating_meta.pick_label == PICK_REJECTED {
+                        0.46
+                    } else {
+                        1.0
+                    };
+                ctx.DrawBitmap(
+                    &entry.bitmap,
+                    Some(&to_d2d_rect(dst)),
+                    opacity,
+                    D2D1_INTERPOLATION_MODE_LINEAR,
+                    Some(&src),
+                    None,
+                );
+            }
+
+            // Culling badges: emerald/red Pick/Reject dot (top-right) and gold ★N pill (bottom-left)
+            if config.gallery_flag_dots
+                && (rating_meta.pick_label == PICK_ACCEPTED
+                    || rating_meta.pick_label == PICK_REJECTED)
+            {
+                let dot_brush = if rating_meta.pick_label == PICK_ACCEPTED {
+                    &self.dev.pick_green_brush
+                } else {
+                    &self.dev.reject_red_brush
+                };
+                let dot = D2D1_ELLIPSE {
+                    point: D2D_POINT_2F {
+                        x: thumb_rect.right - 6.0,
+                        y: thumb_rect.top + 6.0,
+                    },
+                    radiusX: 3.5,
+                    radiusY: 3.5,
+                };
+                ctx.FillEllipse(&dot, dot_brush);
+            }
+            if config.gallery_star_badges
+                && rating_meta.rating > 0
+                && let Some(tr) = &self.text_res
+            {
+                let pill = DipRect::new(
+                    thumb_rect.left + 2.0,
+                    thumb_rect.bottom - 14.0,
+                    24.0,
+                    12.5,
+                );
+                let pill_rr = to_rounded(pill, 3.0);
+                ctx.FillRoundedRectangle(&pill_rr, &self.dev.badge_bg_brush);
+                let star_txt = format!("★{}", rating_meta.rating.min(5));
+                draw_text(
+                    ctx,
+                    &star_txt,
+                    &tr.small_center,
+                    pill,
+                    &self.dev.star_gold_brush,
+                    true,
+                );
+            }
+
+            if config.gallery_filenames
+                && let Some(tr) = &self.text_res
+            {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let truncated = truncate_middle(&name, name_chars);
+                let brush = if is_active {
+                    &self.dev.text_brush
+                } else {
+                    &self.dev.text_muted_brush
+                };
+                draw_text(ctx, &truncated, &tr.small_center, card.label_rect, brush, true);
+            }
+        }
+    }
+
+    unsafe fn draw_overview(
+        &self,
+        view: &OverviewFrame<'_>,
+        items: &[PathBuf],
+        ratings: &HashMap<PathBuf, ImageRatingMeta>,
+        config: &AppConfig,
+        filtered_or_searched: bool,
+    ) {
+        let Some(tr) = &self.text_res else {
+            return;
+        };
+        let ctx = &self.dev.d2d_context;
+        let OverviewFrame { state, grid, bar, status } = view;
+        unsafe {
+            ctx.PushAxisAlignedClip(&to_d2d_rect(grid.area), D2D1_ANTIALIAS_MODE_ALIASED);
+            if items.is_empty() {
+                let msg = if filtered_or_searched {
+                    "No images match current filter or search"
+                } else {
+                    "No images in this folder"
+                };
+                draw_text(ctx, msg, &tr.empty_format, grid.area, &self.dev.text_muted_brush, true);
+            }
+            let name_chars = ((grid.card_w - 8.0) / 6.0) as usize;
+            for index in grid.visible_range(state.scroll_y_dip) {
+                let Some(path) = items.get(index) else {
+                    break;
+                };
+                let card = grid.card(index, state.scroll_y_dip);
+                let selected = state.is_selected(path);
+                let hover = match state.hovered {
+                    Some(OverviewHit::Card { index: h, on_check }) if h == index => Some(on_check),
+                    _ => None,
+                };
+                let highlight = if selected {
+                    CardHighlight::Accent
+                } else if state.cursor() == Some(index) {
+                    CardHighlight::Cursor
+                } else {
+                    CardHighlight::None
+                };
+                // The strip's small thumbnail stands in until the sharp one is ready.
+                let entry = self
+                    .overview_thumbs
+                    .get(path)
+                    .map(|t| &t.entry)
+                    .or_else(|| self.thumb_cache.get(path));
+                self.draw_card(
+                    &card,
+                    path,
+                    entry,
+                    ratings.get(path).copied().unwrap_or_default(),
+                    highlight,
+                    hover.is_some(),
+                    name_chars,
+                    config,
+                );
+                if selected || hover.is_some() {
+                    self.draw_check(check_rect(card.card_rect), selected, hover == Some(true));
+                }
+            }
+            if let Some((track, thumb)) = grid.scrollbar_rects(state.scroll_y_dip) {
+                ctx.FillRoundedRectangle(&to_rounded(track, 2.5), &self.dev.border_brush);
+                let active =
+                    state.scrollbar_grab.is_some() || state.hovered == Some(OverviewHit::Scrollbar);
+                let brush = if active {
+                    &self.dev.accent_border_brush
+                } else {
+                    &self.dev.text_muted_brush
+                };
+                ctx.FillRoundedRectangle(&to_rounded(thumb, 2.5), brush);
+            }
+            ctx.PopAxisAlignedClip();
+
+            ctx.FillRectangle(&to_d2d_rect(bar.bar_rect), &self.dev.bar_brush);
+            let top = bar.bar_rect.top + 0.5;
+            ctx.DrawLine(
+                D2D_POINT_2F { x: 0.0, y: top },
+                D2D_POINT_2F { x: bar.bar_rect.right, y: top },
+                &self.dev.border_brush,
+                1.0,
+                None,
+            );
+            let status_brush = if state.selected_count() > 0 {
+                &self.dev.text_brush
+            } else {
+                &self.dev.text_muted_brush
+            };
+            draw_text(ctx, status, &tr.ui_left, bar.status_rect, status_brush, true);
+            for b in &bar.buttons {
+                let rr = to_rounded(b.rect, 5.0);
+                let hovered = state.hovered == Some(OverviewHit::Button(b.button));
+                let fill = if hovered { &self.dev.hover_brush } else { &self.dev.pill_bg_brush };
+                if b.enabled {
+                    ctx.FillRoundedRectangle(&rr, fill);
+                }
+                ctx.DrawRoundedRectangle(&rr, &self.dev.border_brush, 1.0, None);
+                let brush = if b.enabled { &self.dev.text_brush } else { &self.dev.icon_dim_brush };
+                draw_text(ctx, b.label, &tr.ui_center, b.rect, brush, true);
+            }
+        }
+    }
+
+    unsafe fn draw_check(&self, rect: DipRect, checked: bool, hovered: bool) {
+        let ctx = &self.dev.d2d_context;
+        let (cx, cy) = ((rect.left + rect.right) * 0.5, (rect.top + rect.bottom) * 0.5);
+        let circle = D2D1_ELLIPSE {
+            point: D2D_POINT_2F { x: cx, y: cy },
+            radiusX: rect.width() * 0.45,
+            radiusY: rect.height() * 0.45,
+        };
+        unsafe {
+            let fill = if checked { &self.dev.accent_border_brush } else { &self.dev.badge_bg_brush };
+            ctx.FillEllipse(&circle, fill);
+            let edge = if hovered { &self.dev.text_brush } else { &self.dev.text_muted_brush };
+            ctx.DrawEllipse(&circle, edge, 1.25, None);
+            if checked {
+                let pt = |dx: f32, dy: f32| D2D_POINT_2F { x: cx + dx, y: cy + dy };
+                ctx.DrawLine(pt(-4.0, 0.2), pt(-1.2, 3.2), &self.dev.text_brush, 1.7, None);
+                ctx.DrawLine(pt(-1.2, 3.2), pt(4.2, -3.2), &self.dev.text_brush, 1.7, None);
+            }
+        }
+    }
+
     unsafe fn draw_filter_badge(
         &self,
         client_w_dip: f32,
         client_h_dip: f32,
-        show_gallery: bool,
+        bottom_bar_h: f32,
         search_open: bool,
         text: &str,
     ) {
@@ -1672,8 +2056,8 @@ impl D2DRenderer {
         } else {
             0.0
         };
-        let bottom = if show_gallery {
-            client_h_dip - GALLERY_HEIGHT_DIP - 8.0 - search_extra
+        let bottom = if bottom_bar_h > 0.0 {
+            client_h_dip - bottom_bar_h - 8.0 - search_extra
         } else {
             client_h_dip - 12.0 - search_extra
         };
@@ -1697,7 +2081,7 @@ impl D2DRenderer {
         &self,
         client_w_dip: f32,
         client_h_dip: f32,
-        show_gallery: bool,
+        bottom_bar_h: f32,
         search: &SearchBarState,
         matched_count: usize,
         total_count: usize,
@@ -1706,7 +2090,7 @@ impl D2DRenderer {
             return;
         };
         let ctx = &self.dev.d2d_context;
-        let layout = compute_search_bar_layout(client_w_dip, client_h_dip, show_gallery);
+        let layout = compute_search_bar_layout(client_w_dip, client_h_dip, bottom_bar_h);
         let rr = to_rounded(layout.bar_rect, 8.0);
         unsafe {
             ctx.FillRoundedRectangle(&rr, &self.dev.modal_card_brush);
@@ -2072,6 +2456,104 @@ impl D2DRenderer {
         }
     }
 
+    unsafe fn draw_sort_menu(
+        &self,
+        client_w_dip: f32,
+        client_h_dip: f32,
+        show_toolbar: bool,
+        toolbar: &ToolbarLayout,
+        menu_state: &SortMenuState,
+        config: &AppConfig,
+    ) {
+        let Some(tr) = &self.text_res else {
+            return;
+        };
+        let ctx = &self.dev.d2d_context;
+        let order = config.sort_order();
+        let layout = compute_sort_menu_layout(toolbar, client_w_dip, client_h_dip, show_toolbar);
+        let card = layout.card_rect;
+        unsafe {
+            let card_rr = to_rounded(card, 8.0);
+            ctx.FillRoundedRectangle(&card_rr, &self.dev.modal_card_brush);
+            ctx.DrawRoundedRectangle(&card_rr, &self.dev.border_brush, 1.0, None);
+            draw_text(
+                ctx,
+                "Sort Gallery",
+                &tr.ui_bold_left,
+                layout.header_rect,
+                &self.dev.text_brush,
+                true,
+            );
+            for (title, y) in [
+                ("SORT BY", layout.key_header_y),
+                ("ORDER", layout.direction_header_y),
+            ] {
+                draw_text(
+                    ctx,
+                    title,
+                    &tr.small_left,
+                    DipRect::new(card.left + 12.0, y, card.width() - 24.0, 14.0),
+                    &self.dev.text_muted_brush,
+                    true,
+                );
+            }
+
+            // Radio rows
+            for &(rect, hit) in &layout.hits {
+                let selected = hit.is_selected(order);
+                if menu_state.hovered_hit == Some(hit) {
+                    ctx.FillRoundedRectangle(&to_rounded(rect, 4.0), &self.dev.hover_brush);
+                }
+                let center = D2D_POINT_2F {
+                    x: rect.left + 13.0,
+                    y: (rect.top + rect.bottom) * 0.5,
+                };
+                let circle = |radius: f32| D2D1_ELLIPSE {
+                    point: center,
+                    radiusX: radius,
+                    radiusY: radius,
+                };
+                if selected {
+                    ctx.FillEllipse(&circle(7.0), &self.dev.accent_fill_brush);
+                    ctx.DrawEllipse(&circle(7.0), &self.dev.accent_border_brush, 1.0, None);
+                    ctx.FillEllipse(&circle(3.0), &self.dev.text_brush);
+                } else {
+                    ctx.FillEllipse(&circle(7.0), &self.dev.pill_bg_brush);
+                    ctx.DrawEllipse(&circle(7.0), &self.dev.border_brush, 1.0, None);
+                }
+                draw_text(
+                    ctx,
+                    hit.label(order),
+                    &tr.small_left,
+                    DipRect::new(rect.left + 28.0, rect.top, rect.width() - 32.0, rect.height()),
+                    if selected {
+                        &self.dev.text_brush
+                    } else {
+                        &self.dev.text_muted_brush
+                    },
+                    true,
+                );
+            }
+
+            let div_y = layout.footer_rect.top - 4.0;
+            ctx.DrawLine(
+                D2D_POINT_2F { x: card.left + 10.0, y: div_y },
+                D2D_POINT_2F { x: card.right - 10.0, y: div_y },
+                &self.dev.border_brush,
+                0.75,
+                None,
+            );
+            draw_text(
+                ctx,
+                &sort_menu_footer(config),
+                &tr.small_left,
+                layout.footer_rect,
+                &self.dev.text_muted_brush,
+                true,
+            );
+        }
+    }
+
     unsafe fn draw_info_hud(
         &self,
         top_offset_dip: f32,
@@ -2200,7 +2682,7 @@ impl D2DRenderer {
         &self,
         client_w_dip: f32,
         client_h_dip: f32,
-        show_gallery: bool,
+        bottom_bar_h: f32,
         search_open: bool,
         message: &str,
     ) {
@@ -2216,8 +2698,8 @@ impl D2DRenderer {
         } else {
             0.0
         };
-        let bottom_margin = if show_gallery {
-            GALLERY_HEIGHT_DIP + 16.0 + search_extra
+        let bottom_margin = if bottom_bar_h > 0.0 {
+            bottom_bar_h + 16.0 + search_extra
         } else {
             20.0 + search_extra
         };
@@ -3048,6 +3530,31 @@ unsafe fn draw_toolbar_icon(
                 ctx.DrawLine(pt(cx + 1.8, cy + 0.5), pt(cx + 1.8, cy + 4.2), brush, stroke, None);
                 ctx.DrawLine(pt(cx - 1.8, cy + 5.5), pt(cx + 1.8, cy + 4.2), brush, stroke, None);
             }
+            ToolbarIcon::Sort => {
+                // Down arrow beside lines of growing length
+                ctx.DrawLine(pt(cx - 4.0, cy - 5.5), pt(cx - 4.0, cy + 5.5), brush, stroke, None);
+                ctx.DrawLine(pt(cx - 6.5, cy + 3.0), pt(cx - 4.0, cy + 5.5), brush, stroke, None);
+                ctx.DrawLine(pt(cx - 1.5, cy + 3.0), pt(cx - 4.0, cy + 5.5), brush, stroke, None);
+                for (dy, len) in [(-4.5_f32, 3.0_f32), (0.0, 4.75), (4.5, 6.5)] {
+                    ctx.DrawLine(pt(cx + 0.5, cy + dy), pt(cx + 0.5 + len, cy + dy), brush, stroke, None);
+                }
+            }
+            ToolbarIcon::Overview => {
+                // 3x3 grid of cards
+                for dy in [-5.0_f32, 0.0, 5.0] {
+                    for dx in [-5.0_f32, 0.0, 5.0] {
+                        ctx.FillRectangle(
+                            &D2D_RECT_F {
+                                left: cx + dx - 1.7,
+                                top: cy + dy - 1.7,
+                                right: cx + dx + 1.7,
+                                bottom: cy + dy + 1.7,
+                            },
+                            brush,
+                        );
+                    }
+                }
+            }
             ToolbarIcon::Reveal => {
                 // Box with external top-right arrow
                 ctx.DrawLine(pt(cx - 5.5, cy - 4.0), pt(cx - 5.5, cy + 5.5), brush, stroke, None);
@@ -3112,6 +3619,76 @@ pub fn build_canvas_matrix(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_resize_reallocates_at_most_once_then_fits_exactly() {
+        let monitor = || (1920, 1200);
+        let mut buffer = (1000, 700);
+        let mut reallocations = 0;
+        for step in 0..400_u32 {
+            let size = (900 + step * 2, 600 + step);
+            if let Some(b) = plan_back_buffer(buffer, size, true, monitor) {
+                buffer = b;
+                reallocations += 1;
+            }
+            assert!(buffer.0 >= size.0 && buffer.1 >= size.1);
+        }
+        assert_eq!(reallocations, 1);
+        assert_eq!(plan_back_buffer(buffer, (800, 600), true, monitor), None);
+        // Windows may span monitors.
+        assert_eq!(
+            plan_back_buffer(buffer, (3000, 600), true, monitor),
+            Some((3000, 1200))
+        );
+        assert_eq!(
+            plan_back_buffer(buffer, (800, 600), false, monitor),
+            Some((800, 600))
+        );
+        assert_eq!(plan_back_buffer((800, 600), (800, 600), false, monitor), None);
+    }
+
+    #[test]
+    fn live_resize_keeps_buffers_until_it_ends() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP,
+        };
+        unsafe {
+            // Never shown.
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!("imgview-test"),
+                WS_POPUP,
+                0,
+                0,
+                400,
+                300,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let mut r = D2DRenderer::new(hwnd, 96.0).unwrap();
+            let buffer = |r: &D2DRenderer| {
+                let desc = r.dev.swap_chain.as_ref().unwrap().GetDesc1().unwrap();
+                (desc.Width, desc.Height)
+            };
+            assert_eq!(buffer(&r), (400, 300));
+            r.resize(500, 320, true).unwrap();
+            let grown = buffer(&r);
+            assert!(grown.0 >= 500 && grown.1 >= 320);
+            r.resize(350, 280, true).unwrap();
+            assert_eq!(buffer(&r), grown);
+            assert_eq!(r.client_size_px(), (350, 280));
+            assert!(r.has_spare_buffer());
+            r.resize(350, 280, false).unwrap();
+            assert_eq!(buffer(&r), (350, 280));
+            assert!(!r.has_spare_buffer());
+            drop(r);
+            DestroyWindow(hwnd).unwrap();
+        }
+    }
 
     #[test]
     fn headless_d2d_uploads_and_renders_rotated_flipped_image() {
@@ -3247,8 +3824,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn headless_ui_renders_filter_dropdown_and_search_bar() {
+    /// Renderer drawing into an offscreen bitmap instead of a window.
+    fn headless_renderer(w_px: u32, h_px: u32, dpi: f32) -> (D2DRenderer, ID2D1Bitmap1) {
         unsafe {
             let d3d_device = create_d3d11_device().expect("D3D11 device");
             let dxgi_device: IDXGIDevice = d3d_device.cast().unwrap();
@@ -3259,7 +3836,6 @@ mod tests {
             let d2d_context = d2d_device
                 .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
                 .unwrap();
-            let (w_px, h_px, dpi) = (1280u32, 800u32, 96.0_f32);
             d2d_context.SetDpi(dpi, dpi);
 
             let target_props = D2D1_BITMAP_PROPERTIES1 {
@@ -3305,11 +3881,12 @@ mod tests {
                 d2d_device,
                 d2d_context,
                 swap_chain: None,
+                buffer_px: (0, 0),
                 target_bitmap: Some(target.clone()),
                 checker_brush: None,
             };
 
-            let mut renderer = D2DRenderer {
+            let renderer = D2DRenderer {
                 hwnd: HWND(std::ptr::null_mut()),
                 dev: DevSlot(Some(dev)),
                 current_key: None,
@@ -3320,98 +3897,229 @@ mod tests {
                 evicted_bytes_since_trim: 0,
                 thumb_cache: HashMap::new(),
                 thumb_use_tick: std::cell::Cell::new(0),
+                overview_thumbs: HashMap::new(),
+                overview_thumb_bytes: 0,
                 text_res: None,
                 width_px: w_px,
                 height_px: h_px,
                 dpi,
             };
+            (renderer, target)
+        }
+    }
 
-            let mut img_bgra = vec![0u8; 640 * 400 * 4];
-            for y in 0..400usize {
-                for x in 0..640usize {
-                    let o = (y * 640 + x) * 4;
-                    img_bgra[o] = ((x * 200) / 640 + 30) as u8;
-                    img_bgra[o + 1] = ((y * 180) / 400 + 40) as u8;
-                    img_bgra[o + 2] = 90;
-                    img_bgra[o + 3] = 255;
-                }
-            }
-            let _ = renderer.upload_progressive_frame(640, 400, &img_bgra, false);
-
-            let items = vec![
-                PathBuf::from("1L3A0076.CR3"),
-                PathBuf::from("1L3A0550.CR3"),
-                PathBuf::from("DSC00910.ARW"),
-                PathBuf::from("DSC05828.JPG"),
-            ];
-            for (idx, p) in items.iter().enumerate() {
-                let mut tbgra = vec![0u8; 80 * 56 * 4];
-                for px in tbgra.chunks_exact_mut(4) {
-                    px[0] = (60 + idx * 45) as u8;
-                    px[1] = (100 + idx * 25) as u8;
-                    px[2] = (160 - idx * 20) as u8;
-                    px[3] = 255;
-                }
-                let _ = renderer.upload_thumbnail(&DecodedThumbnail {
-                    path: p.clone(),
-                    width: 80,
-                    height: 56,
-                    bgra: tbgra,
-                    has_alpha: false,
-                });
-            }
-
-            let mut ratings = HashMap::new();
-            ratings.insert(items[0].clone(), ImageRatingMeta { rating: 5, pick_label: PICK_ACCEPTED });
-            ratings.insert(items[1].clone(), ImageRatingMeta { rating: 4, pick_label: PICK_ACCEPTED });
-            ratings.insert(items[2].clone(), ImageRatingMeta { rating: 0, pick_label: PICK_REJECTED });
-
-            let mut filter = GalleryFilter::default();
-            filter.toggle(FilterOption::Accepted);
-            filter.toggle(FilterOption::Star4);
-            filter.toggle(FilterOption::Star5);
-            filter.toggle(FilterOption::RawFiles);
-
-            let filter_menu = FilterMenuState {
-                open: true,
-                hovered_hit: Some(FilterMenuHit::Toggle(FilterOption::JpegFiles)),
+    fn save_png(renderer: &D2DRenderer, target: &ID2D1Bitmap1, out_path: &str) {
+        let (w_px, h_px, dpi) = (renderer.width_px, renderer.height_px, renderer.dpi);
+        if let Some(parent) = Path::new(out_path).parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        unsafe {
+            let staging_props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: dpi,
+                dpiY: dpi,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                colorContext: std::mem::ManuallyDrop::new(None),
             };
-            let mut search_bar = SearchBarState::default();
-            search_bar.open_and_focus();
-            search_bar.insert_str("1L3A \".cr3\"");
+            let staging = renderer
+                .dev
+                .d2d_context
+                .CreateBitmap(D2D_SIZE_U { width: w_px, height: h_px }, None, 0, &staging_props)
+                .unwrap();
+            staging.CopyFromBitmap(None, target, None).unwrap();
+            let mapped = staging.Map(D2D1_MAP_OPTIONS_READ).unwrap();
+            let mut rgba_out = vec![0u8; (w_px as usize) * (h_px as usize) * 4];
+            for y in 0..(h_px as usize) {
+                let src_row = std::slice::from_raw_parts(
+                    mapped.bits.add(y * mapped.pitch as usize),
+                    (w_px as usize) * 4,
+                );
+                let dst_row = &mut rgba_out[y * (w_px as usize) * 4..(y + 1) * (w_px as usize) * 4];
+                for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                    d[0] = s[2];
+                    d[1] = s[1];
+                    d[2] = s[0];
+                    d[3] = 255;
+                }
+            }
+            staging.Unmap().unwrap();
+            let img = image::RgbaImage::from_raw(w_px, h_px, rgba_out).unwrap();
+            img.save(out_path).expect("save UI snapshot png");
+        }
+    }
 
-            let cfg = AppConfig::default();
-            let toolbar = crate::core::ui::compute_toolbar_layout(
-                1280.0, true, true, true, false, true, true, false, true, true,
-            );
-            let mut cam = CanvasCamera::default();
-            let vp = renderer.canvas_viewport_px(true, true);
-            cam.fit_to_viewport(640, 400, vp);
-            let gallery_state = GalleryState::default();
-            let settings = SettingsState::default();
+    #[test]
+    fn headless_ui_renders_filter_dropdown_and_search_bar() {
+        let (mut renderer, target) = headless_renderer(1280, 800, 96.0);
 
-            let outcome = renderer
+        let mut img_bgra = vec![0u8; 640 * 400 * 4];
+        for y in 0..400usize {
+            for x in 0..640usize {
+                let o = (y * 640 + x) * 4;
+                img_bgra[o] = ((x * 200) / 640 + 30) as u8;
+                img_bgra[o + 1] = ((y * 180) / 400 + 40) as u8;
+                img_bgra[o + 2] = 90;
+                img_bgra[o + 3] = 255;
+            }
+        }
+        let _ = renderer.upload_progressive_frame(640, 400, &img_bgra, false);
+
+        let items = vec![
+            PathBuf::from("1L3A0076.CR3"),
+            PathBuf::from("1L3A0550.CR3"),
+            PathBuf::from("DSC00910.ARW"),
+            PathBuf::from("DSC05828.JPG"),
+        ];
+        for (idx, p) in items.iter().enumerate() {
+            let mut tbgra = vec![0u8; 80 * 56 * 4];
+            for px in tbgra.chunks_exact_mut(4) {
+                px[0] = (60 + idx * 45) as u8;
+                px[1] = (100 + idx * 25) as u8;
+                px[2] = (160 - idx * 20) as u8;
+                px[3] = 255;
+            }
+            let _ = renderer.upload_thumbnail(&DecodedThumbnail {
+                path: p.clone(),
+                width: 80,
+                height: 56,
+                bgra: tbgra,
+                has_alpha: false,
+            });
+        }
+
+        let mut ratings = HashMap::new();
+        ratings.insert(items[0].clone(), ImageRatingMeta { rating: 5, pick_label: PICK_ACCEPTED });
+        ratings.insert(items[1].clone(), ImageRatingMeta { rating: 4, pick_label: PICK_ACCEPTED });
+        ratings.insert(items[2].clone(), ImageRatingMeta { rating: 0, pick_label: PICK_REJECTED });
+
+        let mut filter = GalleryFilter::default();
+        filter.toggle(FilterOption::Accepted);
+        filter.toggle(FilterOption::Star4);
+        filter.toggle(FilterOption::Star5);
+        filter.toggle(FilterOption::RawFiles);
+
+        let filter_menu = FilterMenuState {
+            open: true,
+            hovered_hit: Some(FilterMenuHit::Toggle(FilterOption::JpegFiles)),
+        };
+        let mut search_bar = SearchBarState::default();
+        search_bar.open_and_focus();
+        search_bar.insert_str("1L3A \".cr3\"");
+
+        let cfg = AppConfig::default();
+        let toolbar = crate::core::ui::compute_toolbar_layout(
+            1280.0, true, true, true, false, true, true, false, true, true, false,
+        );
+        let mut cam = CanvasCamera::default();
+        let vp = renderer.canvas_viewport_px(true, true);
+        cam.fit_to_viewport(640, 400, vp);
+        let gallery_state = GalleryState::default();
+        let settings = SettingsState::default();
+
+        let outcome = renderer
+            .render(&RenderFrameParams {
+                camera: &cam,
+                transform: ViewTransform::IDENTITY,
+                img_tex_size: Some((640, 400)),
+                img_has_alpha: false,
+                config: &cfg,
+                show_toolbar: true,
+                show_gallery: true,
+                toolbar: &toolbar,
+                hovered_toolbar: Some(ToolbarIcon::Filter),
+                gallery_items: &items[0..2],
+                gallery_total_count: 9,
+                gallery_filter: &filter,
+                filter_menu: &filter_menu,
+                sort_menu: &SortMenuState::default(),
+                search_bar: &search_bar,
+                active_folder_index: Some(0),
+                ratings: &ratings,
+                gallery_state: &gallery_state,
+                settings: &settings,
+                info_hud_visible: false,
+                current_path: Some(&items[0]),
+                current_meta: None,
+                anim_frame_info: None,
+                histogram: None,
+                toast_message: None,
+                tooltip: None,
+                interactive_motion: false,
+                status_hint: None,
+                suppress_empty_prompt: true,
+                overview: None,
+            })
+            .expect("headless UI render");
+        assert_eq!(outcome, RenderOutcome::Ok);
+
+        if let Ok(out_path) = std::env::var("IMGVIEW_UI_SNAPSHOT") {
+            save_png(&renderer, &target, &out_path);
+        }
+
+        // Also render & optionally snapshot the Personalize tab + toggled gallery styles!
+        if let Ok(pers_path) = std::env::var("IMGVIEW_PERSONALIZE_SNAPSHOT") {
+            // Load real camera thumbnails (Sony ARW/JPG + Canon CR3) if present so we can
+            // visually verify zero black letterbox bars in both Fill and Fit modes!
+            let mut gallery_paths = items.clone();
+            let real_candidates = [
+                "test_assets/DSC00910.ARW",
+                "test_assets/DSC05828.JPG",
+                "test_assets/DSC00915.ARW",
+                "test_assets/1L3A0076.CR3",
+            ];
+            let real_paths: Vec<PathBuf> = real_candidates
+                .iter()
+                .map(PathBuf::from)
+                .filter(|p| p.exists())
+                .collect();
+            if !real_paths.is_empty() {
+                for rp in &real_paths {
+                    if let Some(t) = crate::core::thumbnails::decode_thumbnail_with_max_dim(rp, 128) {
+                        let _ = renderer.upload_thumbnail(&t);
+                    }
+                }
+                gallery_paths = real_paths;
+            }
+            let mut cfg_p = AppConfig::default();
+            cfg_p.gallery_accepted_border = false;
+            cfg_p.gallery_rejected_dim = false;
+            cfg_p.gallery_filenames = false;
+            cfg_p.gallery_thumbnail_fill = true;
+            cfg_p.canvas_background = CanvasBackground::PureBlack;
+            cfg_p.accent_color = AccentColor::Emerald;
+            let settings_p = SettingsState {
+                open: true,
+                tab: SettingsTab::Personalize,
+                ..Default::default()
+            };
+            let filter_closed = FilterMenuState::default();
+            let search_closed = SearchBarState::default();
+            let outcome_p = renderer
                 .render(&RenderFrameParams {
                     camera: &cam,
                     transform: ViewTransform::IDENTITY,
                     img_tex_size: Some((640, 400)),
                     img_has_alpha: false,
-                    config: &cfg,
+                    config: &cfg_p,
                     show_toolbar: true,
                     show_gallery: true,
                     toolbar: &toolbar,
-                    hovered_toolbar: Some(ToolbarIcon::Filter),
-                    gallery_items: &items[0..2],
-                    gallery_total_count: 9,
-                    gallery_filter: &filter,
-                    filter_menu: &filter_menu,
-                    search_bar: &search_bar,
+                    hovered_toolbar: None,
+                    gallery_items: &gallery_paths,
+                    gallery_total_count: gallery_paths.len(),
+                    gallery_filter: &GalleryFilter::default(),
+                    filter_menu: &filter_closed,
+                    sort_menu: &SortMenuState::default(),
+                    search_bar: &search_closed,
                     active_folder_index: Some(0),
                     ratings: &ratings,
                     gallery_state: &gallery_state,
-                    settings: &settings,
+                    settings: &settings_p,
                     info_hud_visible: false,
-                    current_path: Some(&items[0]),
+                    current_path: Some(&gallery_paths[0]),
                     current_meta: None,
                     anim_frame_info: None,
                     histogram: None,
@@ -3420,152 +4128,134 @@ mod tests {
                     interactive_motion: false,
                     status_hint: None,
                     suppress_empty_prompt: true,
+                    overview: None,
                 })
-                .expect("headless UI render");
-            assert_eq!(outcome, RenderOutcome::Ok);
+                .expect("headless personalize UI render");
+            assert_eq!(outcome_p, RenderOutcome::Ok);
 
-            if let Ok(out_path) = std::env::var("IMGVIEW_UI_SNAPSHOT") {
-                if let Some(parent) = Path::new(&out_path).parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                let staging_props = D2D1_BITMAP_PROPERTIES1 {
-                    pixelFormat: D2D1_PIXEL_FORMAT {
-                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                    },
-                    dpiX: dpi,
-                    dpiY: dpi,
-                    bitmapOptions: D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
-                    colorContext: std::mem::ManuallyDrop::new(None),
-                };
-                let staging = renderer
-                    .dev
-                    .d2d_context
-                    .CreateBitmap(D2D_SIZE_U { width: w_px, height: h_px }, None, 0, &staging_props)
-                    .unwrap();
-                staging.CopyFromBitmap(None, &target, None).unwrap();
-                let mapped = staging.Map(D2D1_MAP_OPTIONS_READ).unwrap();
-                let mut rgba_out = vec![0u8; (w_px as usize) * (h_px as usize) * 4];
-                for y in 0..(h_px as usize) {
-                    let src_row = std::slice::from_raw_parts(
-                        mapped.bits.add(y * mapped.pitch as usize),
-                        (w_px as usize) * 4,
-                    );
-                    let dst_row = &mut rgba_out[y * (w_px as usize) * 4..(y + 1) * (w_px as usize) * 4];
-                    for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
-                        d[0] = s[2];
-                        d[1] = s[1];
-                        d[2] = s[0];
-                        d[3] = 255;
-                    }
-                }
-                staging.Unmap().unwrap();
-                let img = image::RgbaImage::from_raw(w_px, h_px, rgba_out).unwrap();
-                img.save(&out_path).expect("save UI snapshot png");
-            }
-
-            // Also render & optionally snapshot the Personalize tab + toggled gallery styles!
-            if let Ok(pers_path) = std::env::var("IMGVIEW_PERSONALIZE_SNAPSHOT") {
-                let mut cfg_p = AppConfig::default();
-                cfg_p.gallery_accepted_border = false;
-                cfg_p.gallery_rejected_dim = false;
-                cfg_p.gallery_thumbnail_fill = true;
-                cfg_p.canvas_background = CanvasBackground::PureBlack;
-                cfg_p.accent_color = AccentColor::Emerald;
-                // Upload a tall portrait thumbnail on card 2 to visually verify crop-to-fill removes side bars!
-                let mut portrait_bgra = vec![0u8; 36 * 80 * 4];
-                for px in portrait_bgra.chunks_exact_mut(4) {
-                    px[0] = 175;
-                    px[1] = 120;
-                    px[2] = 65;
-                    px[3] = 255;
-                }
-                let _ = renderer.upload_thumbnail(&DecodedThumbnail {
-                    path: items[2].clone(),
-                    width: 36,
-                    height: 80,
-                    bgra: portrait_bgra,
-                    has_alpha: false,
-                });
-                let settings_p = SettingsState {
-                    open: true,
-                    tab: SettingsTab::Personalize,
-                    ..Default::default()
-                };
-                let filter_closed = FilterMenuState::default();
-                let search_closed = SearchBarState::default();
-                let outcome_p = renderer
-                    .render(&RenderFrameParams {
-                        camera: &cam,
-                        transform: ViewTransform::IDENTITY,
-                        img_tex_size: Some((640, 400)),
-                        img_has_alpha: false,
-                        config: &cfg_p,
-                        show_toolbar: true,
-                        show_gallery: true,
-                        toolbar: &toolbar,
-                        hovered_toolbar: None,
-                        gallery_items: &items,
-                        gallery_total_count: 3,
-                        gallery_filter: &GalleryFilter::default(),
-                        filter_menu: &filter_closed,
-                        search_bar: &search_closed,
-                        active_folder_index: Some(0),
-                        ratings: &ratings,
-                        gallery_state: &gallery_state,
-                        settings: &settings_p,
-                        info_hud_visible: false,
-                        current_path: Some(&items[0]),
-                        current_meta: None,
-                        anim_frame_info: None,
-                        histogram: None,
-                        toast_message: None,
-                        tooltip: None,
-                        interactive_motion: false,
-                        status_hint: None,
-                        suppress_empty_prompt: true,
-                    })
-                    .expect("headless personalize UI render");
-                assert_eq!(outcome_p, RenderOutcome::Ok);
-
-                if let Some(parent) = Path::new(&pers_path).parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                let staging_props = D2D1_BITMAP_PROPERTIES1 {
-                    pixelFormat: D2D1_PIXEL_FORMAT {
-                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                    },
-                    dpiX: dpi,
-                    dpiY: dpi,
-                    bitmapOptions: D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
-                    colorContext: std::mem::ManuallyDrop::new(None),
-                };
-                let staging = renderer
-                    .dev
-                    .d2d_context
-                    .CreateBitmap(D2D_SIZE_U { width: w_px, height: h_px }, None, 0, &staging_props)
-                    .unwrap();
-                staging.CopyFromBitmap(None, &target, None).unwrap();
-                let mapped = staging.Map(D2D1_MAP_OPTIONS_READ).unwrap();
-                let mut rgba_out = vec![0u8; (w_px as usize) * (h_px as usize) * 4];
-                for y in 0..(h_px as usize) {
-                    let src_row = std::slice::from_raw_parts(
-                        mapped.bits.add(y * mapped.pitch as usize),
-                        (w_px as usize) * 4,
-                    );
-                    let dst_row = &mut rgba_out[y * (w_px as usize) * 4..(y + 1) * (w_px as usize) * 4];
-                    for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
-                        d[0] = s[2];
-                        d[1] = s[1];
-                        d[2] = s[0];
-                        d[3] = 255;
-                    }
-                }
-                staging.Unmap().unwrap();
-                let img = image::RgbaImage::from_raw(w_px, h_px, rgba_out).unwrap();
-                img.save(&pers_path).expect("save personalize UI snapshot png");
-            }
+            save_png(&renderer, &target, &pers_path);
         }
+    }
+
+    /// Draws the folder overview at several window sizes. Set `IMGVIEW_OVERVIEW_SNAPSHOT` to a
+    /// folder to look at the results.
+    #[test]
+    fn headless_overview_renders_grid_selection_and_bar() {
+        use crate::core::overview::{status_text, OverviewBar, OverviewGrid, OverviewState};
+        use crate::core::thumbnails::decode_overview_thumbnail;
+        use crate::core::ui::compute_overview_toolbar_layout;
+
+        let real: Vec<PathBuf> = std::fs::read_dir("test_assets")
+            .map(|d| d.flatten().map(|e| e.path()).collect())
+            .unwrap_or_default();
+        for (name, w, h, dpi, size, filenames) in [
+            ("default", 1280u32, 800u32, 96.0f32, 1u8, true),
+            ("large_hidpi", 2560, 1440, 144.0, 3, true),
+            ("narrow", 420, 600, 96.0, 0, false),
+        ] {
+            let (mut renderer, target) = headless_renderer(w, h, dpi);
+            let (cw, ch) = renderer.client_size_dip();
+            let cfg = AppConfig {
+                overview_card_size: size,
+                gallery_filenames: filenames,
+                ..Default::default()
+            };
+            let mut items = real.clone();
+            items.extend((items.len()..300).map(|i| PathBuf::from(format!("IMG_{i:04}.jpg"))));
+            let grid = OverviewGrid::new(cw, ch, TOOLBAR_HEIGHT_DIP, size, items.len(), false);
+            let dim = grid.thumb_dim(dpi);
+            for p in &real {
+                if let Some(t) = decode_overview_thumbnail(p, dim) {
+                    renderer.upload_overview_thumbnail(&t, dim).unwrap();
+                    assert!(renderer.has_overview_thumbnail(p, dim));
+                    assert!(!renderer.has_overview_thumbnail(p, dim + 1));
+                }
+            }
+            let mut ratings = HashMap::new();
+            for (i, p) in items.iter().enumerate().take(12) {
+                let pick_label = [0, PICK_REJECTED, PICK_ACCEPTED][i % 3];
+                ratings.insert(p.clone(), ImageRatingMeta { rating: (i % 6) as u8, pick_label });
+            }
+            let mut state = OverviewState::open_at(&items, Some(9), &grid);
+            state.scroll_y_dip = 0.0;
+            state.click(&items, 1, true, false);
+            state.click(&items, 4, true, false);
+            state.click(&items, 5, true, false);
+            state.move_cursor(&items, &grid, crate::core::overview::CursorMove::Right, true, false);
+            state.hovered = Some(OverviewHit::Card { index: 2, on_check: true });
+            let selected = state.selected_count();
+            let outcome = renderer
+                .render(&RenderFrameParams {
+                    camera: &CanvasCamera::default(),
+                    transform: ViewTransform::IDENTITY,
+                    img_tex_size: None,
+                    img_has_alpha: false,
+                    config: &cfg,
+                    show_toolbar: true,
+                    show_gallery: false,
+                    toolbar: &compute_overview_toolbar_layout(cw, false, false),
+                    hovered_toolbar: None,
+                    gallery_items: &items,
+                    gallery_total_count: items.len(),
+                    gallery_filter: &GalleryFilter::default(),
+                    filter_menu: &FilterMenuState::default(),
+                    sort_menu: &SortMenuState::default(),
+                    search_bar: &SearchBarState::default(),
+                    active_folder_index: Some(9),
+                    ratings: &ratings,
+                    gallery_state: &GalleryState::default(),
+                    settings: &SettingsState::default(),
+                    info_hud_visible: false,
+                    current_path: None,
+                    current_meta: None,
+                    anim_frame_info: None,
+                    histogram: None,
+                    toast_message: None,
+                    tooltip: None,
+                    interactive_motion: false,
+                    status_hint: None,
+                    suppress_empty_prompt: true,
+                    overview: Some(OverviewFrame {
+                        state: &state,
+                        grid,
+                        bar: OverviewBar::new(cw, ch, selected, items.len(), size),
+                        status: status_text(selected, items.len(), items.len(), 0),
+                    }),
+                })
+                .expect("headless overview render");
+            assert_eq!(outcome, RenderOutcome::Ok);
+            if let Ok(dir) = std::env::var("IMGVIEW_OVERVIEW_SNAPSHOT") {
+                save_png(&renderer, &target, &format!("{dir}/overview_{name}.png"));
+            }
+            if let Some(p) = real.first() {
+                renderer.evict_path(p);
+                assert!(!renderer.has_overview_thumbnail(p, 1));
+            }
+            renderer.clear_overview_thumbnails();
+            assert_eq!(renderer.overview_thumb_bytes, 0);
+        }
+    }
+
+    #[test]
+    fn overview_thumbnails_stay_within_their_budget() {
+        let (mut renderer, _target) = headless_renderer(64, 64, 96.0);
+        let bytes = 1024 * 1024 * 4;
+        for i in 0..60 {
+            let thumb = DecodedThumbnail {
+                path: PathBuf::from(format!("{i}.jpg")),
+                width: 1024,
+                height: 1024,
+                bgra: vec![0; bytes],
+                has_alpha: false,
+            };
+            renderer.upload_overview_thumbnail(&thumb, 512).unwrap();
+            // Uploading the same image again replaces it.
+            renderer.upload_overview_thumbnail(&thumb, 512).unwrap();
+            assert!(renderer.overview_thumb_bytes <= MAX_OVERVIEW_THUMB_BYTES);
+            assert_eq!(renderer.overview_thumb_bytes, renderer.overview_thumbs.len() * bytes);
+        }
+        assert!(renderer.has_overview_thumbnail(Path::new("59.jpg"), 512));
+        assert!(!renderer.has_overview_thumbnail(Path::new("0.jpg"), 512));
+        assert!(renderer.thumb_cache.is_empty(), "the strip's cache is separate");
     }
 }

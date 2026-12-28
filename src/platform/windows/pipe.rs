@@ -9,7 +9,8 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OVERLAPPED,
-    FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_INBOUND,
+    FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_INBOUND,
+    SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
 };
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Pipes::{
@@ -59,7 +60,8 @@ pub fn try_send_to_existing_instance(path: Option<&Path>) -> bool {
                 FILE_SHARE_NONE,
                 None,
                 OPEN_EXISTING,
-                FILE_ATTRIBUTE_NORMAL,
+                // Never let whoever owns the pipe act with this user's rights.
+                FILE_ATTRIBUTE_NORMAL | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
                 None,
             ) {
                 Ok(h) if h != INVALID_HANDLE_VALUE => {
@@ -137,12 +139,15 @@ impl SingleInstanceServer {
                     while !shutdown_bg.load(Ordering::Acquire) {
                         let pipe = CreateNamedPipeW(
                             PCWSTR(pipe_w.as_ptr()),
-                            PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED,
+                            // Exactly one window may listen, or opens would land in a random one.
+                            PIPE_ACCESS_INBOUND
+                                | FILE_FLAG_OVERLAPPED
+                                | FILE_FLAG_FIRST_PIPE_INSTANCE,
                             PIPE_TYPE_BYTE
                                 | PIPE_READMODE_BYTE
                                 | PIPE_WAIT
                                 | PIPE_REJECT_REMOTE_CLIENTS,
-                            4,
+                            1,
                             4096,
                             4096,
                             0,
@@ -150,7 +155,7 @@ impl SingleInstanceServer {
                         );
                         if pipe == INVALID_HANDLE_VALUE {
                             let handles = [stop_ev];
-                            let _ = WaitForMultipleObjects(&handles, false, 200);
+                            let _ = WaitForMultipleObjects(&handles, false, 1000);
                             continue;
                         }
 

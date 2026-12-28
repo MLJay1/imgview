@@ -1,6 +1,7 @@
+use crate::core::config::{SortKey, SortOrder};
 use crate::core::decode::{is_jpeg_extension, is_raw_extension};
 use crate::core::metadata::{ImageRatingMeta, PICK_ACCEPTED, PICK_NONE, PICK_REJECTED};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// Individual checkable options in the multi-select gallery filter dropdown.
@@ -309,6 +310,9 @@ pub struct FolderIndex {
     pub filter: GalleryFilter,
     pub search_query: String,
     pub current_index: Option<usize>,
+    /// While the active image is not part of `items` (e.g. it was just rated and the filter now
+    /// hides it), the slot in `items` it would occupy, so stepping continues from there.
+    resume_index: usize,
 }
 
 impl FolderIndex {
@@ -370,12 +374,22 @@ impl FolderIndex {
         if !has_filter && tokens.is_empty() {
             self.items = self.all_items.clone();
         } else {
+            let needs_meta = self.filter.needs_metadata();
             self.items = self
                 .all_items
                 .iter()
                 .filter(|p| {
                     if has_filter {
-                        let meta = ratings.get(*p).copied().unwrap_or_default();
+                        // Never guess "unrated/unassigned" for unread or unreadable files: a locked
+                        // 5-star photo could otherwise appear under "Unrated" and get batch-deleted.
+                        let meta = if needs_meta {
+                            let Some(&m) = ratings.get(*p) else {
+                                return false;
+                            };
+                            m
+                        } else {
+                            ImageRatingMeta::default()
+                        };
                         if !self.filter.matches(p, meta) {
                             return false;
                         }
@@ -398,11 +412,51 @@ impl FolderIndex {
                 .cloned()
                 .collect();
         }
+        let previous = self.current_index.unwrap_or(self.resume_index);
         self.current_index = active_path.and_then(|p| self.find_index(p));
+        if self.current_index.is_none() {
+            self.resume_index = active_path
+                .and_then(|p| self.insertion_index(p))
+                .unwrap_or(previous)
+                .min(self.items.len());
+        }
+    }
+
+    /// Number of visible `items` that precede `path` in the unfiltered folder order.
+    fn insertion_index(&self, path: &Path) -> Option<usize> {
+        let end = self.all_items.iter().position(|p| p == path)?;
+        // `items` is an ordered subset of `all_items`, so one forward walk is enough.
+        let mut visible = 0usize;
+        for p in &self.all_items[..end] {
+            if self.items.get(visible) == Some(p) {
+                visible += 1;
+            }
+        }
+        Some(visible)
+    }
+
+    /// Index reached by moving `delta` items, or `None` past an end without `overflow`.
+    fn target_index(&self, delta: isize, overflow: bool) -> Option<usize> {
+        let len = self.items.len() as isize;
+        if len == 0 {
+            return None;
+        }
+        let target = match self.current_index {
+            Some(cur) => cur as isize + delta,
+            // The active image sits in the gap BEFORE `resume_index`.
+            None if delta > 0 => self.resume_index as isize + delta - 1,
+            None => self.resume_index as isize + delta,
+        };
+        if overflow {
+            Some(target.rem_euclid(len) as usize)
+        } else {
+            (0..len).contains(&target).then_some(target as usize)
+        }
     }
 
     /// Removes `path` from both `all_items` and `items` (e.g. after Recycle Bin delete),
     /// returning the next active path to display (or `None` if no images remain).
+    #[cfg_attr(windows, allow(dead_code))]
     pub fn remove_path(&mut self, path: &Path) -> Option<PathBuf> {
         let removed_idx = self.find_index(path);
         #[cfg(windows)]
@@ -427,10 +481,48 @@ impl FolderIndex {
         }
         let next_idx = removed_idx
             .or(self.current_index)
-            .unwrap_or(0)
+            .unwrap_or(self.resume_index)
             .min(self.items.len() - 1);
         self.current_index = Some(next_idx);
         self.items.get(next_idx).cloned()
+    }
+
+    /// Removes many files at once (one pass, however large the batch). Returns the image to show
+    /// instead if the active one was among them, or `None` if no images remain.
+    pub fn remove_paths(&mut self, removed: &HashSet<PathBuf>) -> Option<PathBuf> {
+        #[cfg(windows)]
+        let removed_lower: HashSet<String> = removed
+            .iter()
+            .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()))
+            .collect();
+        #[cfg(windows)]
+        let is_removed = |p: &PathBuf| -> bool {
+            removed.contains(p)
+                || p.file_name()
+                    .is_some_and(|n| removed_lower.contains(&n.to_string_lossy().to_lowercase()))
+        };
+        #[cfg(not(windows))]
+        let is_removed = |p: &PathBuf| -> bool { removed.contains(p) };
+
+        let anchor = self.current_index.unwrap_or(self.resume_index);
+        let kept_before = self
+            .items
+            .iter()
+            .take(anchor)
+            .filter(|p| !is_removed(*p))
+            .count();
+        let current_kept = self
+            .current_index
+            .and_then(|i| self.items.get(i))
+            .is_some_and(|p| !is_removed(p));
+        self.all_items.retain(|p| !is_removed(p));
+        self.items.retain(|p| !is_removed(p));
+        self.resume_index = kept_before;
+        self.current_index = current_kept.then_some(kept_before);
+        self.items
+            .get(kept_before)
+            .or_else(|| self.items.last())
+            .cloned()
     }
 
     pub fn clear(&mut self, folder: PathBuf) {
@@ -438,10 +530,14 @@ impl FolderIndex {
         self.all_items.clear();
         self.items.clear();
         self.current_index = None;
+        self.resume_index = 0;
     }
 
     pub fn set_active_path(&mut self, path: &Path) {
         self.current_index = self.find_index(path);
+        if self.current_index.is_none() {
+            self.resume_index = self.insertion_index(path).unwrap_or(0);
+        }
     }
 
     pub fn find_index(&self, path: &Path) -> Option<usize> {
@@ -483,19 +579,7 @@ impl FolderIndex {
     }
 
     pub fn can_step(&self, delta: isize, overflow: bool) -> bool {
-        if self.items.is_empty() {
-            return false;
-        }
-        if overflow {
-            return true;
-        }
-        match self.current_index {
-            Some(cur) => {
-                let target = cur as isize + delta;
-                target >= 0 && target < self.items.len() as isize
-            }
-            None => true,
-        }
+        self.target_index(delta, overflow).is_some()
     }
 
     pub fn jump_to(&mut self, target_idx: usize) -> Option<PathBuf> {
@@ -508,31 +592,7 @@ impl FolderIndex {
     }
 
     pub fn step(&mut self, delta: isize, overflow: bool) -> Option<PathBuf> {
-        let len = self.items.len();
-        if len == 0 {
-            return None;
-        }
-        let next = if overflow {
-            let cur = self.current_index.unwrap_or(0) as isize;
-            (cur + delta).rem_euclid(len as isize) as usize
-        } else {
-            match self.current_index {
-                Some(cur) => {
-                    let target = cur as isize + delta;
-                    if target < 0 || target >= len as isize {
-                        return None;
-                    }
-                    target as usize
-                }
-                None => {
-                    if delta >= 0 {
-                        0
-                    } else {
-                        len - 1
-                    }
-                }
-            }
-        };
+        let next = self.target_index(delta, overflow)?;
         self.current_index = Some(next);
         self.items.get(next).cloned()
     }
@@ -630,6 +690,35 @@ impl FolderIndex {
     }
 }
 
+/// Re-orders a naturally sorted scan result. Ties keep their natural name order.
+/// Date and size need one `stat` per file, so call this off the UI thread for large folders.
+pub fn apply_sort_order(items: &mut Vec<PathBuf>, order: SortOrder) {
+    if order.key != SortKey::Name {
+        let mut keyed: Vec<(u128, PathBuf)> = items
+            .drain(..)
+            .map(|p| {
+                let value = std::fs::metadata(&p).ok().map_or(0, |m| match order.key {
+                    SortKey::Size => u128::from(m.len()),
+                    _ => m
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map_or(0, |d| d.as_nanos()),
+                });
+                (value, p)
+            })
+            .collect();
+        if order.descending {
+            keyed.sort_by_key(|(v, _)| std::cmp::Reverse(*v));
+        } else {
+            keyed.sort_by_key(|(v, _)| *v);
+        }
+        items.extend(keyed.into_iter().map(|(_, p)| p));
+    } else if order.descending {
+        items.reverse();
+    }
+}
+
 /// Scans `dir` for supported image/RAW files and sorts them with the pure-Rust natural comparator.
 #[cfg_attr(windows, allow(dead_code))]
 pub fn scan_folder_natural_portable(dir: &Path) -> Vec<PathBuf> {
@@ -658,33 +747,22 @@ pub fn scan_folder_natural_portable(dir: &Path) -> Vec<PathBuf> {
 /// Windows runtime uses native `StrCmpLogicalW` for exact Explorer parity).
 #[cfg_attr(all(windows, not(test)), allow(dead_code))]
 pub fn natural_cmp_fallback(a: &str, b: &str) -> std::cmp::Ordering {
-    let mut ai = a.chars().peekable();
-    let mut bi = b.chars().peekable();
+    // Names differing only in case still need a fixed order, or it would change between scans.
+    natural_cmp_ignore_case(a, b).then_with(|| a.cmp(b))
+}
 
+fn natural_cmp_ignore_case(mut a: &str, mut b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    fn split_digits(s: &str) -> (&str, &str) {
+        s.split_at(s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len()))
+    }
     loop {
-        match (ai.peek(), bi.peek()) {
-            (None, None) => return std::cmp::Ordering::Equal,
-            (None, Some(_)) => return std::cmp::Ordering::Less,
-            (Some(_), None) => return std::cmp::Ordering::Greater,
-            (Some(&ac), Some(&bc)) if ac.is_ascii_digit() && bc.is_ascii_digit() => {
-                let mut an = String::new();
-                while let Some(&c) = ai.peek() {
-                    if c.is_ascii_digit() {
-                        an.push(c);
-                        ai.next();
-                    } else {
-                        break;
-                    }
-                }
-                let mut bn = String::new();
-                while let Some(&c) = bi.peek() {
-                    if c.is_ascii_digit() {
-                        bn.push(c);
-                        bi.next();
-                    } else {
-                        break;
-                    }
-                }
+        match (a.chars().next(), b.chars().next()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(ac), Some(bc)) if ac.is_ascii_digit() && bc.is_ascii_digit() => {
+                let ((an, a_rest), (bn, b_rest)) = (split_digits(a), split_digits(b));
                 let a_trim = an.trim_start_matches('0');
                 let b_trim = bn.trim_start_matches('0');
                 let ord = a_trim
@@ -692,25 +770,98 @@ pub fn natural_cmp_fallback(a: &str, b: &str) -> std::cmp::Ordering {
                     .cmp(&b_trim.len())
                     .then_with(|| a_trim.cmp(b_trim))
                     .then_with(|| an.len().cmp(&bn.len()));
-                if ord != std::cmp::Ordering::Equal {
+                if ord != Ordering::Equal {
                     return ord;
                 }
+                (a, b) = (a_rest, b_rest);
             }
-            (Some(&ac), Some(&bc)) => {
+            (Some(ac), Some(bc)) => {
                 let ord = ac.to_ascii_lowercase().cmp(&bc.to_ascii_lowercase());
-                if ord != std::cmp::Ordering::Equal {
+                if ord != Ordering::Equal {
                     return ord;
                 }
-                ai.next();
-                bi.next();
+                (a, b) = (&a[ac.len_utf8()..], &b[bc.len_utf8()..]);
             }
         }
     }
 }
 
+/// Replaces the file name with the spelling stored on disk. Windows opens `dsc1.arw` for
+/// `DSC1.ARW`, but caches and the folder listing are keyed by the exact path.
+#[cfg(windows)]
+pub fn with_on_disk_name(path: PathBuf) -> PathBuf {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows::Win32::Storage::FileSystem::{FindClose, FindFirstFileW, WIN32_FIND_DATAW};
+    if path.file_name().is_none() {
+        return path;
+    }
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let mut data = WIN32_FIND_DATAW::default();
+    let Ok(find) = (unsafe { FindFirstFileW(windows::core::PCWSTR(wide.as_ptr()), &mut data) })
+    else {
+        return path;
+    };
+    unsafe {
+        let _ = FindClose(find);
+    }
+    let len = data.cFileName.iter().position(|&c| c == 0).unwrap_or(data.cFileName.len());
+    path.with_file_name(std::ffi::OsString::from_wide(&data.cFileName[..len]))
+}
+
+#[cfg(not(windows))]
+pub fn with_on_disk_name(path: PathBuf) -> PathBuf {
+    path
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn natural_order_is_total_and_numeric() {
+        let mut names = ["img_1.jpg", "IMG_10.jpg", "IMG_1.jpg", "img_02.jpg", "img_2.jpg", "é2"];
+        names.sort_by(|a, b| natural_cmp_fallback(a, b));
+        assert_eq!(names, ["IMG_1.jpg", "img_1.jpg", "img_2.jpg", "img_02.jpg", "IMG_10.jpg", "é2"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn on_disk_name_restores_the_real_case() {
+        let dir = std::env::temp_dir().join(format!("imgview_case_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("DSC1.ARW"), b"x").unwrap();
+        assert_eq!(with_on_disk_name(dir.join("dsc1.arw")), dir.join("DSC1.ARW"));
+        assert_eq!(with_on_disk_name(dir.join("missing.arw")), dir.join("missing.arw"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn removing_a_batch_moves_on_to_the_next_kept_image() {
+        let img = |i: usize| PathBuf::from(format!("img{i}.jpg"));
+        let index_at = |i: usize| {
+            let mut idx = FolderIndex::default();
+            idx.set_items(PathBuf::from("."), (0..6).map(img).collect(), Some(&img(i)));
+            idx
+        };
+        let set = |v: &[usize]| v.iter().map(|&i| img(i)).collect::<HashSet<_>>();
+
+        // The active image stays: same image, new position.
+        let mut idx = index_at(4);
+        idx.remove_paths(&set(&[0, 2, 5]));
+        assert_eq!(idx.items, [img(1), img(3), img(4)]);
+        assert_eq!(idx.all_items, idx.items);
+        assert_eq!(idx.current_index, Some(2));
+
+        // The active image goes: the next kept one takes over, or the last at the end.
+        assert_eq!(index_at(2).remove_paths(&set(&[1, 2, 3])), Some(img(4)));
+        assert_eq!(index_at(5).remove_paths(&set(&[4, 5])), Some(img(3)));
+        assert_eq!(index_at(0).remove_paths(&set(&[0, 1, 2, 3, 4, 5])), None);
+
+        // A rescan may already have dropped the files.
+        let mut idx = index_at(3);
+        idx.remove_paths(&set(&[3]));
+        assert_eq!(idx.remove_paths(&set(&[3])), Some(img(4)));
+    }
 
     #[test]
     fn step_wraps_and_neighbors_prioritize_forward_then_backward() {
@@ -864,6 +1015,7 @@ mod tests {
             PathBuf::from("c.png"),
             ImageRatingMeta { rating: 3, pick_label: 0 },
         );
+        ratings.insert(PathBuf::from("d.jxl"), ImageRatingMeta::default());
 
         // Accepted only
         let mut f = GalleryFilter::default();
@@ -904,6 +1056,95 @@ mod tests {
         let next = idx.remove_path(Path::new("a.cr3"));
         assert_eq!(next, Some(PathBuf::from("b.jpg")));
         assert_eq!(idx.all_items.len(), 3);
+    }
+
+    #[test]
+    fn unread_or_unreadable_files_never_match_metadata_filters() {
+        let mut idx = FolderIndex::default();
+        let items: Vec<PathBuf> = ["known_unrated.jpg", "unread_or_locked.jpg", "rated.jpg"]
+            .into_iter()
+            .map(PathBuf::from)
+            .collect();
+        idx.set_items(PathBuf::from("."), items, Some(Path::new("rated.jpg")));
+
+        let mut ratings = HashMap::new();
+        ratings.insert(PathBuf::from("known_unrated.jpg"), ImageRatingMeta::default());
+        ratings.insert(
+            PathBuf::from("rated.jpg"),
+            ImageRatingMeta { rating: 5, pick_label: PICK_ACCEPTED },
+        );
+        // `unread_or_locked.jpg` is intentionally absent from `ratings`.
+
+        let mut unrated = GalleryFilter::default();
+        unrated.toggle(FilterOption::Unrated);
+        idx.apply_filter(unrated, &ratings, None);
+        assert_eq!(idx.items, vec![PathBuf::from("known_unrated.jpg")]);
+
+        let mut unassigned = GalleryFilter::default();
+        unassigned.toggle(FilterOption::Unassigned);
+        idx.apply_filter(unassigned, &ratings, None);
+        assert_eq!(idx.items, vec![PathBuf::from("known_unrated.jpg")]);
+
+        // Format-only filters do not need metadata and still include unread files.
+        let mut jpeg_only = GalleryFilter::default();
+        jpeg_only.toggle(FilterOption::JpegFiles);
+        idx.apply_filter(jpeg_only, &ratings, None);
+        assert_eq!(idx.items.len(), 3);
+    }
+
+    #[test]
+    fn stepping_continues_in_place_after_the_filter_hides_the_current_image() {
+        let p = |i: usize| PathBuf::from(format!("img{i}.jpg"));
+        let mut idx = FolderIndex::default();
+        idx.set_items(PathBuf::from("."), (1..=6).map(p).collect(), Some(&p(4)));
+        let mut ratings: HashMap<PathBuf, ImageRatingMeta> =
+            (1..=6).map(|i| (p(i), ImageRatingMeta::default())).collect();
+        let mut unassigned = GalleryFilter::default();
+        unassigned.toggle(FilterOption::Unassigned);
+        idx.apply_filter(unassigned, &ratings, Some(&p(4)));
+        assert_eq!(idx.current_index, Some(3));
+
+        // Accepting img4 hides it; Right must go to img5 and Left to img3, not back to the start.
+        ratings.insert(p(4), ImageRatingMeta { rating: 0, pick_label: PICK_ACCEPTED });
+        idx.apply_filter(unassigned, &ratings, Some(&p(4)));
+        assert_eq!(idx.current_index, None);
+        assert_eq!(idx.clone().step(1, false), Some(p(5)));
+        assert_eq!(idx.clone().step(-1, false), Some(p(3)));
+        assert_eq!(idx.clone().step(1, true), Some(p(5)));
+
+        // Hiding the last image: no next without overflow, wraps to the first with it.
+        idx.set_active_path(&p(6));
+        ratings.insert(p(6), ImageRatingMeta { rating: 0, pick_label: PICK_REJECTED });
+        idx.apply_filter(unassigned, &ratings, Some(&p(6)));
+        assert!(!idx.can_step(1, false));
+        assert_eq!(idx.clone().step(1, true), Some(p(1)));
+        assert_eq!(idx.clone().step(-1, false), Some(p(5)));
+    }
+
+    #[test]
+    fn sort_order_by_size_date_and_direction() {
+        let dir = std::env::temp_dir().join(format!("imgview_sort_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let t0 = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        for (name, size, age) in [("a.jpg", 30, 2), ("b.jpg", 10, 3), ("c.jpg", 20, 1)] {
+            let f = std::fs::File::create(dir.join(name)).unwrap();
+            f.set_len(size).unwrap();
+            f.set_modified(t0 + std::time::Duration::from_secs(age)).unwrap();
+        }
+        let sorted = |key, descending| {
+            let mut items = scan_folder_natural_portable(&dir);
+            apply_sort_order(&mut items, SortOrder { key, descending });
+            items
+                .iter()
+                .map(|p| p.file_stem().unwrap().to_string_lossy().into_owned())
+                .collect::<String>()
+        };
+        assert_eq!(sorted(SortKey::Name, false), "abc");
+        assert_eq!(sorted(SortKey::Name, true), "cba");
+        assert_eq!(sorted(SortKey::Size, false), "bca");
+        assert_eq!(sorted(SortKey::Size, true), "acb");
+        assert_eq!(sorted(SortKey::DateModified, true), "bac");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -663,19 +663,58 @@ impl TiffFileReader {
         Some((self.rdi32(&buf, 0), self.rdi32(&buf, 4)))
     }
 
+    /// Cheaply checks JPEG segment headers within `[off, off + len)` to accept only standard
+    /// lossy DCT frames (SOF0/SOF1/SOF2) and reject lossless/sensor JPEG (SOF3, etc.) before
+    /// reading the full payload.
+    fn is_lossy_jpeg_candidate(&mut self, off: u64, len: u64) -> bool {
+        let Some(cand_end) = off.checked_add(len).filter(|&e| len >= 4 && e <= self.file_size) else {
+            return false;
+        };
+        if self.file.seek(SeekFrom::Start(off)).is_err() {
+            return false;
+        }
+        let mut soi = [0u8; 2];
+        if self.file.read_exact(&mut soi).is_err() || soi != [0xFF, 0xD8] {
+            return false;
+        }
+        for _ in 0..128 {
+            let Ok(cur) = self.file.stream_position() else {
+                return false;
+            };
+            if cur >= cand_end {
+                return false;
+            }
+            let Some((marker, payload_pos, payload_len)) = next_jpeg_segment(&mut self.file) else {
+                return false;
+            };
+            let Some(seg_end) = payload_pos
+                .checked_add(payload_len as u64)
+                .filter(|&e| e <= cand_end)
+            else {
+                return false;
+            };
+            match marker {
+                // Baseline / Extended / Progressive DCT (standard lossy JPEG previews).
+                0xC0..=0xC2 => return true,
+                // Lossless (SOF3/7/11/15), differential, or arithmetic SOF markers (e.g. CR2/DNG RAW).
+                0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF => return false,
+                _ => {
+                    if self.file.seek(SeekFrom::Start(seg_end)).is_err() {
+                        return false;
+                    }
+                }
+            }
+        }
+        false
+    }
+
     fn read_jpeg_candidate(&mut self, off: u64, len: u64) -> Option<Vec<u8>> {
-        if len < 3 || off.checked_add(len).is_none_or(|e| e > self.file_size) {
+        if !self.is_lossy_jpeg_candidate(off, len) {
             return None;
         }
         self.file.seek(SeekFrom::Start(off)).ok()?;
-        let mut magic = [0u8; 3];
-        self.file.read_exact(&mut magic).ok()?;
-        if magic != [0xFF, 0xD8, 0xFF] {
-            return None;
-        }
         let mut buf = vec![0u8; len as usize];
-        buf[0..3].copy_from_slice(&magic);
-        self.file.read_exact(&mut buf[3..]).ok()?;
+        self.file.read_exact(&mut buf).ok()?;
         Some(buf)
     }
 }
@@ -804,10 +843,12 @@ pub fn extract_tiff_raw_preview_jpeg(path: &Path) -> Option<TiffRawPreview> {
         let mut strip_off = None;
         let mut strip_len = None;
         let mut compression = 0u16;
+        let mut photometric = 0u16;
 
         for e in &entries {
             match r.rd16(e, 0) {
                 0x0103 => compression = r.rd16(e, 8),
+                0x0106 => photometric = r.rd16(e, 8),
                 0x0111 if r.rd32(e, 4) == 1 => strip_off = Some(u64::from(r.rd32(e, 8))),
                 0x0117 if r.rd32(e, 4) == 1 => strip_len = Some(u64::from(r.rd32(e, 8))),
                 0x0201 => jpg_off = Some(u64::from(r.rd32(e, 8))),
@@ -853,21 +894,25 @@ pub fn extract_tiff_raw_preview_jpeg(path: &Path) -> Option<TiffRawPreview> {
             }
         }
 
-        if let (Some(o), Some(l)) = (jpg_off, jpg_len)
-            && l >= 16 * 1024
-            && l <= MAX_JPEG_BYTES
-            && o.checked_add(l).is_some_and(|end| end <= r.file_size)
-        {
-            candidates.push((o, l));
-        }
-        // Canon CR2 & some NEF/DNG store full-size JPEG preview as a single strip with Compression 6 or 7.
-        if (compression == 6 || compression == 7)
-            && let (Some(o), Some(l)) = (strip_off, strip_len)
-            && l >= 32 * 1024
-            && l <= MAX_JPEG_BYTES
-            && o.checked_add(l).is_some_and(|end| end <= r.file_size)
-        {
-            candidates.push((o, l));
+        // Skip CFA (32803) and LinearRaw (34892) sensor IFDs while keeping their metadata/SubIFDs.
+        let is_raw_sensor_ifd = matches!(photometric, 32803 | 34892);
+        if !is_raw_sensor_ifd {
+            if let (Some(o), Some(l)) = (jpg_off, jpg_len)
+                && l >= 16 * 1024
+                && l <= MAX_JPEG_BYTES
+                && o.checked_add(l).is_some_and(|end| end <= r.file_size)
+            {
+                candidates.push((o, l));
+            }
+            // Canon CR2 & some NEF/DNG store full-size JPEG preview as a single strip with Compression 6 or 7.
+            if (compression == 6 || compression == 7)
+                && let (Some(o), Some(l)) = (strip_off, strip_len)
+                && l >= 32 * 1024
+                && l <= MAX_JPEG_BYTES
+                && o.checked_add(l).is_some_and(|end| end <= r.file_size)
+            {
+                candidates.push((o, l));
+            }
         }
     }
 
@@ -1116,5 +1161,109 @@ mod tests {
             extract_tiff_raw_thumbnail_jpeg(p).expect("should extract ARW TIFF thumbnail");
         assert_eq!(&jpg[0..3], &[0xFF, 0xD8, 0xFF]);
         assert!((1..=8).contains(&orient));
+    }
+
+    fn write_tiff_entry(buf: &mut Vec<u8>, tag: u16, typ: u16, count: u32, val: u32) {
+        buf.extend_from_slice(&tag.to_le_bytes());
+        buf.extend_from_slice(&typ.to_le_bytes());
+        buf.extend_from_slice(&count.to_le_bytes());
+        buf.extend_from_slice(&val.to_le_bytes());
+    }
+
+    fn make_fake_jpeg(sof_marker: u8, total_len: usize, tag_byte: u8) -> Vec<u8> {
+        let mut j = Vec::with_capacity(total_len);
+        j.extend_from_slice(&[0xFF, 0xD8]); // SOI
+        j.extend_from_slice(&[0xFF, 0xC4, 0x00, 0x04, 0x00, 0x00]); // DHT
+        j.extend_from_slice(&[0xFF, sof_marker, 0x00, 0x08, 0x08, 0x00, 0x10, 0x00, 0x10, tag_byte]);
+        j.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x04, 0x00, 0x00]); // SOS
+        j.resize(total_len.saturating_sub(2), tag_byte);
+        j.extend_from_slice(&[0xFF, 0xD9]); // EOI
+        j
+    }
+
+    #[test]
+    fn tiff_preview_skips_cfa_linearraw_and_lossless_sof3_strips() {
+        // Synthesize a little-endian TIFF with:
+        // - IFD0: 36 KiB lossy SOF0 preview strip (should be selected) + SubIFDs -> [SubIFD1, SubIFD2, SubIFD3]
+        // - SubIFD1: 64 KiB CFA (Photometric=32803) with SOF0 bytes (must be skipped)
+        // - SubIFD2: 68 KiB LinearRaw (Photometric=34892) with SOF0 bytes (must be skipped)
+        // - SubIFD3: 80 KiB CR2-style sensor strip (Compression=6, no CFA tag) with SOF3 lossless JPEG (must be rejected)
+        let preview_jpg = make_fake_jpeg(0xC0, 36 * 1024, 0x11);
+        let cfa_payload = make_fake_jpeg(0xC0, 64 * 1024, 0x22);
+        let lin_payload = make_fake_jpeg(0xC0, 68 * 1024, 0x33);
+        let sof3_payload = make_fake_jpeg(0xC3, 80 * 1024, 0x44);
+
+        let mut tiff = Vec::new();
+        // TIFF header: II, 42, IFD0 offset = 8
+        tiff.extend_from_slice(b"II\x2A\x00");
+        tiff.extend_from_slice(&8u32.to_le_bytes());
+
+        // Reserve space for IFD0 (5 entries: 2 + 5*12 + 4 = 66 bytes), SubIFDs array (12 bytes),
+        // SubIFD1 (4 entries: 54 bytes), SubIFD2 (4 entries: 54 bytes), SubIFD3 (3 entries: 42 bytes).
+        let subifd_arr_off = 8u32 + 66;
+        let subifd1_off = subifd_arr_off + 12;
+        let subifd2_off = subifd1_off + 54;
+        let subifd3_off = subifd2_off + 54;
+        let data_start = subifd3_off + 42;
+
+        let preview_off = data_start;
+        let cfa_off = preview_off + preview_jpg.len() as u32;
+        let lin_off = cfa_off + cfa_payload.len() as u32;
+        let sof3_off = lin_off + lin_payload.len() as u32;
+
+        // IFD0
+        tiff.extend_from_slice(&5u16.to_le_bytes());
+        write_tiff_entry(&mut tiff, 0x0103, 3, 1, 6); // Compression = 6 (JPEG)
+        write_tiff_entry(&mut tiff, 0x0106, 3, 1, 6); // Photometric = YCbCr
+        write_tiff_entry(&mut tiff, 0x0111, 4, 1, preview_off);
+        write_tiff_entry(&mut tiff, 0x0117, 4, 1, preview_jpg.len() as u32);
+        write_tiff_entry(&mut tiff, 0x014A, 4, 3, subifd_arr_off);
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+
+        // SubIFDs array
+        tiff.extend_from_slice(&subifd1_off.to_le_bytes());
+        tiff.extend_from_slice(&subifd2_off.to_le_bytes());
+        tiff.extend_from_slice(&subifd3_off.to_le_bytes());
+
+        // SubIFD1 (CFA = 32803)
+        tiff.extend_from_slice(&4u16.to_le_bytes());
+        write_tiff_entry(&mut tiff, 0x0103, 3, 1, 7);
+        write_tiff_entry(&mut tiff, 0x0106, 3, 1, 32803);
+        write_tiff_entry(&mut tiff, 0x0111, 4, 1, cfa_off);
+        write_tiff_entry(&mut tiff, 0x0117, 4, 1, cfa_payload.len() as u32);
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+
+        // SubIFD2 (LinearRaw = 34892)
+        tiff.extend_from_slice(&4u16.to_le_bytes());
+        write_tiff_entry(&mut tiff, 0x0103, 3, 1, 7);
+        write_tiff_entry(&mut tiff, 0x0106, 3, 1, 34892);
+        write_tiff_entry(&mut tiff, 0x0111, 4, 1, lin_off);
+        write_tiff_entry(&mut tiff, 0x0117, 4, 1, lin_payload.len() as u32);
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+
+        // SubIFD3 (CR2-like lossless SOF3 strip with no Photometric tag)
+        tiff.extend_from_slice(&3u16.to_le_bytes());
+        write_tiff_entry(&mut tiff, 0x0103, 3, 1, 6);
+        write_tiff_entry(&mut tiff, 0x0111, 4, 1, sof3_off);
+        write_tiff_entry(&mut tiff, 0x0117, 4, 1, sof3_payload.len() as u32);
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+
+        assert_eq!(tiff.len() as u32, data_start);
+        tiff.extend_from_slice(&preview_jpg);
+        tiff.extend_from_slice(&cfa_payload);
+        tiff.extend_from_slice(&lin_payload);
+        tiff.extend_from_slice(&sof3_payload);
+
+        let tmp = std::env::temp_dir().join(format!(
+            "imgview_cr2_sof3_test_{}.dng",
+            std::process::id()
+        ));
+        std::fs::write(&tmp, &tiff).unwrap();
+        let extracted = extract_tiff_raw_preview_jpeg(&tmp);
+        let _ = std::fs::remove_file(&tmp);
+
+        let preview = extracted.expect("should pick the valid SOF0 preview");
+        assert_eq!(preview.jpeg_bytes.len(), preview_jpg.len());
+        assert_eq!(preview.jpeg_bytes, preview_jpg);
     }
 }

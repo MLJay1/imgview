@@ -1,6 +1,6 @@
 use crate::core::config::{Action, AppConfig};
 use crate::core::decode::{RAW_EXTENSIONS, STANDARD_EXTENSIONS};
-pub use crate::core::ui::{ContextMenuFlags, MenuCommand};
+pub use crate::core::ui::{ContextMenuFlags, MenuCommand, OverviewMenuFlags};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HWND};
@@ -13,8 +13,9 @@ use windows::Win32::System::DataExchange::{
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
-    FileOpenDialog, FileSaveDialog, IFileOpenDialog, IFileSaveDialog, FOS_FILEMUSTEXIST,
-    FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT, SIGDN_FILESYSPATH,
+    FileOpenDialog, FileSaveDialog, IFileOpenDialog, IFileSaveDialog, IShellItem,
+    SHCreateItemFromParsingName, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT,
+    FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, SetForegroundWindow, TrackPopupMenuEx, MF_CHECKED,
@@ -58,6 +59,12 @@ const ID_PROPERTIES: usize = 1031;
 const ID_OPEN_WITH: usize = 1032;
 const ID_SEARCH: usize = 1033;
 const ID_CLEAR_FILTERS: usize = 1034;
+const ID_SORT_MENU: usize = 1035;
+const ID_OVERVIEW: usize = 1036;
+const ID_MOVE_TO: usize = 1037;
+const ID_OVERVIEW_OPEN: usize = 1038;
+const ID_OVERVIEW_SELECT_ALL: usize = 1039;
+const ID_OVERVIEW_COPY_TO: usize = 1040;
 
 fn fmt_menu_label(config: &AppConfig, text: &str, action: Option<Action>) -> Vec<u16> {
     let full = match action.and_then(|a| config.keybinds.get(&a)) {
@@ -117,9 +124,12 @@ pub fn show_canvas_context_menu(
             flags.is_raw,
         );
         add(ID_GALLERY, "Show Gallery Strip", Some(Action::ToggleGallery), flags.gallery_visible, true);
+        add(ID_OVERVIEW, "Folder Overview", Some(Action::ToggleOverview), false, true);
         add(ID_SEARCH, "Search Files…", Some(Action::ToggleSearch), false, true);
         add(ID_FILTER_MENU, "Filter Gallery…", Some(Action::ToggleFilterMenu), false, true);
         add(ID_CLEAR_FILTERS, "Clear Filters", Some(Action::ClearFilters), false, true);
+        let sort_label = format!("Sort: {}…", config.sort_order().label());
+        add(ID_SORT_MENU, &sort_label, Some(Action::ToggleSortMenu), false, true);
         add(ID_TOOLBAR, "Show Top Toolbar", Some(Action::ToggleToolbar), flags.toolbar_visible, true);
         add(
             ID_CHECKER,
@@ -163,9 +173,70 @@ pub fn show_canvas_context_menu(
         add(ID_OPEN_WITH, "Open with…", None, false, flags.has_image);
         add(ID_REVEAL, "Reveal in File Manager", Some(Action::RevealInExplorer), false, flags.has_image);
         add(ID_PROPERTIES, "Properties…", Some(Action::FileProperties), false, flags.has_image);
+        add(ID_MOVE_TO, "Move to Folder…", Some(Action::MoveToFolder), false, flags.has_image);
         add(ID_DELETE_RECYCLE, "Move to Recycle Bin", Some(Action::DeleteToRecycleBin), false, flags.has_image);
         sep();
         add(ID_SETTINGS, "Settings…", Some(Action::OpenSettings), false, true);
+
+        let _ = SetForegroundWindow(hwnd);
+        let cmd = TrackPopupMenuEx(
+            hmenu,
+            (TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD).0,
+            screen_x,
+            screen_y,
+            hwnd,
+            None,
+        );
+        let _ = DestroyMenu(hmenu);
+        decode_menu_cmd(cmd.0 as usize)
+    }
+}
+
+/// Right-click menu of the folder overview; everything in it applies to the whole selection.
+/// Must be invoked OUTSIDE any `RefCell<WindowState>` borrow.
+pub fn show_overview_context_menu(
+    hwnd: HWND,
+    screen_x: i32,
+    screen_y: i32,
+    config: &AppConfig,
+    flags: &OverviewMenuFlags,
+) -> Option<MenuCommand> {
+    unsafe {
+        let hmenu = CreatePopupMenu().ok()?;
+        let any = flags.selected > 0;
+        let one = flags.selected == 1;
+        let add = |id: usize, text: &str, action: Option<Action>, checked: bool, enabled: bool| {
+            let mut fl = MF_STRING;
+            if checked {
+                fl |= MF_CHECKED;
+            }
+            if !enabled {
+                fl |= MF_GRAYED;
+            }
+            let wide = fmt_menu_label(config, text, action);
+            let _ = AppendMenuW(hmenu, fl, id, PCWSTR(wide.as_ptr()));
+        };
+        let sep = || {
+            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+        };
+
+        add(ID_OVERVIEW_OPEN, "Open\tEnter", None, false, one);
+        add(ID_OVERVIEW_SELECT_ALL, "Select All\tCtrl+A", None, false, true);
+        sep();
+        add(ID_MOVE_TO, "Move to Folder…", Some(Action::MoveToFolder), false, any);
+        add(ID_OVERVIEW_COPY_TO, "Copy to Folder…", None, false, any);
+        add(ID_DELETE_RECYCLE, "Move to Recycle Bin", Some(Action::DeleteToRecycleBin), false, any);
+        sep();
+        let pick = flags.pick_label;
+        add(ID_ACCEPT, "Accept (Pick)", Some(Action::ToggleAccept), pick == Some(3), any);
+        add(ID_REJECT, "Reject", Some(Action::ToggleReject), pick == Some(1), any);
+        add(ID_CLEAR_RATING, "Clear Star Rating", Some(Action::ClearRating), false, any);
+        add(ID_UNDO_META, "Undo Rating / Flag", Some(Action::UndoMetadata), false, flags.can_undo);
+        sep();
+        let copy_label = if flags.selected > 1 { "Copy File Paths" } else { "Copy File Path" };
+        add(ID_COPY_PATH, copy_label, Some(Action::CopyPath), false, any);
+        add(ID_REVEAL, "Reveal in File Manager", Some(Action::RevealInExplorer), false, one);
+        add(ID_PROPERTIES, "Properties…", Some(Action::FileProperties), false, one);
 
         let _ = SetForegroundWindow(hwnd);
         let cmd = TrackPopupMenuEx(
@@ -193,6 +264,7 @@ pub fn show_hamburger_menu(
     always_on_top: bool,
     info_hud_visible: bool,
     slideshow_active: bool,
+    overview_open: bool,
 ) -> Option<MenuCommand> {
     unsafe {
         let hmenu = CreatePopupMenu().ok()?;
@@ -210,15 +282,24 @@ pub fn show_hamburger_menu(
 
         add(ID_OPEN, "Open File…", Some(Action::OpenFile), false);
         sep();
-        add(ID_GALLERY, "Show Gallery Strip", Some(Action::ToggleGallery), gallery_visible);
+        add(ID_OVERVIEW, "Folder Overview", Some(Action::ToggleOverview), overview_open);
+        if !overview_open {
+            add(ID_GALLERY, "Show Gallery Strip", Some(Action::ToggleGallery), gallery_visible);
+        }
         add(ID_SEARCH, "Search Files…", Some(Action::ToggleSearch), false);
         add(ID_FILTER_MENU, "Filter Gallery…", Some(Action::ToggleFilterMenu), false);
         add(ID_CLEAR_FILTERS, "Clear Filters", Some(Action::ClearFilters), false);
+        let sort_label = format!("Sort: {}…", config.sort_order().label());
+        add(ID_SORT_MENU, &sort_label, Some(Action::ToggleSortMenu), false);
         add(ID_TOOLBAR, "Show Top Toolbar", Some(Action::ToggleToolbar), toolbar_visible);
-        add(ID_INFO_HUD, "EXIF & Histogram HUD", Some(Action::ToggleInfoHud), info_hud_visible);
+        if !overview_open {
+            add(ID_INFO_HUD, "EXIF & Histogram HUD", Some(Action::ToggleInfoHud), info_hud_visible);
+        }
         add(ID_FULLSCREEN, "Fullscreen", Some(Action::ToggleFullscreen), fullscreen);
         add(ID_ALWAYS_ON_TOP, "Always on Top", Some(Action::ToggleAlwaysOnTop), always_on_top);
-        add(ID_SLIDESHOW, "Slideshow", Some(Action::ToggleSlideshow), slideshow_active);
+        if !overview_open {
+            add(ID_SLIDESHOW, "Slideshow", Some(Action::ToggleSlideshow), slideshow_active);
+        }
         sep();
         add(ID_SETTINGS, "Settings & Keybinds…", Some(Action::OpenSettings), false);
         add(ID_EXPORT, "Export Settings…", None, false);
@@ -273,15 +354,33 @@ fn decode_menu_cmd(id: usize) -> Option<MenuCommand> {
         ID_FILTER_MENU => Some(MenuCommand::Action(Action::ToggleFilterMenu)),
         ID_CLEAR_FILTERS => Some(MenuCommand::Action(Action::ClearFilters)),
         ID_SEARCH => Some(MenuCommand::Action(Action::ToggleSearch)),
+        ID_SORT_MENU => Some(MenuCommand::Action(Action::ToggleSortMenu)),
         ID_COPY_IMAGE => Some(MenuCommand::Action(Action::CopyImage)),
         ID_DELETE_RECYCLE => Some(MenuCommand::Action(Action::DeleteToRecycleBin)),
         ID_PROPERTIES => Some(MenuCommand::Action(Action::FileProperties)),
+        ID_OVERVIEW => Some(MenuCommand::Action(Action::ToggleOverview)),
+        ID_MOVE_TO => Some(MenuCommand::Action(Action::MoveToFolder)),
+        ID_OVERVIEW_OPEN => Some(MenuCommand::OverviewOpen),
+        ID_OVERVIEW_SELECT_ALL => Some(MenuCommand::OverviewSelectAll),
+        ID_OVERVIEW_COPY_TO => Some(MenuCommand::OverviewCopyTo),
         _ => None,
     }
 }
 
 pub fn copy_path_to_clipboard(hwnd: HWND, path: &Path) -> bool {
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    copy_paths_to_clipboard(hwnd, std::slice::from_ref(&path.to_path_buf()))
+}
+
+/// Copies one path per line.
+pub fn copy_paths_to_clipboard(hwnd: HWND, paths: &[PathBuf]) -> bool {
+    let mut wide: Vec<u16> = Vec::new();
+    for (i, path) in paths.iter().enumerate() {
+        if i > 0 {
+            wide.extend([13, 10]);
+        }
+        wide.extend(path.as_os_str().encode_wide());
+    }
+    wide.push(0);
     let byte_len = wide.len() * std::mem::size_of::<u16>();
     unsafe {
         if OpenClipboard(Some(hwnd)).is_err() {
@@ -349,6 +448,33 @@ pub fn open_image_dialog(owner: HWND) -> Option<PathBuf> {
         let _ = dialog.SetFileTypes(&filter);
         let opts = dialog.GetOptions().ok()?;
         let _ = dialog.SetOptions(opts | FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM);
+        dialog.Show(Some(owner)).ok()?;
+        let item = dialog.GetResult().ok()?;
+        let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let s = pwstr.to_string().ok();
+        CoTaskMemFree(Some(pwstr.0 as *const _));
+        s.map(PathBuf::from)
+    }
+}
+
+/// Lets the user choose a destination folder, starting at `start`.
+pub fn pick_folder_dialog(owner: HWND, title: &str, start: Option<&Path>) -> Option<PathBuf> {
+    let title: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let opts = dialog.GetOptions().ok()?;
+        let _ = dialog.SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
+        let _ = dialog.SetTitle(PCWSTR(title.as_ptr()));
+        if let Some(start) = start {
+            let wide: Vec<u16> =
+                start.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+            if let Ok(item) =
+                SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(wide.as_ptr()), None)
+            {
+                let _ = dialog.SetFolder(&item);
+            }
+        }
         dialog.Show(Some(owner)).ok()?;
         let item = dialog.GetResult().ok()?;
         let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;

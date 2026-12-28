@@ -1,21 +1,27 @@
 use crate::core::decode::is_supported_extension;
-use crate::core::metadata::{is_recent_self_write, RecentSelfWrite};
+use crate::core::metadata::{
+    is_recent_self_write, remove_stale_temp_files, RecentSelfWrite, TMP_MARKER,
+};
 use std::cmp::Ordering;
+use std::collections::BTreeSet;
 use std::fs;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::Arc;
-use std::time::Duration;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
+use std::time::{Duration, Instant};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_NOTIFY_ENUM_DIR, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, ReadDirectoryChangesW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED,
-    FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_INFORMATION, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
+    FILE_NOTIFY_CHANGE_SIZE, FILE_NOTIFY_INFORMATION, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Threading::{
-    CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects, WaitForSingleObject, INFINITE,
+    CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects, INFINITE,
 };
 use windows::Win32::UI::Shell::StrCmpLogicalW;
 use windows::core::PCWSTR;
@@ -29,9 +35,13 @@ pub fn scan_folder_natural(dir: &Path) -> Vec<PathBuf> {
         return Vec::new();
     };
     let mut entries: Vec<(PathBuf, Vec<u16>)> = Vec::new();
+    let mut leftovers = Vec::new();
     for entry in read_dir.flatten() {
         let path = entry.path();
         if !is_supported_extension(&path) {
+            if entry.file_name().to_string_lossy().contains(TMP_MARKER) {
+                leftovers.push(path);
+            }
             continue;
         }
         // `file_type()` uses data already returned by FindFirstFile/FindNextFile (zero extra stat!).
@@ -43,6 +53,10 @@ pub fn scan_folder_natural(dir: &Path) -> Vec<PathBuf> {
         let mut wide: Vec<u16> = entry.file_name().encode_wide().collect();
         wide.push(0);
         entries.push((path, wide));
+    }
+
+    if !leftovers.is_empty() {
+        std::thread::spawn(move || remove_stale_temp_files(leftovers));
     }
 
     entries.sort_by(|a, b| {
@@ -57,7 +71,16 @@ pub fn scan_folder_natural(dir: &Path) -> Vec<PathBuf> {
     entries.into_iter().map(|(p, _)| p).collect()
 }
 
+/// Report changes once the folder has been quiet this long (an editor saving a file causes a
+/// burst of events), but never hold them back longer than `MAX_CHANGE_DELAY`.
+const CHANGE_QUIET_MS: u32 = 120;
+const MAX_CHANGE_DELAY: Duration = Duration::from_millis(1000);
+/// Least time between two reports, so a program that keeps writing to the folder does not keep
+/// the viewer busy with rescans and reloads. The first change is still reported at once.
+const MIN_REPORT_GAP: Duration = Duration::from_millis(2000);
+
 /// Non-blocking directory watcher using `ReadDirectoryChangesW` with a clean shutdown event.
+/// `on_change` receives every image file that was added, removed, renamed or rewritten.
 pub struct FolderWatcher {
     stop_flag: Arc<AtomicBool>,
     stop_event_raw: isize,
@@ -67,7 +90,7 @@ pub struct FolderWatcher {
 impl FolderWatcher {
     pub fn start<F>(dir: PathBuf, recent_self_write: RecentSelfWrite, on_change: F) -> Option<Self>
     where
-        F: Fn() + Send + 'static,
+        F: Fn(Vec<PathBuf>) + Send + 'static,
     {
         let stop_event = unsafe { CreateEventW(None, true, false, None).ok()? };
         let stop_event_raw = stop_event.0 as isize;
@@ -119,12 +142,18 @@ impl Drop for FolderWatcher {
     }
 }
 
-fn should_trigger_rescan(bytes: &[u8], recent_self_write: &RecentSelfWrite) -> bool {
-    // Buffer overflow reported by ReadDirectoryChangesW -> safely rescan.
+/// Adds the names of externally changed image files to `changed`. Returns true if the UI has to
+/// be told, which includes a buffer overflow, where individual names are lost.
+fn collect_changes(
+    bytes: &[u8],
+    recent_self_write: &RecentSelfWrite,
+    changed: &mut BTreeSet<String>,
+) -> bool {
     if bytes.is_empty() {
         return true;
     }
 
+    let mut relevant = false;
     let mut offset = 0usize;
     let name_field_off = std::mem::offset_of!(FILE_NOTIFY_INFORMATION, FileName);
     let align = std::mem::align_of::<FILE_NOTIFY_INFORMATION>();
@@ -143,16 +172,17 @@ fn should_trigger_rescan(bytes: &[u8], recent_self_write: &RecentSelfWrite) -> b
                 .map(|c| u16::from_le_bytes([c[0], c[1]]))
                 .collect();
             let file_name = String::from_utf16_lossy(&u16_vec);
-            let lower = file_name.to_ascii_lowercase();
-            let is_temp = lower.contains(".imgview.tmp.");
+            let lower = file_name.to_lowercase();
+            let is_temp = lower.contains(TMP_MARKER);
             let is_xmp = lower.ends_with(".xmp");
             let is_self = is_recent_self_write(
                 recent_self_write,
                 &file_name,
                 Duration::from_millis(2000),
             );
-            if !is_temp && !is_xmp && !is_self && is_supported_extension(Path::new(&file_name)) {
-                return true;
+            if !is_temp && !is_self && (is_xmp || is_supported_extension(Path::new(&file_name))) {
+                changed.insert(file_name);
+                relevant = true;
             }
         }
         if info.NextEntryOffset == 0 {
@@ -164,7 +194,7 @@ fn should_trigger_rescan(bytes: &[u8], recent_self_write: &RecentSelfWrite) -> b
         }
         offset = next;
     }
-    false
+    relevant
 }
 
 fn watch_loop<F>(
@@ -174,7 +204,7 @@ fn watch_loop<F>(
     recent_self_write: &RecentSelfWrite,
     on_change: F,
 ) where
-    F: Fn(),
+    F: Fn(Vec<PathBuf>),
 {
     let wide_dir: Vec<u16> = dir.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
     let dir_handle = unsafe {
@@ -204,6 +234,16 @@ fn watch_loop<F>(
     let stop_event = HANDLE(stop_event_raw as *mut std::ffi::c_void);
     // DWORD-aligned (4-byte) buffer required by ReadDirectoryChangesW.
     let mut buffer = vec![0u32; 4096];
+    let mut changed: BTreeSet<String> = BTreeSet::new();
+    let mut pending_since: Option<Instant> = None;
+    let mut last_report: Option<Instant> = None;
+    let gap_left = |last: Option<Instant>| {
+        last.map_or(Duration::ZERO, |t| MIN_REPORT_GAP.saturating_sub(t.elapsed()))
+    };
+    let flush = |changed: &mut BTreeSet<String>, pending_since: &mut Option<Instant>| {
+        *pending_since = None;
+        on_change(std::mem::take(changed).iter().map(|n| dir.join(n)).collect());
+    };
 
     while !stop_flag.load(AtomicOrdering::Acquire) {
         unsafe {
@@ -220,7 +260,9 @@ fn watch_loop<F>(
                 buffer.as_mut_ptr() as *mut _,
                 buf_bytes_len,
                 false,
-                FILE_NOTIFY_CHANGE_FILE_NAME,
+                FILE_NOTIFY_CHANGE_FILE_NAME
+                    | FILE_NOTIFY_CHANGE_LAST_WRITE
+                    | FILE_NOTIFY_CHANGE_SIZE,
                 None,
                 Some(&mut overlapped),
                 None,
@@ -231,13 +273,33 @@ fn watch_loop<F>(
         }
 
         let handles = [io_event, stop_event];
-        let wait_res = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
+        let wait_res = loop {
+            let timeout = if pending_since.is_some() {
+                // +1: rounding down would wake just before the gap is over.
+                CHANGE_QUIET_MS.max(gap_left(last_report).as_millis() as u32 + 1)
+            } else {
+                INFINITE
+            };
+            let res = unsafe { WaitForMultipleObjects(&handles, false, timeout) };
+            if res != WAIT_TIMEOUT {
+                break res;
+            }
+            flush(&mut changed, &mut pending_since);
+            last_report = Some(Instant::now());
+        };
         if wait_res == WAIT_OBJECT_0 {
             let mut bytes_transferred = 0u32;
             let ok = unsafe {
                 GetOverlappedResult(dir_handle, &overlapped, &mut bytes_transferred, false)
             };
-            if ok.is_ok() && !stop_flag.load(AtomicOrdering::Acquire) {
+            // Network shares report a buffer overflow as an error; treat it like the empty result
+            // local drives give, which means "something changed, rescan".
+            let overflowed =
+                matches!(&ok, Err(e) if e.code() == ERROR_NOTIFY_ENUM_DIR.to_hresult());
+            if overflowed {
+                bytes_transferred = 0;
+            }
+            if (ok.is_ok() || overflowed) && !stop_flag.load(AtomicOrdering::Acquire) {
                 let raw_bytes = unsafe {
                     std::slice::from_raw_parts(
                         buffer.as_ptr() as *const u8,
@@ -245,13 +307,14 @@ fn watch_loop<F>(
                     )
                 };
                 let valid_len = (bytes_transferred as usize).min(raw_bytes.len());
-                if should_trigger_rescan(&raw_bytes[..valid_len], recent_self_write) {
-                    // Interruptible 80 ms debounce so Drop returns immediately without sleeping!
-                    let w = unsafe { WaitForSingleObject(stop_event, 80) };
-                    if w == WAIT_OBJECT_0 || stop_flag.load(AtomicOrdering::Acquire) {
-                        break;
-                    }
-                    on_change();
+                if collect_changes(&raw_bytes[..valid_len], recent_self_write, &mut changed) {
+                    pending_since.get_or_insert_with(Instant::now);
+                }
+                if pending_since.is_some_and(|t| t.elapsed() >= MAX_CHANGE_DELAY)
+                    && gap_left(last_report).is_zero()
+                {
+                    flush(&mut changed, &mut pending_since);
+                    last_report = Some(Instant::now());
                 }
             }
         } else {
@@ -274,6 +337,67 @@ fn watch_loop<F>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn watcher_reports_rewritten_images_but_not_our_own_writes() {
+        use crate::core::metadata::record_self_write;
+        let dir = std::env::temp_dir().join(format!("imgview_watch_test_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (edited, own) = (dir.join("edited.jpg"), dir.join("own.jpg"));
+        fs::write(&edited, b"1").unwrap();
+        fs::write(&own, b"1").unwrap();
+
+        let recent = RecentSelfWrite::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let watcher = FolderWatcher::start(dir.clone(), Arc::clone(&recent), move |paths| {
+            let _ = tx.send(paths);
+        })
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(300)); // let the watch get armed
+        record_self_write(&recent, "own.jpg");
+        fs::write(&own, b"22").unwrap();
+        fs::write(&edited, b"22").unwrap();
+
+        let paths = rx.recv_timeout(Duration::from_secs(10)).expect("in-place edit is reported");
+        assert_eq!(paths, vec![edited]);
+        // External `.xmp` sidecar edits are reported too, while our own `.xmp` writes are ignored.
+        let (ext_xmp, own_xmp) = (dir.join("raw.xmp"), dir.join("own.xmp"));
+        record_self_write(&recent, "own.xmp");
+        fs::write(&own_xmp, b"<x/>").unwrap();
+        fs::write(&ext_xmp, b"<x/>").unwrap();
+        let xmp_paths = rx.recv_timeout(Duration::from_secs(10)).expect("external xmp edit is reported");
+        assert_eq!(xmp_paths, vec![ext_xmp]);
+        drop(watcher);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn constant_writes_are_reported_at_a_limited_rate() {
+        let dir = std::env::temp_dir().join(format!("imgview_watch_rate_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("busy.jpg");
+        fs::write(&file, b"1").unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let watcher = FolderWatcher::start(dir.clone(), RecentSelfWrite::default(), move |_| {
+            let _ = tx.send(Instant::now());
+        })
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(300)); // let the watch get armed
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(4500) {
+            fs::write(&file, b"22").unwrap();
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let last_write = Instant::now();
+        std::thread::sleep(Duration::from_millis(2500));
+        drop(watcher);
+        let reports: Vec<Instant> = rx.try_iter().collect();
+        assert!((2..=4).contains(&reports.len()), "{} reports", reports.len());
+        assert!(reports[0] - start < Duration::from_millis(1500), "first change is prompt");
+        assert!(reports.windows(2).all(|w| w[1] - w[0] >= Duration::from_millis(1950)));
+        assert!(*reports.last().unwrap() > last_write, "the final state is always reported");
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn scans_real_test_assets_in_natural_order() {

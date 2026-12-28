@@ -1,11 +1,12 @@
 use crate::core::canvas::ViewTransform;
 use crate::core::config::{
     AccentColor, Action, AppConfig, CanvasBackground, DoubleClickAction, FileManagerPreference,
-    TitlebarField, TrackpadZoomModifier, WheelBehavior,
+    SortKey, SortOrder, TitlebarField, TrackpadZoomModifier, WheelBehavior,
 };
 use crate::core::decode::ImageMeta;
 use crate::core::folder::FilterOption;
 use crate::core::metadata::ImageRatingMeta;
+use crate::core::overview::OverviewButton;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -24,6 +25,10 @@ pub enum MenuCommand {
     CopyPath,
     ExportConfig,
     ImportConfig,
+    /// The following only appear in the folder overview's context menu.
+    OverviewOpen,
+    OverviewSelectAll,
+    OverviewCopyTo,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -46,6 +51,15 @@ pub struct ContextMenuFlags {
     pub can_undo_meta: bool,
 }
 
+/// What the folder overview's context menu needs to know about the selection.
+#[derive(Debug, Clone, Copy)]
+pub struct OverviewMenuFlags {
+    pub selected: usize,
+    /// The flag shared by the whole selection, if any.
+    pub pick_label: Option<u8>,
+    pub can_undo: bool,
+}
+
 pub enum GalleryDragState {
     Scrollbar {
         grab_offset_dip: f32,
@@ -58,15 +72,36 @@ pub enum GalleryDragState {
     },
 }
 
+/// Finds the XMP sidecar to delete along with `path`. A `NAME.xmp` that other images of the same
+/// name also use (a RAW + JPEG pair) is left alone: it usually holds the RAW's develop settings.
+#[cfg_attr(windows, allow(dead_code))]
 pub fn find_sidecar_if_exists(path: &Path) -> Option<PathBuf> {
     let stem = path.with_extension("xmp");
-    if stem.is_file() {
+    if stem.is_file() && !has_same_stem_sibling(path) {
         return Some(stem);
     }
     let mut appended = path.as_os_str().to_os_string();
     appended.push(".xmp");
     let full = PathBuf::from(appended);
     full.is_file().then_some(full)
+}
+
+#[cfg_attr(windows, allow(dead_code))]
+fn has_same_stem_sibling(path: &Path) -> bool {
+    let (Some(dir), Some(stem)) = (path.parent(), path.file_stem()) else {
+        return false;
+    };
+    let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        // Cannot tell, so assume the sidecar is shared rather than deleting someone's edits.
+        return true;
+    };
+    entries.flatten().any(|e| {
+        let other = PathBuf::from(e.file_name());
+        other.file_stem().is_some_and(|s| s.eq_ignore_ascii_case(stem))
+            && !path.file_name().is_some_and(|n| other.as_os_str().eq_ignore_ascii_case(n))
+            && crate::core::decode::is_supported_extension(&other)
+    })
 }
 
 pub fn fit_rect_inside(bounds: DipRect, w: u32, h: u32) -> DipRect {
@@ -262,6 +297,8 @@ pub enum ToolbarIcon {
     RawDemosaic,
     Gallery,
     Filter,
+    Sort,
+    Overview,
     Reveal,
     OpenFile,
     Menu,
@@ -281,6 +318,9 @@ pub struct ToolbarLayout {
     pub separators_x: Vec<f32>,
 }
 
+/// One toolbar button: icon, active, enabled.
+type ToolbarSpec = (ToolbarIcon, bool, bool);
+
 /// Computes the centered dark Fluent toolbar layout.
 #[allow(clippy::too_many_arguments)]
 pub fn compute_toolbar_layout(
@@ -294,14 +334,9 @@ pub fn compute_toolbar_layout(
     raw_demosaic_active: bool,
     gallery_active: bool,
     filter_active: bool,
+    sort_active: bool,
 ) -> ToolbarLayout {
-    const BTN_W: f32 = 32.0;
-    const BTN_H: f32 = 28.0;
-    const GAP: f32 = 4.0;
-    const SEP_GAP: f32 = 12.0;
-    let y = (TOOLBAR_HEIGHT_DIP - BTN_H) * 0.5;
-
-    let groups: &[&[(ToolbarIcon, bool, bool)]] = &[
+    layout_toolbar_groups(client_w_dip, &[
         &[
             (ToolbarIcon::Prev, false, can_prev),
             (ToolbarIcon::Next, false, can_next),
@@ -321,16 +356,55 @@ pub fn compute_toolbar_layout(
             (ToolbarIcon::RawDemosaic, raw_demosaic_active, is_raw),
             (ToolbarIcon::Gallery, gallery_active, true),
             (ToolbarIcon::Filter, filter_active, true),
+            (ToolbarIcon::Sort, sort_active, true),
+            (ToolbarIcon::Overview, false, true),
             (ToolbarIcon::Reveal, false, true),
         ],
-    ];
+    ])
+}
 
-    let total_buttons: usize = groups.iter().map(|g| g.len()).sum();
-    let total_w = (total_buttons as f32) * BTN_W
-        + ((total_buttons.saturating_sub(groups.len())) as f32) * GAP
-        + ((groups.len().saturating_sub(1)) as f32) * SEP_GAP;
+/// Toolbar while the folder overview is open: only what applies to the grid.
+pub fn compute_overview_toolbar_layout(
+    client_w_dip: f32,
+    filter_active: bool,
+    sort_active: bool,
+) -> ToolbarLayout {
+    layout_toolbar_groups(client_w_dip, &[&[
+        (ToolbarIcon::Overview, true, true),
+        (ToolbarIcon::Filter, filter_active, true),
+        (ToolbarIcon::Sort, sort_active, true),
+    ]])
+}
 
+fn layout_toolbar_groups(client_w_dip: f32, all_groups: &[&[ToolbarSpec]]) -> ToolbarLayout {
+    const BTN_W: f32 = 32.0;
+    const BTN_H: f32 = 28.0;
+    const GAP: f32 = 4.0;
+    const SEP_GAP: f32 = 12.0;
+    let y = (TOOLBAR_HEIGHT_DIP - BTN_H) * 0.5;
+
+    let mut groups = all_groups.to_vec();
+    let width_of = |groups: &[&[ToolbarSpec]]| {
+        let buttons: usize = groups.iter().map(|g| g.len()).sum();
+        (buttons as f32) * BTN_W
+            + ((buttons.saturating_sub(groups.len())) as f32) * GAP
+            + ((groups.len().saturating_sub(1)) as f32) * SEP_GAP
+    };
     let right_reserved = BTN_W * 2.0 + GAP + 20.0;
+    // In narrow windows, drop rotate/flip and then zoom (both also in the menu and on keys)
+    // rather than let the buttons cover Open and Menu on the right.
+    while groups.len() > 2 && width_of(&groups) + 10.0 > client_w_dip - right_reserved {
+        groups.remove(1);
+    }
+    // Still too narrow: Reveal and Overview, last in their group, are in the menu and on a key.
+    while width_of(&groups) + 10.0 > client_w_dip - right_reserved
+        && let Some(last) = groups.last_mut()
+        && last.len() > 4
+    {
+        *last = &last[..last.len() - 1];
+    }
+    let total_buttons: usize = groups.iter().map(|g| g.len()).sum();
+    let total_w = width_of(&groups);
     let mut x = ((client_w_dip - total_w) * 0.5)
         .min(client_w_dip - right_reserved - total_w)
         .max(10.0);
@@ -707,11 +781,39 @@ pub fn toolbar_tooltip(icon: ToolbarIcon, config: &AppConfig) -> String {
         }
         ToolbarIcon::Gallery => fmt_shortcut(config, "Gallery Strip", Some(Action::ToggleGallery)),
         ToolbarIcon::Filter => fmt_shortcut(config, "Filter Gallery", Some(Action::ToggleFilterMenu)),
+        ToolbarIcon::Sort => fmt_shortcut(config, "Sort Gallery", Some(Action::ToggleSortMenu)),
+        ToolbarIcon::Overview => {
+            fmt_shortcut(config, "Folder Overview", Some(Action::ToggleOverview))
+        }
         ToolbarIcon::Reveal => {
             fmt_shortcut(config, "Reveal in File Manager", Some(Action::RevealInExplorer))
         }
         ToolbarIcon::OpenFile => fmt_shortcut(config, "Open File", Some(Action::OpenFile)),
         ToolbarIcon::Menu => "Menu & Settings".to_string(),
+    }
+}
+
+pub fn overview_tooltip(button: OverviewButton, config: &AppConfig) -> String {
+    match button {
+        OverviewButton::SelectAll => "Select all shown images (Ctrl+A)".to_string(),
+        OverviewButton::MoveTo => {
+            fmt_shortcut(config, "Move selected images to a folder", Some(Action::MoveToFolder))
+        }
+        OverviewButton::CopyTo => "Copy selected images to a folder".to_string(),
+        #[cfg(windows)]
+        OverviewButton::Recycle => {
+            fmt_shortcut(config, "Move to Recycle Bin", Some(Action::DeleteToRecycleBin))
+        }
+        #[cfg(not(windows))]
+        OverviewButton::Recycle => {
+            fmt_shortcut(config, "Move to Trash", Some(Action::DeleteToRecycleBin))
+        }
+        OverviewButton::SmallerCards => {
+            fmt_shortcut(config, "Smaller thumbnails", Some(Action::ZoomOut))
+        }
+        OverviewButton::LargerCards => {
+            fmt_shortcut(config, "Larger thumbnails", Some(Action::ZoomIn))
+        }
     }
 }
 
@@ -1494,16 +1596,17 @@ pub struct SearchBarLayout {
     pub close_rect: DipRect,
 }
 
+/// `bottom_bar_h_dip`: height of the gallery strip or overview action bar below it, or 0.
 pub fn compute_search_bar_layout(
     client_w_dip: f32,
     client_h_dip: f32,
-    show_gallery: bool,
+    bottom_bar_h_dip: f32,
 ) -> SearchBarLayout {
     let w = (client_w_dip - 24.0).clamp(220.0, 480.0);
     let h = SEARCH_BAR_HEIGHT_DIP;
     let x = ((client_w_dip - w) * 0.5).max(8.0);
-    let bottom = if show_gallery {
-        (client_h_dip - GALLERY_HEIGHT_DIP - 6.0).max(TOOLBAR_HEIGHT_DIP + h + 6.0)
+    let bottom = if bottom_bar_h_dip > 0.0 {
+        (client_h_dip - bottom_bar_h_dip - 6.0).max(TOOLBAR_HEIGHT_DIP + h + 6.0)
     } else {
         (client_h_dip - 12.0).max(TOOLBAR_HEIGHT_DIP + h + 6.0)
     };
@@ -1559,6 +1662,29 @@ pub struct FilterMenuLayout {
     pub hits: Vec<FilterMenuHitbox>,
 }
 
+/// Left and top edge of a dropdown card: centered below its toolbar button, or at the top of the
+/// window while the toolbar is hidden.
+fn dropdown_origin(
+    toolbar: &ToolbarLayout,
+    icon: ToolbarIcon,
+    card_w: f32,
+    client_w_dip: f32,
+    show_toolbar: bool,
+) -> (f32, f32) {
+    let anchor_cx = toolbar
+        .buttons
+        .iter()
+        .find(|b| b.icon == icon)
+        .map_or(client_w_dip * 0.5, |b| (b.rect.left + b.rect.right) * 0.5);
+    let x = (anchor_cx - card_w * 0.5).clamp(8.0, (client_w_dip - card_w - 8.0).max(8.0));
+    let top = if show_toolbar {
+        TOOLBAR_HEIGHT_DIP + 4.0
+    } else {
+        10.0
+    };
+    (x, top)
+}
+
 pub fn compute_filter_menu_layout(
     toolbar: &ToolbarLayout,
     client_w_dip: f32,
@@ -1573,18 +1699,8 @@ pub fn compute_filter_menu_layout(
 
     let inner_w = CARD_W - PAD_X * 2.0;
 
-    // Anchor horizontally centered on the Filter toolbar button (or top-center if toolbar hidden).
-    let anchor_cx = toolbar
-        .buttons
-        .iter()
-        .find(|b| b.icon == ToolbarIcon::Filter)
-        .map_or(client_w_dip * 0.5, |b| (b.rect.left + b.rect.right) * 0.5);
-    let x = (anchor_cx - CARD_W * 0.5).clamp(8.0, (client_w_dip - CARD_W - 8.0).max(8.0));
-    let top = if show_toolbar {
-        TOOLBAR_HEIGHT_DIP + 4.0
-    } else {
-        10.0
-    };
+    let (x, top) =
+        dropdown_origin(toolbar, ToolbarIcon::Filter, CARD_W, client_w_dip, show_toolbar);
 
     let mut hits = Vec::with_capacity(16);
     let mut y = top + 8.0;
@@ -1688,15 +1804,187 @@ pub fn hit_test_filter_menu(layout: &FilterMenuLayout, x_dip: f32, y_dip: f32) -
         .map(|hb| hb.hit)
 }
 
+/// Sort dropdown state, anchored below the Sort toolbar button.
+#[derive(Debug, Clone, Default)]
+pub struct SortMenuState {
+    pub open: bool,
+    pub hovered_hit: Option<SortMenuHit>,
+}
+
+impl SortMenuState {
+    pub fn close(&mut self) {
+        *self = Self::default();
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortMenuHit {
+    Key(SortKey),
+    Descending(bool),
+}
+
+impl SortMenuHit {
+    pub fn label(self, order: SortOrder) -> &'static str {
+        match self {
+            Self::Key(key) => key.label(),
+            Self::Descending(descending) => order.key.direction_label(descending),
+        }
+    }
+
+    pub fn is_selected(self, order: SortOrder) -> bool {
+        match self {
+            Self::Key(key) => key == order.key,
+            Self::Descending(descending) => descending == order.descending,
+        }
+    }
+
+    pub fn apply(self, config: &mut AppConfig) {
+        match self {
+            Self::Key(key) => config.sort_key = key,
+            Self::Descending(descending) => config.sort_descending = descending,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SortMenuLayout {
+    pub card_rect: DipRect,
+    pub header_rect: DipRect,
+    pub key_header_y: f32,
+    pub direction_header_y: f32,
+    pub footer_rect: DipRect,
+    pub hits: Vec<(DipRect, SortMenuHit)>,
+}
+
+pub fn compute_sort_menu_layout(
+    toolbar: &ToolbarLayout,
+    client_w_dip: f32,
+    client_h_dip: f32,
+    show_toolbar: bool,
+) -> SortMenuLayout {
+    const CARD_W: f32 = 210.0;
+    const PAD_X: f32 = 12.0;
+    const ROW_H: f32 = 24.0;
+
+    let inner_w = CARD_W - PAD_X * 2.0;
+    let (x, top) = dropdown_origin(toolbar, ToolbarIcon::Sort, CARD_W, client_w_dip, show_toolbar);
+    let row = |y: f32| DipRect::new(x + PAD_X - 4.0, y, inner_w + 8.0, ROW_H);
+
+    let mut hits = Vec::with_capacity(5);
+    let mut y = top + 8.0;
+    let header_rect = DipRect::new(x + PAD_X, y, inner_w, 22.0);
+    y += 28.0;
+
+    let key_header_y = y;
+    y += 16.0;
+    for key in SortKey::ALL {
+        hits.push((row(y), SortMenuHit::Key(key)));
+        y += ROW_H;
+    }
+    y += 8.0;
+
+    let direction_header_y = y;
+    y += 16.0;
+    for descending in [false, true] {
+        hits.push((row(y), SortMenuHit::Descending(descending)));
+        y += ROW_H;
+    }
+    y += 6.0;
+
+    let footer_rect = DipRect::new(x + PAD_X, y, inner_w, 18.0);
+    y += 24.0;
+
+    let card_h = (y - top).min((client_h_dip - top - 8.0).max(120.0));
+    SortMenuLayout {
+        card_rect: DipRect::new(x, top, CARD_W, card_h),
+        header_rect,
+        key_header_y,
+        direction_header_y,
+        footer_rect,
+        hits,
+    }
+}
+
+pub fn sort_menu_footer(config: &AppConfig) -> String {
+    config
+        .keybinds
+        .get(&Action::ReverseSort)
+        .map(|c| format!("{} reverses the order", c.display()))
+        .unwrap_or_default()
+}
+
+pub fn hit_test_sort_menu(layout: &SortMenuLayout, x_dip: f32, y_dip: f32) -> Option<SortMenuHit> {
+    if !layout.card_rect.contains(x_dip, y_dip) {
+        return None;
+    }
+    layout
+        .hits
+        .iter()
+        .find(|(rect, _)| rect.contains(x_dip, y_dip))
+        .map(|&(_, hit)| hit)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    fn sort_menu_picks_key_and_direction() {
+        let toolbar = compute_toolbar_layout(
+            1280.0, true, true, true, false, true, true, false, true, false, true,
+        );
+        let button = toolbar.buttons.iter().find(|b| b.icon == ToolbarIcon::Sort).unwrap();
+        let menu = compute_sort_menu_layout(&toolbar, 1280.0, 800.0, true);
+        assert!(menu.card_rect.top >= button.rect.bottom);
+        assert!(menu.card_rect.contains(button.rect.left, menu.card_rect.top));
+        assert!(menu.footer_rect.bottom <= menu.card_rect.bottom);
+
+        let mut config = AppConfig::default();
+        for wanted in [SortMenuHit::Key(SortKey::Size), SortMenuHit::Descending(true)] {
+            let (rect, _) = menu.hits.iter().find(|(_, h)| *h == wanted).unwrap();
+            let hit = hit_test_sort_menu(&menu, rect.left + 5.0, rect.top + 5.0).unwrap();
+            assert!(!hit.is_selected(config.sort_order()));
+            hit.apply(&mut config);
+            assert!(hit.is_selected(config.sort_order()));
+        }
+        assert_eq!(config.sort_order().label(), "Size (largest first)");
+        assert_eq!(
+            SortMenuHit::Descending(true).label(config.sort_order()),
+            "Largest first"
+        );
+        assert_eq!(hit_test_sort_menu(&menu, menu.card_rect.left - 1.0, 100.0), None);
+    }
+
+    #[test]
+    fn toolbar_buttons_do_not_overlap_in_the_smallest_window() {
+        let toolbar = compute_toolbar_layout(
+            320.0, true, true, true, false, true, true, false, true, false, false,
+        );
+        for pair in toolbar.buttons.windows(2) {
+            assert!(pair[0].rect.right <= pair[1].rect.left + 0.01);
+        }
+        assert!(toolbar.buttons.iter().any(|b| b.icon == ToolbarIcon::Sort));
+    }
+
+    #[test]
+    fn overview_toolbar_keeps_its_controls_in_the_smallest_window() {
+        let layout = compute_overview_toolbar_layout(320.0, true, false);
+        for icon in [ToolbarIcon::Overview, ToolbarIcon::Filter, ToolbarIcon::Sort, ToolbarIcon::Menu] {
+            assert!(layout.buttons.iter().any(|b| b.icon == icon), "{icon:?} missing");
+        }
+        for (i, a) in layout.buttons.iter().enumerate() {
+            assert!(a.rect.left >= 0.0 && a.rect.right <= 320.0);
+            for b in &layout.buttons[i + 1..] {
+                assert!(a.rect.right <= b.rect.left || b.rect.right <= a.rect.left);
+            }
+        }
+    }
+
+    #[test]
     fn toolbar_layout_keeps_buttons_in_bounds_and_non_overlapping() {
         let layout =
-            compute_toolbar_layout(1280.0, true, true, true, false, true, true, false, true, false);
-        assert_eq!(layout.buttons.len(), 15);
+            compute_toolbar_layout(1280.0, true, true, true, false, true, true, false, true, false, false);
+        assert_eq!(layout.buttons.len(), 17);
         for pair in layout.buttons.windows(2) {
             assert!(
                 pair[0].rect.right <= pair[1].rect.left + 0.01,
@@ -1729,6 +2017,21 @@ mod tests {
         assert_eq!(vis.len(), 3);
         assert_eq!(vis[0].index, 0);
         assert_eq!(vis[2].index, 2);
+    }
+
+    #[test]
+    fn sidecar_shared_by_raw_and_jpeg_is_not_deleted_with_one_of_them() {
+        let dir = std::env::temp_dir().join(format!("imgview_sidecar_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (raw, jpg, xmp) = (dir.join("a.cr3"), dir.join("a.jpg"), dir.join("a.xmp"));
+        for p in [&raw, &jpg, &xmp] {
+            std::fs::write(p, b"x").unwrap();
+        }
+        assert_eq!(find_sidecar_if_exists(&jpg), None);
+        assert_eq!(find_sidecar_if_exists(&raw), None);
+        std::fs::remove_file(&jpg).unwrap();
+        assert_eq!(find_sidecar_if_exists(&raw), Some(xmp));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

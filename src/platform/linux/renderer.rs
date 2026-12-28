@@ -8,11 +8,13 @@ use crate::core::decode::{downscale_bgra_box, DecodeMode, ImageMeta, MAX_GPU_TEX
 use crate::core::folder::{FilterOption, GalleryFilter};
 use crate::core::histogram::HistogramData;
 use crate::core::metadata::{ImageRatingMeta, PICK_ACCEPTED, PICK_REJECTED};
+use crate::core::overview::{check_rect, OverviewFrame, OverviewHit, OVERVIEW_BAR_HEIGHT_DIP};
 use crate::core::thumbnails::DecodedThumbnail;
 use crate::core::ui::{
     compute_filter_menu_layout, compute_search_bar_layout, compute_settings_layout,
+    compute_sort_menu_layout, sort_menu_footer,
     fill_rect_cover, fit_rect_inside, format_exposure_summary, ordered_titlebar_fields,
-    truncate_middle, DipRect, FilterMenuHit, FilterMenuState, GalleryState, SearchBarState,
+    truncate_middle, DipRect, FilterMenuHit, FilterMenuState, GalleryItemLayout, GalleryState, SearchBarState, SortMenuState,
     SettingsState, SettingsTab, ToolbarIcon, ToolbarLayout, TooltipState, GALLERY_HEIGHT_DIP,
     SEARCH_BAR_HEIGHT_DIP, SEPARATORS, TITLEBAR_ROW_H_DIP, TITLEBAR_ROW_PITCH_DIP,
     TOOLBAR_HEIGHT_DIP,
@@ -33,6 +35,17 @@ use winit::window::Window;
 const MAX_VRAM_CACHE_BYTES: usize = 400 * 1024 * 1024;
 const MAX_VRAM_TEXTURES: usize = 16;
 const MAX_VRAM_THUMBNAILS: usize = 1024;
+const MAX_OVERVIEW_THUMB_BYTES: usize = 192 * 1024 * 1024;
+
+const COL_BORDER: [f32; 4] = [0.225, 0.230, 0.260, 1.0];
+const COL_HOVER: [f32; 4] = [0.24, 0.25, 0.29, 1.0];
+const COL_BADGE_BG: [f32; 4] = [0.06, 0.06, 0.08, 0.80];
+const COL_GREEN: [f32; 4] = [0.20, 0.78, 0.46, 0.95];
+const COL_RED: [f32; 4] = [0.90, 0.30, 0.32, 0.95];
+const COL_MUTED: [f32; 4] = [0.62, 0.65, 0.70, 1.0];
+const TXT_PRIMARY: [u8; 4] = [230, 235, 242, 255];
+const TXT_MUTED: [u8; 4] = [158, 166, 178, 255];
+const TXT_GOLD: [u8; 4] = [250, 199, 56, 255];
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -47,6 +60,8 @@ struct ImageUniforms {
     orient: [f32; 4],
     /// (draw_checker, surface_is_srgb, _pad, _pad)
     flags: [f32; 4],
+    /// Configured canvas background in sRGB (linearized alongside output when `surface_is_srgb`).
+    bg_color: [f32; 4],
 }
 
 #[repr(C)]
@@ -89,6 +104,7 @@ struct ImageUniforms {
     camera: vec4<f32>,
     orient: vec4<f32>,
     flags: vec4<f32>,
+    bg_color: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: ImageUniforms;
@@ -179,7 +195,6 @@ fn sample_catmull_rom(tex_px: vec2<f32>, tex_size: vec2<f32>) -> vec4<f32> {
 
 @fragment
 fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
-    let bg = vec3<f32>(0.118, 0.120, 0.135);
     let vp_center = vec2<f32>(
         u.viewport.x + u.viewport.z * 0.5,
         u.viewport.y + u.viewport.w * 0.5,
@@ -218,7 +233,7 @@ fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
         // color.rgb is premultiplied BGRA8
         out_rgb = color.rgb + checker * (1.0 - color.a);
     } else {
-        out_rgb = color.rgb + bg * (1.0 - color.a);
+        out_rgb = color.rgb + u.bg_color.rgb * (1.0 - color.a);
     }
 
     return vec4<f32>(maybe_linearize(out_rgb, u.flags.y), 1.0);
@@ -324,12 +339,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         if (out_a <= 0.001) {
             discard;
         }
-        let rgb = (in.fill.rgb * fill_a + in.border.rgb * border_a) / out_a;
-        return vec4<f32>(maybe_linearize(rgb, in.params.z), out_a);
+        let fill_rgb = maybe_linearize(in.fill.rgb, in.params.z);
+        let border_rgb = maybe_linearize(in.border.rgb, in.params.z);
+        return vec4<f32>(fill_rgb * fill_a + border_rgb * border_a, out_a);
     }
 
     color.a = color.a * outer_alpha;
-    return vec4<f32>(maybe_linearize(color.rgb, in.params.z), color.a);
+    return vec4<f32>(maybe_linearize(color.rgb, in.params.z) * color.a, color.a);
 }
 "#;
 
@@ -418,6 +434,40 @@ struct CachedThumbEntry {
     has_alpha: bool,
 }
 
+/// Sharper thumbnail for the folder overview, kept apart from the strip's so that opening the
+/// overview never evicts anything normal viewing relies on.
+struct OverviewThumb {
+    entry: CachedThumbEntry,
+    /// Longest side it was decoded for.
+    dim: u32,
+    bytes: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CardHighlight {
+    None,
+    /// Keyboard cursor of the overview.
+    Cursor,
+    /// Active image of the strip, selected image of the overview.
+    Accent,
+}
+
+/// Where the parts of a card go; later layers cover earlier ones.
+struct CardLayers<'a> {
+    rects: &'a mut Vec<RectInstance>,
+    thumbs: &'a mut Vec<(PathBuf, ThumbUniforms)>,
+    overlay: &'a mut Vec<RectInstance>,
+    texts: &'a mut Vec<TextSpec>,
+}
+
+/// What all cards of one frame have in common.
+struct CardFrame<'a> {
+    config: &'a AppConfig,
+    scale: f32,
+    surface_px: [f32; 2],
+    is_srgb: f32,
+}
+
 struct TextSpec {
     text: String,
     rect: DipRect,
@@ -442,6 +492,7 @@ pub struct RenderFrameParams<'a> {
     pub gallery_total_count: usize,
     pub gallery_filter: &'a GalleryFilter,
     pub filter_menu: &'a FilterMenuState,
+    pub sort_menu: &'a SortMenuState,
     pub search_bar: &'a SearchBarState,
     pub active_folder_index: Option<usize>,
     pub ratings: &'a HashMap<PathBuf, ImageRatingMeta>,
@@ -458,6 +509,8 @@ pub struct RenderFrameParams<'a> {
     pub interactive_motion: bool,
     pub status_hint: Option<&'a str>,
     pub suppress_empty_prompt: bool,
+    /// Set while the folder overview covers the canvas and gallery strip.
+    pub overview: Option<OverviewFrame<'a>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -487,6 +540,8 @@ pub struct WgpuRenderer {
     ui_globals_buf: wgpu::Buffer,
     ui_globals_bg: wgpu::BindGroup,
     ui_rect_pipeline: wgpu::RenderPipeline,
+    ui_rect_buf: Option<wgpu::Buffer>,
+    ui_rect_cap: usize,
 
     thumb_bgl: wgpu::BindGroupLayout,
     thumb_pipeline: wgpu::RenderPipeline,
@@ -497,18 +552,27 @@ pub struct WgpuRenderer {
     viewport: Viewport,
     atlas: TextAtlas,
     text_renderer: TextRenderer,
+    /// Draws the overview's texts below menus and dialogs. Created when first needed.
+    overview_text_renderer: Option<TextRenderer>,
 
     current_key: Option<CacheKey>,
-    current_texture: Option<(wgpu::Texture, wgpu::TextureView, u32, u32)>,
+    /// `(texture, view, width, height, owned_ephemeral)`: `owned_ephemeral` is true only when
+    /// no cache (`vram_cache` or `thumb_cache`) shares this texture, allowing safe in-place reuse.
+    current_texture: Option<(wgpu::Texture, wgpu::TextureView, u32, u32, bool)>,
     vram_cache: HashMap<CacheKey, CachedGpuEntry>,
     vram_lru: VecDeque<CacheKey>,
     vram_bytes: usize,
     thumb_cache: HashMap<PathBuf, CachedThumbEntry>,
     thumb_lru: VecDeque<PathBuf>,
+    overview_thumbs: HashMap<PathBuf, OverviewThumb>,
+    /// Oldest first.
+    overview_thumb_order: VecDeque<PathBuf>,
+    overview_thumb_bytes: usize,
 
     scale_factor: f32,
     width_px: u32,
     height_px: u32,
+    surface_recovery_attempts: u8,
     // Keep Window dropped AFTER wgpu::Surface to prevent driver teardown crashes.
     window: Arc<Window>,
 }
@@ -584,6 +648,28 @@ fn pick_surface_format(formats: &[wgpu::TextureFormat]) -> (wgpu::TextureFormat,
     (fmt, fmt.is_srgb())
 }
 
+fn write_bgra_texture(queue: &wgpu::Queue, tex: &wgpu::Texture, width: u32, height: u32, bgra: &[u8]) {
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        bgra,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(width.saturating_mul(4)),
+            rows_per_image: Some(height),
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+}
+
 fn upload_bgra_texture(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -608,27 +694,35 @@ fn upload_bgra_texture(
             | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
-    queue.write_texture(
-        wgpu::TexelCopyTextureInfo {
-            texture: &tex,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        bgra,
-        wgpu::TexelCopyBufferLayout {
-            offset: 0,
-            bytes_per_row: Some(width.saturating_mul(4)),
-            rows_per_image: Some(height),
-        },
-        wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        },
-    );
+    write_bgra_texture(queue, &tex, width, height, bgra);
     let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
     (tex, view)
+}
+
+fn measure_text_width_dip(
+    font_system: &mut FontSystem,
+    scale: f32,
+    text: &str,
+    font_size_dip: f32,
+) -> f32 {
+    if text.is_empty() {
+        return 0.0;
+    }
+    let font_px = (font_size_dip * scale).max(8.0);
+    let line_px = (font_px * 1.3).ceil();
+    let mut buf = Buffer::new(font_system, Metrics::new(font_px, line_px));
+    buf.set_size(Some(100_000.0), Some(line_px * 2.0));
+    buf.set_text(text, &Attrs::new().family(Family::SansSerif), Shaping::Advanced, None);
+    buf.shape_until_scroll(font_system, false);
+    let w_px = buf
+        .layout_runs()
+        .next()
+        .map(|run| {
+            let glyph_end = run.glyphs.last().map_or(0.0, |g| g.x + g.w);
+            run.line_w.max(glyph_end)
+        })
+        .unwrap_or(0.0);
+    w_px / scale.max(0.5)
 }
 
 impl WgpuRenderer {
@@ -942,6 +1036,8 @@ impl WgpuRenderer {
             ui_globals_buf,
             ui_globals_bg,
             ui_rect_pipeline,
+            ui_rect_buf: None,
+            ui_rect_cap: 0,
             thumb_bgl,
             thumb_pipeline,
             font_system,
@@ -950,6 +1046,7 @@ impl WgpuRenderer {
             viewport,
             atlas,
             text_renderer,
+            overview_text_renderer: None,
             current_key: None,
             current_texture: None,
             vram_cache: HashMap::new(),
@@ -957,9 +1054,13 @@ impl WgpuRenderer {
             vram_bytes: 0,
             thumb_cache: HashMap::new(),
             thumb_lru: VecDeque::new(),
+            overview_thumbs: HashMap::new(),
+            overview_thumb_order: VecDeque::new(),
+            overview_thumb_bytes: 0,
             scale_factor,
             width_px,
             height_px,
+            surface_recovery_attempts: 0,
             window,
         })
     }
@@ -968,10 +1069,7 @@ impl WgpuRenderer {
         self.scale_factor = scale.max(0.5);
     }
 
-    pub fn resize(&mut self, width_px: u32, height_px: u32) {
-        if width_px == 0 || height_px == 0 {
-            return;
-        }
+    fn configure_surface(&mut self, width_px: u32, height_px: u32) {
         self.width_px = width_px;
         self.height_px = height_px;
         self.surface_config.width = width_px;
@@ -985,6 +1083,14 @@ impl WgpuRenderer {
                 _pad: [0.0; 2],
             }),
         );
+    }
+
+    pub fn resize(&mut self, width_px: u32, height_px: u32) {
+        if width_px == 0 || height_px == 0 {
+            return;
+        }
+        self.surface_recovery_attempts = 0;
+        self.configure_surface(width_px, height_px);
     }
 
     pub fn client_size_dip(&self) -> (f32, f32) {
@@ -1089,19 +1195,35 @@ impl WgpuRenderer {
         }
         self.thumb_cache.clear();
         self.thumb_lru.clear();
+        self.clear_overview_thumbnails();
     }
 
-    pub fn upload_ephemeral_frame(&mut self, width: u32, height: u32, bgra: &[u8]) {
+    pub fn upload_ephemeral_frame(&mut self, width: u32, height: u32, bgra: &[u8]) -> (u32, u32) {
         let (w, h, scaled) = self.maybe_downscale_to_limit(width, height, bgra);
         let src = scaled.as_deref().unwrap_or(bgra);
+        if let Some((ref tex, _, cw, ch, true)) = self.current_texture
+            && cw == w
+            && ch == h
+            && self.current_image_bg.is_some()
+        {
+            write_bgra_texture(&self.queue, tex, w, h, src);
+            return (w, h);
+        }
         let (tex, view) = upload_bgra_texture(&self.device, &self.queue, w, h, src, "anim-frame");
         self.current_image_bg = Some(self.make_image_bind_group(&view));
-        self.current_texture = Some((tex, view, w, h));
+        self.current_texture = Some((tex, view, w, h, true));
+        (w, h)
     }
 
-    pub fn upload_progressive_frame(&mut self, width: u32, height: u32, bgra: &[u8]) {
-        self.upload_ephemeral_frame(width, height, bgra);
+    pub fn upload_progressive_frame(&mut self, width: u32, height: u32, bgra: &[u8]) -> (u32, u32) {
+        let dims = self.upload_ephemeral_frame(width, height, bgra);
         self.current_key = None;
+        dims
+    }
+
+    /// Key of the full-resolution image on screen (`None` while a preview is shown).
+    pub fn current_key(&self) -> Option<&CacheKey> {
+        self.current_key.as_ref()
     }
 
     pub fn has_vram_cached(&self, key: &CacheKey) -> bool {
@@ -1114,7 +1236,13 @@ impl WgpuRenderer {
         let meta = entry.meta.clone();
         self.current_key = Some(key.clone());
         self.current_image_bg = Some(bg);
-        self.current_texture = Some((entry.texture.clone(), entry.view.clone(), entry.width, entry.height));
+        self.current_texture = Some((
+            entry.texture.clone(),
+            entry.view.clone(),
+            entry.width,
+            entry.height,
+            false,
+        ));
         self.vram_lru.retain(|k| k != key);
         self.vram_lru.push_back(key.clone());
         Some(meta)
@@ -1139,6 +1267,10 @@ impl WgpuRenderer {
         if self.thumb_cache.remove(path).is_some() {
             self.thumb_lru.retain(|p| p != path);
         }
+        if let Some(old) = self.overview_thumbs.remove(path) {
+            self.overview_thumb_bytes -= old.bytes;
+            self.overview_thumb_order.retain(|p| p != path);
+        }
     }
 
     pub fn upload_and_cache(
@@ -1147,7 +1279,7 @@ impl WgpuRenderer {
         meta: &ImageMeta,
         bgra: &[u8],
         make_current: bool,
-    ) {
+    ) -> (u32, u32) {
         let (w, h, scaled) = self.maybe_downscale_to_limit(meta.texture_width, meta.texture_height, bgra);
         let src = scaled.as_deref().unwrap_or(bgra);
         let (tex, view) = upload_bgra_texture(&self.device, &self.queue, w, h, src, "cached-image");
@@ -1202,7 +1334,7 @@ impl WgpuRenderer {
         if make_current {
             self.current_key = Some(key.clone());
             self.current_image_bg = Some(self.make_image_bind_group(&view));
-            self.current_texture = Some((tex.clone(), view.clone(), w, h));
+            self.current_texture = Some((tex.clone(), view.clone(), w, h, false));
         }
 
         let mut stored_meta = meta.clone();
@@ -1221,6 +1353,7 @@ impl WgpuRenderer {
             },
         );
         self.vram_lru.push_back(key);
+        (w, h)
     }
 
     pub fn has_thumbnail(&self, path: &Path) -> bool {
@@ -1237,16 +1370,13 @@ impl WgpuRenderer {
         let has_alpha = entry.has_alpha;
         self.current_key = None;
         self.current_image_bg = Some(bg);
-        self.current_texture = Some((tex, view, w, h));
+        self.current_texture = Some((tex, view, w, h, false));
         self.thumb_lru.retain(|p| p != path);
         self.thumb_lru.push_back(path.to_path_buf());
         Some((w, h, has_alpha))
     }
 
-    pub fn upload_thumbnail(&mut self, thumb: &DecodedThumbnail) {
-        if thumb.width == 0 || thumb.height == 0 {
-            return;
-        }
+    fn make_thumb_entry(&self, thumb: &DecodedThumbnail) -> CachedThumbEntry {
         let (tex, view) = upload_bgra_texture(
             &self.device,
             &self.queue,
@@ -1279,6 +1409,22 @@ impl WgpuRenderer {
             ],
         });
 
+        CachedThumbEntry {
+            texture: tex,
+            view,
+            bind_group,
+            uniform_buf,
+            width: thumb.width,
+            height: thumb.height,
+            has_alpha: thumb.has_alpha,
+        }
+    }
+
+    pub fn upload_thumbnail(&mut self, thumb: &DecodedThumbnail) {
+        if thumb.width == 0 || thumb.height == 0 {
+            return;
+        }
+        let entry = self.make_thumb_entry(thumb);
         while self.thumb_cache.len() >= MAX_VRAM_THUMBNAILS {
             let Some(oldest) = self.thumb_lru.pop_front() else {
                 break;
@@ -1289,34 +1435,83 @@ impl WgpuRenderer {
         if self.thumb_cache.contains_key(&thumb.path) {
             self.thumb_lru.retain(|p| p != &thumb.path);
         }
-        self.thumb_cache.insert(
-            thumb.path.clone(),
-            CachedThumbEntry {
-                texture: tex,
-                view,
-                bind_group,
-                uniform_buf,
-                width: thumb.width,
-                height: thumb.height,
-                has_alpha: thumb.has_alpha,
-            },
-        );
+        self.thumb_cache.insert(thumb.path.clone(), entry);
         self.thumb_lru.push_back(thumb.path.clone());
     }
 
+    /// Whether an overview thumbnail of at least this decode size is loaded.
+    pub fn has_overview_thumbnail(&self, path: &Path, dim: u32) -> bool {
+        self.overview_thumbs.get(path).is_some_and(|t| t.dim >= dim)
+    }
+
+    pub fn upload_overview_thumbnail(&mut self, thumb: &DecodedThumbnail, dim: u32) {
+        if thumb.width == 0 || thumb.height == 0 {
+            return;
+        }
+        let entry = self.make_thumb_entry(thumb);
+        let bytes = thumb.width as usize * thumb.height as usize * 4;
+        self.overview_thumb_bytes += bytes;
+        if let Some(old) = self
+            .overview_thumbs
+            .insert(thumb.path.clone(), OverviewThumb { entry, dim, bytes })
+        {
+            self.overview_thumb_bytes -= old.bytes;
+            self.overview_thumb_order.retain(|p| p != &thumb.path);
+        }
+        self.overview_thumb_order.push_back(thumb.path.clone());
+        while self.overview_thumb_bytes > MAX_OVERVIEW_THUMB_BYTES
+            && let Some(oldest) = self.overview_thumb_order.pop_front()
+        {
+            if let Some(old) = self.overview_thumbs.remove(&oldest) {
+                self.overview_thumb_bytes -= old.bytes;
+            }
+        }
+    }
+
+    /// Marks the thumbnails on screen as recently used, so that new ones do not push them out.
+    pub fn touch_overview_thumbnails(&mut self, shown: &[PathBuf]) {
+        // Only matters once the budget is nearly used up.
+        if self.overview_thumb_bytes < MAX_OVERVIEW_THUMB_BYTES / 2 {
+            return;
+        }
+        let shown: std::collections::HashSet<&PathBuf> =
+            shown.iter().filter(|p| self.overview_thumbs.contains_key(*p)).collect();
+        self.overview_thumb_order.retain(|p| !shown.contains(p));
+        self.overview_thumb_order.extend(shown.into_iter().cloned());
+    }
+
+    /// Frees everything the folder overview loaded.
+    pub fn clear_overview_thumbnails(&mut self) {
+        self.overview_thumbs = HashMap::new();
+        self.overview_thumb_order = VecDeque::new();
+        self.overview_thumb_bytes = 0;
+    }
+
+    /// The thumbnail to draw for `path`. In the overview the strip's small one stands in until
+    /// the sharp one is ready.
+    fn thumb_entry(&self, path: &Path, overview: bool) -> Option<&CachedThumbEntry> {
+        if overview && let Some(t) = self.overview_thumbs.get(path) {
+            return Some(&t.entry);
+        }
+        self.thumb_cache.get(path)
+    }
+
     /// Reads the currently displayed GPU texture back to tightly-packed BGRA8 CPU memory
-    /// (respecting `wgpu::COPY_BYTES_PER_ROW_ALIGNMENT = 256`).
+    /// (respecting `wgpu::COPY_BYTES_PER_ROW_ALIGNMENT = 256` and `device.limits().max_buffer_size`).
     pub fn read_current_image_bgra(&self) -> Option<(u32, u32, Vec<u8>)> {
-        let (tex, _, w, h) = self.current_texture.as_ref()?;
+        let (tex, _, w, h, _) = self.current_texture.as_ref()?;
         let w = *w;
         let h = *h;
         if w == 0 || h == 0 {
             return None;
         }
-        let unpadded_bpr = w * 4;
+        let unpadded_bpr = w.checked_mul(4)?;
         let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let padded_bpr = unpadded_bpr.div_ceil(align) * align;
-        let buf_size = u64::from(padded_bpr) * u64::from(h);
+        let padded_bpr = unpadded_bpr.checked_next_multiple_of(align)?;
+        let buf_size = u64::from(padded_bpr).checked_mul(u64::from(h))?;
+        if buf_size == 0 || buf_size > self.device.limits().max_buffer_size {
+            return None;
+        }
 
         let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("img-readback"),
@@ -1373,22 +1568,44 @@ impl WgpuRenderer {
     }
 
     pub fn render(&mut self, p: &RenderFrameParams<'_>) -> RenderOutcome {
+        let win_size = self.window.inner_size();
+        if win_size.width == 0 || win_size.height == 0 {
+            return RenderOutcome::Ok;
+        }
+
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame)
-            | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
+            | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
+                self.surface_recovery_attempts = 0;
+                frame
+            }
             wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
                 return RenderOutcome::Ok;
             }
             wgpu::CurrentSurfaceTexture::Outdated => {
-                self.surface.configure(&self.device, &self.surface_config);
-                return RenderOutcome::NeedsRedraw;
+                let fresh = self.window.inner_size();
+                if fresh.width == 0 || fresh.height == 0 {
+                    return RenderOutcome::Ok;
+                }
+                self.configure_surface(fresh.width, fresh.height);
+                if self.surface_recovery_attempts < 1 {
+                    self.surface_recovery_attempts += 1;
+                    return RenderOutcome::NeedsRedraw;
+                }
+                return RenderOutcome::Ok;
             }
             wgpu::CurrentSurfaceTexture::Lost => {
+                let fresh = self.window.inner_size();
+                if fresh.width == 0 || fresh.height == 0 || self.surface_recovery_attempts >= 1 {
+                    return RenderOutcome::Ok;
+                }
                 if let Ok(new_surface) = self.instance.create_surface(Arc::clone(&self.window)) {
                     self.surface = new_surface;
-                    self.surface.configure(&self.device, &self.surface_config);
+                    self.configure_surface(fresh.width, fresh.height);
+                    self.surface_recovery_attempts += 1;
+                    return RenderOutcome::NeedsRedraw;
                 }
-                return RenderOutcome::NeedsRedraw;
+                return RenderOutcome::Ok;
             }
             wgpu::CurrentSurfaceTexture::Validation => {
                 return RenderOutcome::Ok;
@@ -1402,7 +1619,7 @@ impl WgpuRenderer {
         let is_srgb = if self.surface_is_srgb { 1.0 } else { 0.0 };
 
         // Update image shader uniforms
-        if let Some((_, _, tex_w, tex_h)) = &self.current_texture {
+        if let Some((_, _, tex_w, tex_h, _)) = &self.current_texture {
             let interp = if p.camera.zoom > 2.0 {
                 0.0
             } else if p.camera.zoom < 1.0 && !p.interactive_motion {
@@ -1441,6 +1658,7 @@ impl WgpuRenderer {
                     f32::from(p.transform.m22),
                 ],
                 flags: [draw_checker, is_srgb, 0.0, 0.0],
+                bg_color: p.config.canvas_background.rgba(),
             };
             self.queue
                 .write_buffer(&self.image_uniform_buf, 0, bytemuck::bytes_of(&uniforms));
@@ -1491,8 +1709,8 @@ impl WgpuRenderer {
 
         // Palette (exact match to Direct2D renderer)
         let col_bar = [0.145, 0.148, 0.168, 1.0];
-        let col_border = [0.225, 0.230, 0.260, 1.0];
-        let col_hover = [0.24, 0.25, 0.29, 1.0];
+        let col_border = COL_BORDER;
+        let col_hover = COL_HOVER;
         let col_accent_fill = p.config.accent_color.fill_rgba();
         let col_accent_border = p.config.accent_color.border_rgba();
         let col_icon = [0.86, 0.88, 0.92, 1.0];
@@ -1501,14 +1719,12 @@ impl WgpuRenderer {
         let col_modal_card = [0.155, 0.158, 0.180, 1.0];
         let col_pill_bg = [0.20, 0.21, 0.24, 1.0];
         let col_toast_bg = [0.12, 0.13, 0.15, 0.94];
-        let col_badge_bg = [0.06, 0.06, 0.08, 0.80];
-        let col_green = [0.20, 0.78, 0.46, 0.95];
-        let col_red = [0.90, 0.30, 0.32, 0.95];
+        let col_red = COL_RED;
 
-        let txt_primary = [230u8, 235, 242, 255];
-        let txt_muted = [158u8, 166, 178, 255];
+        let txt_primary = TXT_PRIMARY;
+        let txt_muted = TXT_MUTED;
         let txt_dim = [110u8, 115, 128, 255];
-        let txt_gold = [250u8, 199, 56, 255];
+        let txt_gold = TXT_GOLD;
         let txt_green = [51u8, 199, 117, 255];
         let txt_red = [230u8, 76, 82, 255];
 
@@ -1601,6 +1817,19 @@ impl WgpuRenderer {
 
         // Gallery strip (backgrounds go in `rects`, badges go into `overlay_rects` AFTER thumbnails!)
         let mut overlay_rects: Vec<RectInstance> = Vec::with_capacity(64);
+        let card_frame = CardFrame {
+            config: p.config,
+            scale: s,
+            surface_px: [self.width_px as f32, self.height_px as f32],
+            is_srgb,
+        };
+        let bottom_bar_h = if p.overview.is_some() {
+            OVERVIEW_BAR_HEIGHT_DIP
+        } else if p.show_gallery {
+            GALLERY_HEIGHT_DIP
+        } else {
+            0.0
+        };
         if p.show_gallery {
             let strip_top = (client_h_dip - GALLERY_HEIGHT_DIP).max(0.0);
             let strip_clip = DipRect::new(0.0, strip_top, client_w_dip, GALLERY_HEIGHT_DIP);
@@ -1637,143 +1866,29 @@ impl WgpuRenderer {
                 let Some(path) = p.gallery_items.get(item.index) else {
                     continue;
                 };
-                let is_active = p.active_folder_index == Some(item.index);
-                let is_hovered = p.gallery_state.hovered_index == Some(item.index);
-                let rating_meta = p.ratings.get(path).copied().unwrap_or_default();
-                if is_active {
-                    push_rect(
-                        &mut rects,
-                        item.card_rect,
-                        strip_clip,
-                        col_accent_fill,
-                        col_accent_border,
-                        6.0,
-                        1.5,
-                    );
+                let highlight = if p.active_folder_index == Some(item.index) {
+                    CardHighlight::Accent
                 } else {
-                    let border_col = if p.config.gallery_accepted_border
-                        && rating_meta.pick_label == PICK_ACCEPTED
-                    {
-                        col_green
-                    } else {
-                        col_border
-                    };
-                    let border_w = if p.config.gallery_accepted_border
-                        && rating_meta.pick_label == PICK_ACCEPTED
-                    {
-                        1.25
-                    } else if is_hovered {
-                        1.0
-                    } else {
-                        0.75
-                    };
-                    let fill_col = if is_hovered {
-                        col_hover
-                    } else {
-                        [0.18, 0.19, 0.21, 0.9]
-                    };
-                    push_rect(
-                        &mut rects,
-                        item.card_rect,
-                        strip_clip,
-                        fill_col,
-                        border_col,
-                        6.0,
-                        border_w,
-                    );
-                }
-
-                let thumb_rect = if p.config.gallery_filenames {
-                    item.thumb_rect
-                } else {
-                    DipRect {
-                        bottom: item.label_rect.bottom,
-                        ..item.thumb_rect
-                    }
+                    CardHighlight::None
                 };
-
-                if let Some(thumb) = self.thumb_cache.get(path) {
-                    let (dst, thumb_clip, dim_rect) = if p.config.gallery_thumbnail_fill {
-                        let clipped = DipRect {
-                            left: thumb_rect.left.max(strip_clip.left),
-                            top: thumb_rect.top.max(strip_clip.top),
-                            right: thumb_rect.right.min(strip_clip.right),
-                            bottom: thumb_rect.bottom.min(strip_clip.bottom),
-                        };
-                        (
-                            fill_rect_cover(thumb_rect, thumb.width, thumb.height),
-                            clipped,
-                            thumb_rect,
-                        )
-                    } else {
-                        let fit = fit_rect_inside(thumb_rect, thumb.width, thumb.height);
-                        (fit, strip_clip, fit)
-                    };
-                    let u = ThumbUniforms {
-                        surface: [self.width_px as f32, self.height_px as f32, 0.0, 0.0],
-                        rect: [dst.left * s, dst.top * s, dst.width() * s, dst.height() * s],
-                        clip: [
-                            thumb_clip.left * s,
-                            thumb_clip.top * s,
-                            thumb_clip.right * s,
-                            thumb_clip.bottom * s,
-                        ],
-                        flags: [is_srgb, 0.0, 0.0, 0.0],
-                    };
-                    thumb_draws.push((path.clone(), u));
-                    if p.config.gallery_rejected_dim && rating_meta.pick_label == PICK_REJECTED {
-                        push_rect(
-                            &mut overlay_rects,
-                            dim_rect,
-                            strip_clip,
-                            [0.08, 0.08, 0.10, 0.54],
-                            [0.0; 4],
-                            2.0,
-                            0.0,
-                        );
-                    }
-                }
-
-                if p.config.gallery_flag_dots {
-                    if rating_meta.pick_label == PICK_ACCEPTED {
-                        let dot = DipRect::new(thumb_rect.right - 10.0, thumb_rect.top + 2.0, 8.0, 8.0);
-                        push_rect(&mut overlay_rects, dot, strip_clip, col_green, [0.0; 4], 4.0, 0.0);
-                    } else if rating_meta.pick_label == PICK_REJECTED {
-                        let dot = DipRect::new(thumb_rect.right - 10.0, thumb_rect.top + 2.0, 8.0, 8.0);
-                        push_rect(&mut overlay_rects, dot, strip_clip, col_red, [0.0; 4], 4.0, 0.0);
-                    }
-                }
-                if p.config.gallery_star_badges && rating_meta.rating > 0 {
-                    let pill = DipRect::new(thumb_rect.left + 2.0, thumb_rect.bottom - 13.0, 26.0, 12.0);
-                    push_rect(&mut overlay_rects, pill, strip_clip, col_badge_bg, [0.0; 4], 3.0, 0.0);
-                    texts.push(TextSpec {
-                        text: format!("{}★", rating_meta.rating),
-                        rect: pill,
-                        clip: strip_clip,
-                        font_size_dip: 9.5,
-                        color: txt_gold,
-                        bold: true,
-                        center_h: true,
-                        center_v: true,
-                    });
-                }
-
-                if p.config.gallery_filenames {
-                    let name = path
-                        .file_name()
-                        .map(|n| truncate_middle(&n.to_string_lossy(), 11))
-                        .unwrap_or_default();
-                    texts.push(TextSpec {
-                        text: name,
-                        rect: item.label_rect,
-                        clip: strip_clip,
-                        font_size_dip: 10.0,
-                        color: if is_active { txt_primary } else { txt_muted },
-                        bold: false,
-                        center_h: true,
-                        center_v: true,
-                    });
-                }
+                push_card(
+                    &mut CardLayers {
+                        rects: &mut rects,
+                        overlay: &mut overlay_rects,
+                        texts: &mut texts,
+                        thumbs: &mut thumb_draws,
+                    },
+                    &push_rect,
+                    &card_frame,
+                    &item,
+                    path,
+                    self.thumb_cache.get(path),
+                    p.ratings.get(path).copied().unwrap_or_default(),
+                    highlight,
+                    p.gallery_state.hovered_index == Some(item.index),
+                    11,
+                    strip_clip,
+                );
             }
 
             if let Some((track, thumb)) =
@@ -1789,13 +1904,119 @@ impl WgpuRenderer {
                 push_rect(&mut overlay_rects, thumb, strip_clip, thumb_col, [0.0; 4], 2.5, 0.0);
             }
         }
+        // Folder overview
+        let below_overview = texts.len();
+        if let Some(view) = &p.overview {
+            let OverviewFrame { state, grid, bar, status } = view;
+            let text = |text: String, rect: DipRect, size: f32, color: [u8; 4], center_h: bool| TextSpec {
+                text,
+                rect,
+                clip: rect,
+                font_size_dip: size,
+                color,
+                bold: false,
+                center_h,
+                center_v: true,
+            };
+            if p.gallery_items.is_empty() {
+                let msg = if p.gallery_filter.is_active() || !p.search_bar.query.trim().is_empty() {
+                    "No images match current filter or search"
+                } else {
+                    "No images in this folder"
+                };
+                texts.push(text(msg.to_string(), grid.area, 15.0, txt_muted, true));
+            }
+            let name_chars = ((grid.card_w - 8.0) / 6.0) as usize;
+            for index in grid.visible_range(state.scroll_y_dip) {
+                let Some(path) = p.gallery_items.get(index) else {
+                    break;
+                };
+                let card = grid.card(index, state.scroll_y_dip);
+                let selected = state.is_selected(path);
+                let hover = match state.hovered {
+                    Some(OverviewHit::Card { index: h, on_check }) if h == index => Some(on_check),
+                    _ => None,
+                };
+                let highlight = if selected {
+                    CardHighlight::Accent
+                } else if state.cursor() == Some(index) {
+                    CardHighlight::Cursor
+                } else {
+                    CardHighlight::None
+                };
+                push_card(
+                    &mut CardLayers {
+                        rects: &mut rects,
+                        overlay: &mut overlay_rects,
+                        texts: &mut texts,
+                        thumbs: &mut thumb_draws,
+                    },
+                    &push_rect,
+                    &card_frame,
+                    &card,
+                    path,
+                    self.thumb_entry(path, true),
+                    p.ratings.get(path).copied().unwrap_or_default(),
+                    highlight,
+                    hover.is_some(),
+                    name_chars,
+                    grid.area,
+                );
+                if selected || hover.is_some() {
+                    let circle = check_rect(card.card_rect);
+                    push_rect(
+                        &mut overlay_rects,
+                        circle,
+                        grid.area,
+                        if selected { col_accent_border } else { COL_BADGE_BG },
+                        if hover == Some(true) { col_icon } else { COL_MUTED },
+                        circle.width() * 0.5,
+                        1.25,
+                    );
+                    if selected {
+                        texts.push(TextSpec {
+                            clip: grid.area,
+                            bold: true,
+                            ..text("✓".to_string(), circle, 11.5, txt_primary, true)
+                        });
+                    }
+                }
+            }
+            if let Some((track, thumb)) = grid.scrollbar_rects(state.scroll_y_dip) {
+                let active =
+                    state.scrollbar_grab.is_some() || state.hovered == Some(OverviewHit::Scrollbar);
+                let color = if active { col_accent_border } else { COL_MUTED };
+                push_rect(&mut overlay_rects, track, grid.area, col_border, [0.0; 4], 2.5, 0.0);
+                push_rect(&mut overlay_rects, thumb, grid.area, color, [0.0; 4], 2.5, 0.0);
+            }
+
+            push_rect(&mut overlay_rects, bar.bar_rect, full_clip, col_bar, [0.0; 4], 0.0, 0.0);
+            let edge = DipRect::new(0.0, bar.bar_rect.top, bar.bar_rect.width(), 1.0);
+            push_rect(&mut overlay_rects, edge, full_clip, col_border, [0.0; 4], 0.0, 0.0);
+            let status_color = if state.selected_count() > 0 { txt_primary } else { txt_muted };
+            texts.push(text(status.clone(), bar.status_rect, 12.0, status_color, false));
+            for b in &bar.buttons {
+                let fill = if !b.enabled {
+                    [0.0; 4]
+                } else if state.hovered == Some(OverviewHit::Button(b.button)) {
+                    col_hover
+                } else {
+                    col_pill_bg
+                };
+                push_rect(&mut overlay_rects, b.rect, full_clip, fill, col_border, 5.0, 1.0);
+                let color = if b.enabled { txt_primary } else { txt_dim };
+                texts.push(text(b.label.to_string(), b.rect, 12.0, color, true));
+            }
+        }
+        let overview_texts = below_overview..texts.len();
         // Everything pushed into `rects` from here onward draws ABOVE thumbnails!
         let pre_thumb_rect_count = rects.len();
         rects.extend(overlay_rects);
+        let pre_menu_rect_count = rects.len();
 
         // Floating Search Bar above gallery strip (Ctrl+F)
         if p.search_bar.open {
-            let sb = compute_search_bar_layout(client_w_dip, client_h_dip, p.show_gallery);
+            let sb = compute_search_bar_layout(client_w_dip, client_h_dip, bottom_bar_h);
             push_rect(
                 &mut rects,
                 sb.bar_rect,
@@ -1832,14 +2053,50 @@ impl WgpuRenderer {
                     center_h: false,
                     center_v: true,
                 });
+                if p.search_bar.focused {
+                    push_rect(
+                        &mut rects,
+                        DipRect::new(
+                            sb.input_rect.left + 1.0,
+                            sb.input_rect.top + 5.0,
+                            1.5,
+                            (sb.input_rect.height() - 10.0).max(4.0),
+                        ),
+                        sb.input_rect,
+                        col_accent_border,
+                        [0.0; 4],
+                        0.5,
+                        0.0,
+                    );
+                }
             } else {
+                let cursor_byte = p
+                    .search_bar
+                    .query
+                    .char_indices()
+                    .nth(p.search_bar.cursor)
+                    .map_or(p.search_bar.query.len(), |(b, _)| b);
+                let caret_x_dip = measure_text_width_dip(
+                    &mut self.font_system,
+                    s,
+                    &p.search_bar.query[..cursor_byte],
+                    12.5,
+                );
+                let total_w_dip = if p.search_bar.select_all && p.search_bar.focused {
+                    measure_text_width_dip(&mut self.font_system, s, &p.search_bar.query, 12.5)
+                } else {
+                    0.0
+                };
+                let avail_w = (sb.input_rect.width() - 4.0).max(20.0);
+                let scroll_x = (caret_x_dip - avail_w).max(0.0);
+
                 if p.search_bar.select_all && p.search_bar.focused {
                     push_rect(
                         &mut rects,
                         DipRect::new(
                             sb.input_rect.left,
                             sb.input_rect.top + 4.0,
-                            sb.input_rect.width().min((p.search_bar.query.chars().count() as f32) * 7.2 + 6.0),
+                            (total_w_dip - scroll_x).clamp(4.0, sb.input_rect.width()),
                             sb.input_rect.height() - 8.0,
                         ),
                         sb.input_rect,
@@ -1849,9 +2106,15 @@ impl WgpuRenderer {
                         0.0,
                     );
                 }
+                let shifted_rect = DipRect::new(
+                    sb.input_rect.left - scroll_x,
+                    sb.input_rect.top,
+                    (sb.input_rect.width() + scroll_x + 40.0).max(100.0),
+                    sb.input_rect.height(),
+                );
                 texts.push(TextSpec {
                     text: p.search_bar.query.clone(),
-                    rect: sb.input_rect,
+                    rect: shifted_rect,
                     clip: sb.input_rect,
                     font_size_dip: 12.5,
                     color: txt_primary,
@@ -1859,6 +2122,24 @@ impl WgpuRenderer {
                     center_h: false,
                     center_v: true,
                 });
+                if p.search_bar.focused && !p.search_bar.select_all {
+                    let cx = (sb.input_rect.left + caret_x_dip - scroll_x)
+                        .clamp(sb.input_rect.left + 1.0, sb.input_rect.right - 2.0);
+                    push_rect(
+                        &mut rects,
+                        DipRect::new(
+                            cx,
+                            sb.input_rect.top + 5.0,
+                            1.5,
+                            (sb.input_rect.height() - 10.0).max(4.0),
+                        ),
+                        sb.input_rect,
+                        col_accent_border,
+                        [0.0; 4],
+                        0.5,
+                        0.0,
+                    );
+                }
             }
             push_rect(&mut rects, sb.count_rect, full_clip, col_pill_bg, [0.0; 4], 4.0, 0.0);
             texts.push(TextSpec {
@@ -1891,7 +2172,7 @@ impl WgpuRenderer {
         }
 
         // Filter badge
-        if p.gallery_filter.is_active() && !p.filter_menu.open {
+        if p.gallery_filter.is_active() && !p.filter_menu.open && p.overview.is_none() {
             let clear_hint = p
                 .config
                 .keybinds
@@ -1927,6 +2208,59 @@ impl WgpuRenderer {
                 center_h: true,
                 center_v: true,
             });
+        }
+
+        // Sort dropdown
+        if p.sort_menu.open {
+            let order = p.config.sort_order();
+            let sm = compute_sort_menu_layout(p.toolbar, client_w_dip, client_h_dip, p.show_toolbar);
+            let card = sm.card_rect;
+            push_rect(&mut rects, card, full_clip, col_modal_card, col_border, 8.0, 1.0);
+            let mut label = |text: String, rect: DipRect, font_size_dip: f32, color, bold: bool| {
+                texts.push(TextSpec {
+                    text,
+                    rect,
+                    clip: card,
+                    font_size_dip,
+                    color,
+                    bold,
+                    center_h: false,
+                    center_v: true,
+                });
+            };
+            label("Sort Gallery".to_string(), sm.header_rect, 13.5, txt_primary, true);
+            for (title, y) in [("SORT BY", sm.key_header_y), ("ORDER", sm.direction_header_y)] {
+                let rect = DipRect::new(card.left + 12.0, y, card.width() - 24.0, 14.0);
+                label(title.to_string(), rect, 10.5, txt_muted, false);
+            }
+            for &(rect, hit) in &sm.hits {
+                let selected = hit.is_selected(order);
+                if p.sort_menu.hovered_hit == Some(hit) {
+                    push_rect(&mut rects, rect, card, col_hover, [0.0; 4], 4.0, 0.0);
+                }
+                let cy = (rect.top + rect.bottom) * 0.5;
+                push_rect(
+                    &mut rects,
+                    DipRect::new(rect.left + 6.0, cy - 7.0, 14.0, 14.0),
+                    card,
+                    if selected { col_accent_fill } else { col_pill_bg },
+                    if selected { col_accent_border } else { col_border },
+                    7.0,
+                    1.0,
+                );
+                if selected {
+                    let dot = DipRect::new(rect.left + 10.0, cy - 3.0, 6.0, 6.0);
+                    push_rect(&mut rects, dot, card, col_icon, [0.0; 4], 3.0, 0.0);
+                }
+                label(
+                    hit.label(order).to_string(),
+                    DipRect::new(rect.left + 28.0, rect.top, rect.width() - 32.0, rect.height()),
+                    11.5,
+                    if selected { txt_primary } else { txt_muted },
+                    false,
+                );
+            }
+            label(sort_menu_footer(p.config), sm.footer_rect, 10.5, txt_muted, false);
         }
 
         // Multi-select Filter Dropdown
@@ -2217,8 +2551,8 @@ impl WgpuRenderer {
         // Toast
         if let Some(msg) = p.toast_message {
             let tw = (msg.chars().count() as f32 * 7.2 + 28.0).clamp(140.0, client_w_dip - 40.0);
-            let bot = if p.show_gallery {
-                client_h_dip - GALLERY_HEIGHT_DIP - 14.0
+            let bot = if bottom_bar_h > 0.0 {
+                client_h_dip - bottom_bar_h - 14.0
             } else {
                 client_h_dip - 20.0
             };
@@ -2694,6 +3028,23 @@ impl WgpuRenderer {
         // In-canvas Popup Menu (right-click & hamburger)
         if let Some(menu) = p.popup_menu {
             push_rect(&mut rects, menu.rect, full_clip, [0.14, 0.145, 0.165, 0.98], col_border, 7.0, 1.0);
+            let menu_clip = DipRect::new(
+                menu.rect.left,
+                menu.rect.top + 2.0,
+                menu.rect.width(),
+                (menu.rect.height() - 4.0).max(0.0),
+            );
+            if let Some(div_x) = menu.divider_x_dip {
+                push_rect(
+                    &mut rects,
+                    DipRect::new(div_x, menu.rect.top + 6.0, 1.0, (menu.rect.height() - 12.0).max(0.0)),
+                    menu.rect,
+                    col_border,
+                    [0.0; 4],
+                    0.0,
+                    0.0,
+                );
+            }
             for (idx, item) in menu.items.iter().enumerate() {
                 match item {
                     PopupMenuItem::Action {
@@ -2704,8 +3055,17 @@ impl WgpuRenderer {
                         rect,
                         ..
                     } => {
+                        let r = DipRect {
+                            left: rect.left,
+                            top: rect.top - menu.scroll_y_dip,
+                            right: rect.right,
+                            bottom: rect.bottom - menu.scroll_y_dip,
+                        };
+                        if r.bottom < menu_clip.top || r.top > menu_clip.bottom {
+                            continue;
+                        }
                         if menu.hovered_index == Some(idx) && *enabled {
-                            push_rect(&mut rects, *rect, menu.rect, col_accent_fill, col_accent_border, 4.0, 0.75);
+                            push_rect(&mut rects, r, menu_clip, col_accent_fill, col_accent_border, 4.0, 0.75);
                         }
                         let fg = if !enabled {
                             txt_dim
@@ -2717,8 +3077,8 @@ impl WgpuRenderer {
                         if *checked {
                             texts.push(TextSpec {
                                 text: "✓".to_string(),
-                                rect: DipRect::new(rect.left + 4.0, rect.top, 16.0, rect.height()),
-                                clip: menu.rect,
+                                rect: DipRect::new(r.left + 4.0, r.top, 16.0, r.height()),
+                                clip: menu_clip,
                                 font_size_dip: 11.5,
                                 color: txt_green,
                                 bold: true,
@@ -2730,12 +3090,12 @@ impl WgpuRenderer {
                         texts.push(TextSpec {
                             text: label.clone(),
                             rect: DipRect::new(
-                                rect.left + 22.0,
-                                rect.top,
-                                (rect.width() - 28.0 - shortcut_w).max(40.0),
-                                rect.height(),
+                                r.left + 22.0,
+                                r.top,
+                                (r.width() - 28.0 - shortcut_w).max(40.0),
+                                r.height(),
                             ),
-                            clip: menu.rect,
+                            clip: menu_clip,
                             font_size_dip: 11.5,
                             color: if *enabled { txt_primary } else { fg },
                             bold: false,
@@ -2745,8 +3105,8 @@ impl WgpuRenderer {
                         if !shortcut.is_empty() {
                             texts.push(TextSpec {
                                 text: shortcut.clone(),
-                                rect: DipRect::new(rect.right - 88.0, rect.top, 80.0, rect.height()),
-                                clip: menu.rect,
+                                rect: DipRect::new(r.right - 88.0, r.top, 80.0, r.height()),
+                                clip: menu_clip,
                                 font_size_dip: 10.5,
                                 color: if *enabled { txt_muted } else { txt_dim },
                                 bold: false,
@@ -2755,18 +3115,35 @@ impl WgpuRenderer {
                             });
                         }
                     }
-                    PopupMenuItem::Separator { y_dip } => {
-                        push_rect(
-                            &mut rects,
-                            DipRect::new(menu.rect.left + 8.0, *y_dip, menu.rect.width() - 16.0, 1.0),
-                            menu.rect,
-                            col_border,
-                            [0.0; 4],
-                            0.0,
-                            0.0,
-                        );
+                    PopupMenuItem::Separator { rect } => {
+                        let r = DipRect {
+                            left: rect.left,
+                            top: rect.top - menu.scroll_y_dip,
+                            right: rect.right,
+                            bottom: rect.bottom - menu.scroll_y_dip,
+                        };
+                        if r.bottom < menu_clip.top || r.top > menu_clip.bottom {
+                            continue;
+                        }
+                        push_rect(&mut rects, r, menu_clip, col_border, [0.0; 4], 0.0, 0.0);
                     }
                 }
+            }
+            if menu.max_scroll_y_dip > 0.0 {
+                let track_h = (menu.rect.height() - 12.0).max(12.0);
+                let total_h = menu.rect.height() + menu.max_scroll_y_dip;
+                let thumb_h = (track_h * (menu.rect.height() / total_h)).clamp(18.0, track_h);
+                let frac = (menu.scroll_y_dip / menu.max_scroll_y_dip).clamp(0.0, 1.0);
+                let thumb_y = menu.rect.top + 6.0 + (track_h - thumb_h) * frac;
+                push_rect(
+                    &mut rects,
+                    DipRect::new(menu.rect.right - 5.0, thumb_y, 3.0, thumb_h),
+                    menu.rect,
+                    [0.50, 0.53, 0.60, 0.85],
+                    [0.0; 4],
+                    1.5,
+                    0.0,
+                );
             }
         }
 
@@ -2799,22 +3176,30 @@ impl WgpuRenderer {
 
         // Prepare thumbnail uniforms before render pass
         for (path, u) in &thumb_draws {
-            if let Some(entry) = self.thumb_cache.get(path) {
+            if let Some(entry) = self.thumb_entry(path, p.overview.is_some()) {
                 self.queue
                     .write_buffer(&entry.uniform_buf, 0, bytemuck::bytes_of(u));
             }
         }
 
-        // Create instance vertex buffer for UI rects
-        let rect_buf = if !rects.is_empty() {
-            Some(self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("ui-rect-inst"),
-                contents: bytemuck::cast_slice(&rects),
-                usage: wgpu::BufferUsages::VERTEX,
-            }))
-        } else {
-            None
-        };
+        // Upload UI rects into a reusable growable GPU buffer
+        let rect_bytes = (rects.len() * std::mem::size_of::<RectInstance>()) as u64;
+        if !rects.is_empty() {
+            if rects.len() > self.ui_rect_cap {
+                let new_cap = rects.len().next_power_of_two().max(256);
+                let alloc_bytes = (new_cap * std::mem::size_of::<RectInstance>()) as u64;
+                self.ui_rect_buf = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("ui-rect-inst"),
+                    size: alloc_bytes,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }));
+                self.ui_rect_cap = new_cap;
+            }
+            if let Some(ref rb) = self.ui_rect_buf {
+                self.queue.write_buffer(rb, 0, bytemuck::cast_slice(&rects));
+            }
+        }
 
         // Prepare glyphon text buffers
         self.viewport.update(
@@ -2844,7 +3229,7 @@ impl WgpuRenderer {
             buffers.push((buf, spec.rect, spec.clip, spec.color, spec.center_h, spec.center_v));
         }
 
-        let areas: Vec<TextArea<'_>> = buffers
+        let mut areas: Vec<TextArea<'_>> = buffers
             .iter()
             .map(|(buf, rect, clip, color, center_h, center_v)| {
                 let mut left = rect.left * s;
@@ -2876,6 +3261,27 @@ impl WgpuRenderer {
                 }
             })
             .collect();
+
+        if p.overview.is_some() {
+            let overview_areas: Vec<TextArea<'_>> = areas.drain(overview_texts).collect();
+            let renderer = self.overview_text_renderer.get_or_insert_with(|| {
+                TextRenderer::new(
+                    &mut self.atlas,
+                    &self.device,
+                    wgpu::MultisampleState::default(),
+                    None,
+                )
+            });
+            let _ = renderer.prepare(
+                &self.device,
+                &self.queue,
+                &mut self.font_system,
+                &mut self.atlas,
+                &self.viewport,
+                overview_areas,
+                &mut self.swash_cache,
+            );
+        }
 
         let _ = self.text_renderer.prepare(
             &self.device,
@@ -2938,38 +3344,55 @@ impl WgpuRenderer {
                 multiview_mask: None,
             });
 
-            if let Some(ref img_bg) = self.current_image_bg {
+            if p.overview.is_none()
+                && let Some(ref img_bg) = self.current_image_bg
+            {
                 pass.set_pipeline(&self.image_pipeline);
                 pass.set_bind_group(0, img_bg, &[]);
                 pass.draw(0..6, 0..1);
             }
 
-            if let Some(ref rb) = rect_buf
+            if let Some(ref rb) = self.ui_rect_buf
                 && pre_thumb_rect_count > 0
             {
                 pass.set_pipeline(&self.ui_rect_pipeline);
                 pass.set_bind_group(0, &self.ui_globals_bg, &[]);
-                pass.set_vertex_buffer(0, rb.slice(..));
+                pass.set_vertex_buffer(0, rb.slice(..rect_bytes));
                 pass.draw(0..6, 0..(pre_thumb_rect_count as u32));
             }
 
             if !thumb_draws.is_empty() {
                 pass.set_pipeline(&self.thumb_pipeline);
                 for (path, _) in &thumb_draws {
-                    if let Some(entry) = self.thumb_cache.get(path) {
+                    if let Some(entry) = self.thumb_entry(path, p.overview.is_some()) {
                         pass.set_bind_group(0, &entry.bind_group, &[]);
                         pass.draw(0..6, 0..1);
                     }
                 }
             }
 
-            if let Some(ref rb) = rect_buf
-                && rects.len() > pre_thumb_rect_count
-            {
-                pass.set_pipeline(&self.ui_rect_pipeline);
-                pass.set_bind_group(0, &self.ui_globals_bg, &[]);
-                pass.set_vertex_buffer(0, rb.slice(..));
-                pass.draw(0..6, (pre_thumb_rect_count as u32)..(rects.len() as u32));
+            // The overview's texts belong between its cards and the menus above them.
+            let overview_texts =
+                self.overview_text_renderer.as_ref().filter(|_| p.overview.is_some());
+            let layers = if overview_texts.is_some() {
+                [pre_thumb_rect_count..pre_menu_rect_count, pre_menu_rect_count..rects.len()]
+            } else {
+                [pre_thumb_rect_count..rects.len(), 0..0]
+            };
+            for (i, layer) in layers.into_iter().enumerate() {
+                if let Some(ref rb) = self.ui_rect_buf
+                    && !layer.is_empty()
+                {
+                    pass.set_pipeline(&self.ui_rect_pipeline);
+                    pass.set_bind_group(0, &self.ui_globals_bg, &[]);
+                    pass.set_vertex_buffer(0, rb.slice(..rect_bytes));
+                    pass.draw(0..6, (layer.start as u32)..(layer.end as u32));
+                }
+                if i == 0
+                    && let Some(renderer) = overview_texts
+                {
+                    let _ = renderer.render(&self.atlas, &self.viewport, &mut pass);
+                }
             }
 
             let _ = self.text_renderer.render(&self.atlas, &self.viewport, &mut pass);
@@ -2979,6 +3402,126 @@ impl WgpuRenderer {
         self.queue.present(frame);
         self.atlas.trim();
         RenderOutcome::Ok
+    }
+}
+
+/// One thumbnail card, shared by the gallery strip and the folder overview.
+#[allow(clippy::too_many_arguments)]
+fn push_card<F>(
+    out: &mut CardLayers<'_>,
+    push_rect: &F,
+    frame: &CardFrame<'_>,
+    card: &GalleryItemLayout,
+    path: &Path,
+    thumb: Option<&CachedThumbEntry>,
+    rating_meta: ImageRatingMeta,
+    highlight: CardHighlight,
+    is_hovered: bool,
+    name_chars: usize,
+    clip: DipRect,
+) where
+    F: Fn(&mut Vec<RectInstance>, DipRect, DipRect, [f32; 4], [f32; 4], f32, f32),
+{
+    let config = frame.config;
+    let s = frame.scale;
+    let accepted_border =
+        config.gallery_accepted_border && rating_meta.pick_label == PICK_ACCEPTED;
+    let (fill, border, border_w) = if highlight == CardHighlight::Accent {
+        (config.accent_color.fill_rgba(), config.accent_color.border_rgba(), 1.5)
+    } else {
+        let fill = if is_hovered { COL_HOVER } else { [0.18, 0.19, 0.21, 0.9] };
+        if highlight == CardHighlight::Cursor {
+            (fill, COL_MUTED, 1.25)
+        } else if accepted_border {
+            (fill, COL_GREEN, 1.25)
+        } else {
+            (fill, COL_BORDER, if is_hovered { 1.0 } else { 0.75 })
+        }
+    };
+    push_rect(out.rects, card.card_rect, clip, fill, border, 6.0, border_w);
+
+    let thumb_rect = if config.gallery_filenames {
+        card.thumb_rect
+    } else {
+        DipRect {
+            bottom: card.label_rect.bottom,
+            ..card.thumb_rect
+        }
+    };
+
+    if let Some(thumb) = thumb {
+        let (dst, thumb_clip, dim_rect) = if config.gallery_thumbnail_fill {
+            let clipped = DipRect {
+                left: thumb_rect.left.max(clip.left),
+                top: thumb_rect.top.max(clip.top),
+                right: thumb_rect.right.min(clip.right),
+                bottom: thumb_rect.bottom.min(clip.bottom),
+            };
+            (fill_rect_cover(thumb_rect, thumb.width, thumb.height), clipped, thumb_rect)
+        } else {
+            let fit = fit_rect_inside(thumb_rect, thumb.width, thumb.height);
+            (fit, clip, fit)
+        };
+        out.thumbs.push((
+            path.to_path_buf(),
+            ThumbUniforms {
+                surface: [frame.surface_px[0], frame.surface_px[1], 0.0, 0.0],
+                rect: [dst.left * s, dst.top * s, dst.width() * s, dst.height() * s],
+                clip: [
+                    thumb_clip.left * s,
+                    thumb_clip.top * s,
+                    thumb_clip.right * s,
+                    thumb_clip.bottom * s,
+                ],
+                flags: [frame.is_srgb, 0.0, 0.0, 0.0],
+            },
+        ));
+        if config.gallery_rejected_dim && rating_meta.pick_label == PICK_REJECTED {
+            push_rect(out.overlay, dim_rect, clip, [0.08, 0.08, 0.10, 0.54], [0.0; 4], 2.0, 0.0);
+        }
+    }
+
+    if config.gallery_flag_dots {
+        let color = match rating_meta.pick_label {
+            PICK_ACCEPTED => Some(COL_GREEN),
+            PICK_REJECTED => Some(COL_RED),
+            _ => None,
+        };
+        if let Some(color) = color {
+            let dot = DipRect::new(thumb_rect.right - 10.0, thumb_rect.top + 2.0, 8.0, 8.0);
+            push_rect(out.overlay, dot, clip, color, [0.0; 4], 4.0, 0.0);
+        }
+    }
+    if config.gallery_star_badges && rating_meta.rating > 0 {
+        let pill = DipRect::new(thumb_rect.left + 2.0, thumb_rect.bottom - 13.0, 26.0, 12.0);
+        push_rect(out.overlay, pill, clip, COL_BADGE_BG, [0.0; 4], 3.0, 0.0);
+        out.texts.push(TextSpec {
+            text: format!("{}★", rating_meta.rating),
+            rect: pill,
+            clip,
+            font_size_dip: 9.5,
+            color: TXT_GOLD,
+            bold: true,
+            center_h: true,
+            center_v: true,
+        });
+    }
+
+    if config.gallery_filenames {
+        let name = path
+            .file_name()
+            .map(|n| truncate_middle(&n.to_string_lossy(), name_chars))
+            .unwrap_or_default();
+        out.texts.push(TextSpec {
+            text: name,
+            rect: card.label_rect,
+            clip,
+            font_size_dip: 10.0,
+            color: if highlight == CardHighlight::Accent { TXT_PRIMARY } else { TXT_MUTED },
+            bold: false,
+            center_h: true,
+            center_v: true,
+        });
     }
 }
 
@@ -3050,6 +3593,21 @@ fn draw_toolbar_icon_rects<F1, F2>(
             push_line(rects, cx - 6.0, cy - 5.0, cx + 6.0, cy - 5.0, 1.5, c);
             push_line(rects, cx - 4.0, cy - 1.0, cx + 4.0, cy - 1.0, 1.5, c);
             push_line(rects, cx - 1.8, cy + 3.0, cx + 1.8, cy + 3.0, 1.5, c);
+        }
+        ToolbarIcon::Sort => {
+            push_line(rects, cx - 4.0, cy - 5.0, cx - 4.0, cy + 5.0, 1.5, c);
+            push_line(rects, cx - 6.5, cy + 2.5, cx - 4.0, cy + 5.0, 1.5, c);
+            push_line(rects, cx - 1.5, cy + 2.5, cx - 4.0, cy + 5.0, 1.5, c);
+            push_line(rects, cx + 0.5, cy - 4.5, cx + 3.5, cy - 4.5, 1.5, c);
+            push_line(rects, cx + 0.5, cy, cx + 5.25, cy, 1.5, c);
+            push_line(rects, cx + 0.5, cy + 4.5, cx + 7.0, cy + 4.5, 1.5, c);
+        }
+        ToolbarIcon::Overview => {
+            for dy in [-6.0, -1.75, 2.5] {
+                for dx in [-6.0, -1.75, 2.5] {
+                    push_rect(rects, DipRect::new(cx + dx, cy + dy, 3.5, 3.5), clip, c, [0.0; 4], 0.8, 0.0);
+                }
+            }
         }
         ToolbarIcon::Reveal => {
             push_rect(rects, DipRect::new(cx - 6.0, cy - 4.0, 12.0, 9.0), clip, [0.0; 4], c, 1.5, 1.4);

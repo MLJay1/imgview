@@ -1,4 +1,5 @@
 use crate::core::cr3::{read_tiff_u16 as read_u16_e, read_tiff_u32 as read_u32_e};
+use crate::core::decode::contain_decoder_panic;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -9,12 +10,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 #[cfg(windows)]
-use windows::Win32::Foundation::{CloseHandle, FILETIME, INVALID_HANDLE_VALUE};
+use windows::Win32::Foundation::{
+    CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE, STILL_ACTIVE,
+};
 #[cfg(windows)]
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, GetFileTime, MoveFileExW, ReplaceFileW, SetFileTime, FILE_ATTRIBUTE_NORMAL,
-    FILE_GENERIC_READ, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES,
-    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, OPEN_EXISTING, REPLACE_FILE_FLAGS,
+    CreateFileW, GetFileTime, MoveFileExW, SetFileTime, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, MOVEFILE_REPLACE_EXISTING,
+    MOVEFILE_WRITE_THROUGH, OPEN_EXISTING,
 };
 #[cfg(windows)]
 use windows::Win32::UI::Shell::{SHChangeNotify, SHCNE_UPDATEITEM, SHCNF_PATHW};
@@ -175,8 +178,13 @@ fn extract_xml_value(xml: &str, name: &str) -> Option<String> {
         let after = &xml[start + open.len()..];
         let next_ch = after.chars().next();
         if matches!(next_ch, Some('>' | ' ' | '\t' | '\r' | '\n')) {
-            if let Some(gt) = after.find('>') {
-                let body = &after[gt + 1..];
+            if let Some(tag_len) = xml_tag_len(&xml[start..]) {
+                let tag = &xml[start..start + tag_len];
+                if tag.ends_with("/>") {
+                    search = start + tag_len;
+                    continue;
+                }
+                let body = &xml[start + tag_len..];
                 if let Some(end) = body.find(&close) {
                     return Some(body[..end].trim().to_string());
                 }
@@ -194,6 +202,10 @@ pub fn parse_xmp_meta(xmp: &str) -> ImageRatingMeta {
         && let Ok(v) = r_str.parse::<i32>()
     {
         meta.rating = v.clamp(0, 5) as u8;
+        // The XMP spec (and Adobe Bridge) store "rejected" as Rating = -1.
+        if v == -1 {
+            meta.pick_label = PICK_REJECTED;
+        }
     } else if let Some(p_str) = extract_xml_value(xmp, "MicrosoftPhoto:Rating")
         && let Ok(v) = p_str.parse::<u16>()
     {
@@ -212,6 +224,22 @@ pub fn parse_xmp_meta(xmp: &str) -> ImageRatingMeta {
     meta
 }
 
+/// Byte length of the tag starting at `xml[0] == '<'`, including its closing `>`.
+/// Quote-aware, because a literal `>` is legal inside an attribute value.
+fn xml_tag_len(xml: &str) -> Option<usize> {
+    let mut quote: Option<u8> = None;
+    for (i, b) in xml.bytes().enumerate() {
+        match (quote, b) {
+            (Some(q), _) if b == q => quote = None,
+            (Some(_), _) => {}
+            (None, b'"' | b'\'') => quote = Some(b),
+            (None, b'>') => return Some(i + 1),
+            _ => {}
+        }
+    }
+    None
+}
+
 fn strip_xml_element(xml: &str, tag: &str) -> String {
     let open = format!("<{tag}");
     let close = format!("</{tag}>");
@@ -225,17 +253,21 @@ fn strip_xml_element(xml: &str, tag: &str) -> String {
             search = start + open.len();
             continue;
         }
-        if let Some(end_rel) = after.find(&close) {
-            let end = start + open.len() + end_rel + close.len();
-            out.replace_range(start..end, "");
-            search = start;
-        } else if let Some(gt) = after.find('>') {
-            let end = start + open.len() + gt + 1;
-            out.replace_range(start..end, "");
-            search = start;
-        } else {
+        let Some(tag_len) = xml_tag_len(&out[start..]) else {
             break;
-        }
+        };
+        // A self-closing `<tag/>` ends right there; searching on for `</tag>` would swallow
+        // every sibling up to the next element of the same name.
+        let self_closing = out[..start + tag_len].ends_with("/>");
+        let end = if self_closing {
+            start + tag_len
+        } else {
+            out[start + tag_len..]
+                .find(&close)
+                .map_or(start + tag_len, |rel| start + tag_len + rel + close.len())
+        };
+        out.replace_range(start..end, "");
+        search = start;
     }
     out
 }
@@ -246,16 +278,16 @@ fn strip_xml_attr(tag_head: &str, attr: &str) -> String {
         let mut found = None;
         for quote in ['"', '\''] {
             let needle = format!("{attr}={quote}");
-            if let Some(pos) = out.find(&needle) {
-                // Include one leading whitespace char if present so we don't accumulate spaces.
-                let start = if pos > 0 && out.as_bytes()[pos - 1].is_ascii_whitespace() {
-                    pos - 1
-                } else {
-                    pos
-                };
+            // Require leading whitespace so `foo:xmp:Rating="…"` is left alone; dropping that
+            // one character too keeps repeated edits from accumulating spaces.
+            let hit = out
+                .match_indices(&needle)
+                .map(|(pos, _)| pos)
+                .find(|&pos| pos > 0 && out.as_bytes()[pos - 1].is_ascii_whitespace());
+            if let Some(pos) = hit {
                 let val_start = pos + needle.len();
                 if let Some(end_rel) = out[val_start..].find(quote) {
-                    found = Some((start, val_start + end_rel + 1));
+                    found = Some((pos - 1, val_start + end_rel + 1));
                     break;
                 }
             }
@@ -269,61 +301,65 @@ fn strip_xml_attr(tag_head: &str, attr: &str) -> String {
     out
 }
 
-/// Non-destructively patches `xmp:Rating`, `MicrosoftPhoto:Rating`, and `digiKam:PickLabel`
-/// inside an existing XMP packet while preserving all other namespaces and tags (Lightroom,
-/// Camera Raw, EXIF, IPTC, keywords, etc.). Creates a clean standard XMP packet if none exists.
-pub fn patch_xmp_packet(existing: Option<&str>, meta: ImageRatingMeta) -> String {
-    let r = meta.rating.min(5);
-    let pct = rating_to_percent(r);
-    let pick = match meta.pick_label {
-        PICK_REJECTED => PICK_REJECTED,
-        PICK_ACCEPTED => PICK_ACCEPTED,
-        _ => PICK_NONE,
-    };
-
-    if let Some(raw) = existing
-        && raw.contains("<rdf:Description")
-    {
-        let mut xml = strip_xml_element(raw, "xmp:Rating");
-        xml = strip_xml_element(&xml, "MicrosoftPhoto:Rating");
-        xml = strip_xml_element(&xml, "digiKam:PickLabel");
-
-        if let Some(desc_start) = xml.find("<rdf:Description")
-            && let Some(gt_rel) = xml[desc_start..].find('>')
-        {
-            let desc_end = desc_start + gt_rel + 1;
-            let raw_head = &xml[desc_start..desc_end];
-            let self_closing = raw_head.ends_with("/>");
-            let suffix_len = if self_closing { 2 } else { 1 };
-            let head_body = &raw_head[..raw_head.len() - suffix_len];
-
-            let mut cleaned = strip_xml_attr(head_body, "xmp:Rating");
-            cleaned = strip_xml_attr(&cleaned, "MicrosoftPhoto:Rating");
-            cleaned = strip_xml_attr(&cleaned, "digiKam:PickLabel");
-
-            if !xml.contains("xmlns:xmp=") {
-                cleaned.push(' ');
-                cleaned.push_str(NS_XMP);
-            }
-            if !xml.contains("xmlns:MicrosoftPhoto=") {
-                cleaned.push(' ');
-                cleaned.push_str(NS_MS_PHOTO);
-            }
-            if !xml.contains("xmlns:digiKam=") {
-                cleaned.push(' ');
-                cleaned.push_str(NS_DIGIKAM);
-            }
-
-            cleaned.push_str(&format!(
-                r#" xmp:Rating="{r}" MicrosoftPhoto:Rating="{pct}" digiKam:PickLabel="{pick}""#
-            ));
-            cleaned.push_str(if self_closing { "/>" } else { ">" });
-
-            xml.replace_range(desc_start..desc_end, &cleaned);
-            return xml;
+/// Finds the next `<rdf:Description` opening tag (ignoring prefix-colliding names like
+/// `<rdf:DescriptionExtra>`).
+fn find_rdf_description_tag(xml: &str, from: usize) -> Option<(usize, usize)> {
+    const NEEDLE: &str = "<rdf:Description";
+    let mut search = from;
+    while let Some(rel) = xml[search..].find(NEEDLE) {
+        let start = search + rel;
+        let next = xml[start + NEEDLE.len()..].chars().next();
+        if matches!(next, Some('>' | ' ' | '\t' | '\r' | '\n' | '/')) {
+            return xml_tag_len(&xml[start..]).map(|len| (start, len));
         }
+        search = start + NEEDLE.len();
     }
+    None
+}
 
+/// True only when `existing` is an `<rdf:RDF>` (or prefixed `:RDF`) container with zero child
+/// elements or non-whitespace text inside it.
+fn is_empty_rdf_container(existing: &str) -> bool {
+    let Some(rdf_pos) = existing.find(":RDF") else {
+        return false;
+    };
+    let Some(open_lt) = existing[..rdf_pos].rfind('<') else {
+        return false;
+    };
+    let Some(open_len) = xml_tag_len(&existing[open_lt..]) else {
+        return false;
+    };
+    let open_tag = &existing[open_lt..open_lt + open_len];
+    if open_tag.ends_with("/>") {
+        return true;
+    }
+    let body = &existing[open_lt + open_len..];
+    let Some(close_rel) = body.find("</") else {
+        return false;
+    };
+    let close_rest = &body[close_rel + 2..];
+    let Some(close_gt) = close_rest.find('>') else {
+        return false;
+    };
+    if !close_rest[..close_gt].trim().ends_with(":RDF") {
+        return false;
+    }
+    // Any `<` or non-whitespace inside `<rdf:RDF>…</rdf:RDF>` means real RDF content exists.
+    body[..close_rel].trim().is_empty()
+}
+
+/// `try_patch_xmp_packet` only creates a brand-new packet when the existing XMP is genuinely empty
+/// (whitespace/BOM/NULs or an empty `<rdf:RDF/>`). Anything else must be patched in place or left
+/// untouched so keywords, develop settings, and custom namespaces are never destroyed.
+fn is_replaceable_xmp(existing: &str) -> bool {
+    find_rdf_description_tag(existing, 0).is_some()
+        || existing
+            .trim_matches(|c: char| c.is_whitespace() || c == '\0' || c == '\u{FEFF}')
+            .is_empty()
+        || is_empty_rdf_container(existing)
+}
+
+fn fresh_xmp_packet(r: u8, pct: u16, pick: u8) -> String {
     format!(
         "<?xpacket begin=\"\u{FEFF}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n\
          <x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\n\
@@ -334,6 +370,83 @@ pub fn patch_xmp_packet(existing: Option<&str>, meta: ImageRatingMeta) -> String
          </x:xmpmeta>\n\
          <?xpacket end=\"w\"?>"
     )
+}
+
+/// Non-destructively patches `xmp:Rating`, `MicrosoftPhoto:Rating`, and `digiKam:PickLabel`
+/// inside an existing XMP packet while preserving all other namespaces and tags (Lightroom,
+/// Camera Raw, EXIF, IPTC, keywords, etc.). Refuses to overwrite unreadable or unrecognized
+/// non-empty XMP packets.
+fn try_patch_xmp_packet(existing: Option<&str>, meta: ImageRatingMeta) -> Result<String, String> {
+    let r = meta.rating.min(5);
+    let pct = rating_to_percent(r);
+    let pick = match meta.pick_label {
+        PICK_REJECTED => PICK_REJECTED,
+        PICK_ACCEPTED => PICK_ACCEPTED,
+        _ => PICK_NONE,
+    };
+
+    let Some(raw) = existing else {
+        return Ok(fresh_xmp_packet(r, pct, pick));
+    };
+
+    if find_rdf_description_tag(raw, 0).is_some() {
+        let mut xml = strip_xml_element(raw, "xmp:Rating");
+        xml = strip_xml_element(&xml, "MicrosoftPhoto:Rating");
+        xml = strip_xml_element(&xml, "digiKam:PickLabel");
+
+        // Writers such as ExifTool emit one `rdf:Description` per namespace, so a stale value may
+        // sit on any of them, not only on the first one that we patch below.
+        let mut search = 0usize;
+        while let Some((start, len)) = find_rdf_description_tag(&xml, search) {
+            let mut head = strip_xml_attr(&xml[start..start + len], "xmp:Rating");
+            head = strip_xml_attr(&head, "MicrosoftPhoto:Rating");
+            head = strip_xml_attr(&head, "digiKam:PickLabel");
+            xml.replace_range(start..start + len, &head);
+            search = start + head.len();
+        }
+
+        if let Some((desc_start, tag_len)) = find_rdf_description_tag(&xml, 0) {
+            let desc_end = desc_start + tag_len;
+            let raw_head = &xml[desc_start..desc_end];
+            let self_closing = raw_head.ends_with("/>");
+            let suffix_len = if self_closing { 2 } else { 1 };
+            let head_body = &raw_head[..raw_head.len() - suffix_len];
+
+            let mut cleaned = head_body.trim_end().to_string();
+            // The prefixes must be declared on THIS element. A declaration on a sibling
+            // `rdf:Description` is out of scope and would make the whole packet malformed XML,
+            // which other tools then discard together with the user's keywords and edits.
+            for (decl, ns) in [
+                ("xmlns:xmp=", NS_XMP),
+                ("xmlns:MicrosoftPhoto=", NS_MS_PHOTO),
+                ("xmlns:digiKam=", NS_DIGIKAM),
+            ] {
+                if !head_body.contains(decl) {
+                    cleaned.push(' ');
+                    cleaned.push_str(ns);
+                }
+            }
+
+            cleaned.push_str(&format!(
+                r#" xmp:Rating="{r}" MicrosoftPhoto:Rating="{pct}" digiKam:PickLabel="{pick}""#
+            ));
+            cleaned.push_str(if self_closing { "/>" } else { ">" });
+
+            xml.replace_range(desc_start..desc_end, &cleaned);
+            return Ok(xml);
+        }
+        return Err(UNREADABLE_XMP.into());
+    }
+
+    if is_replaceable_xmp(raw) {
+        return Ok(fresh_xmp_packet(r, pct, pick));
+    }
+    Err(UNREADABLE_XMP.into())
+}
+
+#[cfg(test)]
+pub fn patch_xmp_packet(existing: Option<&str>, meta: ImageRatingMeta) -> String {
+    try_patch_xmp_packet(existing, meta).expect("test XMP packet should be patchable")
 }
 
 // ============================================================================
@@ -508,6 +621,9 @@ pub fn patch_exif_tiff(existing: Option<&[u8]>, rating: u8) -> Vec<u8> {
                 }
             }
         }
+        // Damaged or unfamiliar EXIF: keep it byte for byte (the rating still goes to XMP)
+        // instead of replacing the camera's metadata with a two-tag stub.
+        return src.to_vec();
     }
 
     // Minimal valid little-endian TIFF header + IFD0 with Rating & RatingPercent (38 bytes)
@@ -524,6 +640,8 @@ pub fn patch_exif_tiff(existing: Option<&[u8]>, rating: u8) -> Vec<u8> {
 // ============================================================================
 // Container Readers & Lossless Writers (JPEG, PNG, WebP, JPEG XL)
 // ============================================================================
+
+const UNREADABLE_XMP: &str = "Existing XMP metadata is unreadable; left the file unchanged";
 
 const JPEG_EXIF_PREFIX: &[u8] = b"Exif\0\0";
 const JPEG_XMP_PREFIX: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
@@ -579,10 +697,14 @@ fn write_jpeg_metadata(bytes: &[u8], meta: ImageRatingMeta) -> Result<Vec<u8>, S
     }
     let (old_exif, old_xmp) = read_jpeg_exif_xmp(bytes);
     let new_tiff = patch_exif_tiff(old_exif.as_deref(), meta.rating);
-    let new_xmp = patch_xmp_packet(old_xmp.as_deref(), meta);
+    let new_xmp = try_patch_xmp_packet(old_xmp.as_deref(), meta)?;
 
-    let new_exif_payload_len = JPEG_EXIF_PREFIX.len() + new_tiff.len();
-    let use_new_exif = new_exif_payload_len + 2 <= 65_535;
+    // No room left in the 64 KiB segment for a new IFD0: at least keep the existing tags in step.
+    let new_tiff = if JPEG_EXIF_PREFIX.len() + new_tiff.len() + 2 > 65_535 {
+        patch_exif_rating_inline(old_exif.unwrap_or_default(), meta.rating)
+    } else {
+        new_tiff
+    };
     let new_xmp_payload_len = JPEG_XMP_PREFIX.len() + new_xmp.len();
     if new_xmp_payload_len + 2 > 65_535 {
         return Err("XMP packet exceeds JPEG APP1 64 KiB segment limit".into());
@@ -593,6 +715,10 @@ fn write_jpeg_metadata(bytes: &[u8], meta: ImageRatingMeta) -> Result<Vec<u8>, S
 
     let mut pos = 2usize;
     let mut inserted = false;
+    let mut exif_replaced = false;
+    // Range of the MPF TIFF block in `out`, and how many bytes were dropped behind it.
+    let mut mpf_range: Option<std::ops::Range<usize>> = None;
+    let mut removed_after_mpf = 0usize;
 
     let emit_app1 = |dst: &mut Vec<u8>, prefix: &[u8], data: &[u8]| {
         let len = (2 + prefix.len() + data.len()) as u16;
@@ -601,17 +727,19 @@ fn write_jpeg_metadata(bytes: &[u8], meta: ImageRatingMeta) -> Result<Vec<u8>, S
         dst.extend_from_slice(prefix);
         dst.extend_from_slice(data);
     };
+    let emit_once = |dst: &mut Vec<u8>, inserted: &mut bool| {
+        if !*inserted {
+            emit_app1(dst, JPEG_EXIF_PREFIX, &new_tiff);
+            emit_app1(dst, JPEG_XMP_PREFIX, new_xmp.as_bytes());
+            *inserted = true;
+        }
+    };
 
     while pos < bytes.len() {
         let seg_start = pos;
         if bytes[pos] != 0xFF {
             // Unexpected trailing bytes; copy remainder verbatim.
-            if !inserted {
-                if use_new_exif {
-                    emit_app1(&mut out, JPEG_EXIF_PREFIX, &new_tiff);
-                }
-                emit_app1(&mut out, JPEG_XMP_PREFIX, new_xmp.as_bytes());
-            }
+            emit_once(&mut out, &mut inserted);
             out.extend_from_slice(&bytes[pos..]);
             break;
         }
@@ -625,12 +753,7 @@ fn write_jpeg_metadata(bytes: &[u8], meta: ImageRatingMeta) -> Result<Vec<u8>, S
         let marker = bytes[pos];
         pos += 1;
         if marker == 0xDA || marker == 0xD9 {
-            if !inserted {
-                if use_new_exif {
-                    emit_app1(&mut out, JPEG_EXIF_PREFIX, &new_tiff);
-                }
-                emit_app1(&mut out, JPEG_XMP_PREFIX, new_xmp.as_bytes());
-            }
+            emit_once(&mut out, &mut inserted);
             out.extend_from_slice(&bytes[seg_start..]);
             break;
         }
@@ -648,45 +771,112 @@ fn write_jpeg_metadata(bytes: &[u8], meta: ImageRatingMeta) -> Result<Vec<u8>, S
         let seg_end = pos + seg_len;
         let payload = &bytes[pos + 2..seg_end];
 
-        // Keep APP0 (JFIF) first, then immediately emit our updated APP1 Exif + XMP.
-        if marker == 0xE0 {
+        let is_old_exif =
+            marker == 0xE1 && !exif_replaced && payload.starts_with(JPEG_EXIF_PREFIX);
+        let is_old_xmp = marker == 0xE1 && payload.starts_with(JPEG_XMP_PREFIX);
+        if is_old_exif || is_old_xmp {
+            // Replaced by our newly emitted APP1 segments. Further Exif segments are kept:
+            // some cameras continue oversized EXIF there.
+            if is_old_xmp && old_xmp.is_none() {
+                return Err(UNREADABLE_XMP.into());
+            }
+            exif_replaced |= is_old_exif;
+            if mpf_range.is_some() {
+                removed_after_mpf += seg_end - seg_start;
+            }
+        } else if marker == 0xE0 {
+            // Keep APP0 (JFIF) first, then immediately emit our updated APP1 Exif + XMP.
             out.extend_from_slice(&bytes[seg_start..seg_end]);
-            if !inserted {
-                if use_new_exif {
-                    emit_app1(&mut out, JPEG_EXIF_PREFIX, &new_tiff);
-                }
-                emit_app1(&mut out, JPEG_XMP_PREFIX, new_xmp.as_bytes());
-                inserted = true;
-            }
-        } else if marker == 0xE1 && payload.starts_with(JPEG_EXIF_PREFIX) {
-            if !use_new_exif {
-                out.extend_from_slice(&bytes[seg_start..seg_end]);
-            }
-        } else if marker == 0xE1 && payload.starts_with(JPEG_XMP_PREFIX) {
-            // Replaced by our newly emitted APP1 XMP segment.
+            emit_once(&mut out, &mut inserted);
         } else {
-            if !inserted {
-                if use_new_exif {
-                    emit_app1(&mut out, JPEG_EXIF_PREFIX, &new_tiff);
-                }
-                emit_app1(&mut out, JPEG_XMP_PREFIX, new_xmp.as_bytes());
-                inserted = true;
-            }
+            emit_once(&mut out, &mut inserted);
             out.extend_from_slice(&bytes[seg_start..seg_end]);
+            if marker == 0xE2 && mpf_range.is_none() && payload.starts_with(b"MPF\0") {
+                mpf_range = Some(out.len() - payload.len() + 4..out.len());
+            }
         }
         pos = seg_end;
     }
 
+    if let Some(range) = mpf_range
+        && removed_after_mpf > 0
+    {
+        shift_mpf_offsets(&mut out[range], removed_after_mpf as u32);
+    }
     Ok(out)
+}
+
+/// Overwrites whichever of `EXIF:Rating` / `EXIF:RatingPercent` IFD0 already has, without growing.
+fn patch_exif_rating_inline(mut tiff: Vec<u8>, rating: u8) -> Vec<u8> {
+    let le = tiff.starts_with(b"II");
+    let ifd0 = if tiff.len() >= 8 { read_u32_e(&tiff, 4, le) as usize } else { return tiff };
+    if ifd0.checked_add(2).is_none_or(|e| e > tiff.len()) {
+        return tiff;
+    }
+    for i in 0..read_u16_e(&tiff, ifd0, le) as usize {
+        let off = ifd0 + 2 + i * 12;
+        if off + 12 > tiff.len() {
+            break;
+        }
+        let value = match read_u16_e(&tiff, off, le) {
+            TAG_EXIF_RATING => u16::from(rating.min(5)),
+            TAG_EXIF_RATING_PERCENT => rating_to_percent(rating),
+            _ => continue,
+        };
+        if read_u32_e(&tiff, off + 4, le) != 1 {
+            continue;
+        }
+        match read_u16_e(&tiff, off + 2, le) {
+            TIFF_TYPE_SHORT | 8 => write_u16_e(&mut tiff, off + 8, value, le),
+            4 | 9 => write_u32_e(&mut tiff, off + 8, u32::from(value), le),
+            _ => {}
+        }
+    }
+    tiff
+}
+
+/// MPF (CIPA DC-007) stores the position of embedded previews relative to its own header, so they
+/// have to follow when a segment between the two disappears.
+fn shift_mpf_offsets(tiff: &mut [u8], removed: u32) {
+    let le = tiff.starts_with(b"II");
+    if tiff.len() < 8 {
+        return;
+    }
+    let ifd = read_u32_e(tiff, 4, le) as usize;
+    if ifd.checked_add(2).is_none_or(|e| e > tiff.len()) {
+        return;
+    }
+    for i in 0..read_u16_e(tiff, ifd, le) as usize {
+        let off = ifd + 2 + i * 12;
+        if off + 12 > tiff.len() {
+            return;
+        }
+        if read_u16_e(tiff, off, le) != 0xB002 {
+            continue;
+        }
+        let entries = read_u32_e(tiff, off + 4, le) as usize / 16;
+        let base = read_u32_e(tiff, off + 8, le) as usize;
+        for n in 0..entries {
+            let Some(at) = base.checked_add(n * 16 + 8).filter(|a| a + 4 <= tiff.len()) else {
+                return;
+            };
+            // The primary image has offset 0 by definition.
+            let old = read_u32_e(tiff, at, le);
+            if old >= removed {
+                write_u32_e(tiff, at, old - removed, le);
+            }
+        }
+    }
 }
 
 const PNG_XMP_KEYWORD: &[u8] = b"XML:com.adobe.xmp";
 
+fn png_is_xmp_keyword(data: &[u8]) -> bool {
+    data.starts_with(PNG_XMP_KEYWORD) && data.get(PNG_XMP_KEYWORD.len()) == Some(&0)
+}
+
 fn png_is_xmp_itxt(data: &[u8]) -> Option<String> {
-    if !data.starts_with(PNG_XMP_KEYWORD) || data.len() < PNG_XMP_KEYWORD.len() + 5 {
-        return None;
-    }
-    if data[PNG_XMP_KEYWORD.len()] != 0 {
+    if !png_is_xmp_keyword(data) || data.len() < PNG_XMP_KEYWORD.len() + 5 {
         return None;
     }
     let comp_flag = data[PNG_XMP_KEYWORD.len() + 1];
@@ -758,7 +948,7 @@ fn write_png_metadata(bytes: &[u8], meta: ImageRatingMeta) -> Result<Vec<u8>, St
     }
     let (old_exif, old_xmp) = read_png_exif_xmp(bytes);
     let new_tiff = patch_exif_tiff(old_exif.as_deref(), meta.rating);
-    let new_xmp = patch_xmp_packet(old_xmp.as_deref(), meta);
+    let new_xmp = try_patch_xmp_packet(old_xmp.as_deref(), meta)?;
 
     let mut itxt_data = Vec::with_capacity(PNG_XMP_KEYWORD.len() + 5 + new_xmp.len());
     itxt_data.extend_from_slice(PNG_XMP_KEYWORD);
@@ -784,18 +974,25 @@ fn write_png_metadata(bytes: &[u8], meta: ImageRatingMeta) -> Result<Vec<u8>, St
             return Err("Truncated PNG chunk".into());
         }
         let data = &bytes[pos + 8..pos + 8 + len];
-        if ctype == b"eXIf" || (ctype == b"iTXt" && png_is_xmp_itxt(data).is_some()) {
-            // Skip old EXIF/XMP; re-emitted cleanly right before the first IDAT chunk.
-        } else if (ctype == b"IDAT" || ctype == b"IEND") && !inserted {
+        let is_xmp = ctype == b"iTXt" && png_is_xmp_keyword(data);
+        if is_xmp && png_is_xmp_itxt(data).is_none() {
+            // Compressed or non-UTF-8: a second packet next to it would contradict it.
+            return Err(UNREADABLE_XMP.into());
+        }
+        if ctype == b"eXIf" || is_xmp {
+            // Skip old EXIF/XMP; re-emitted cleanly before the first image/frame chunk.
+        } else if (ctype == b"fcTL" || ctype == b"IDAT" || ctype == b"IEND") && !inserted {
             push_png_chunk(&mut out, b"eXIf", &new_tiff);
             push_png_chunk(&mut out, b"iTXt", &itxt_data);
             inserted = true;
-            out.extend_from_slice(&bytes[pos..chunk_end]);
             if ctype == b"IEND" {
+                // Keep anything appended after IEND (some tools store their own data there).
+                out.extend_from_slice(&bytes[pos..]);
                 break;
             }
-        } else if ctype == b"IEND" {
             out.extend_from_slice(&bytes[pos..chunk_end]);
+        } else if ctype == b"IEND" {
+            out.extend_from_slice(&bytes[pos..]);
             break;
         } else {
             out.extend_from_slice(&bytes[pos..chunk_end]);
@@ -869,7 +1066,7 @@ fn write_webp_metadata(bytes: &[u8], meta: ImageRatingMeta) -> Result<Vec<u8>, S
     }
     let (old_exif, old_xmp) = read_webp_exif_xmp(bytes);
     let new_tiff = patch_exif_tiff(old_exif.as_deref(), meta.rating);
-    let new_xmp = patch_xmp_packet(old_xmp.as_deref(), meta);
+    let new_xmp = try_patch_xmp_packet(old_xmp.as_deref(), meta)?;
 
     let mut chunks: Vec<([u8; 4], Vec<u8>)> = Vec::new();
     let mut pos = 12usize;
@@ -897,6 +1094,9 @@ fn write_webp_metadata(bytes: &[u8], meta: ImageRatingMeta) -> Result<Vec<u8>, S
             chunks.push((fourcc, vp8x));
         } else if &fourcc == b"EXIF" || &fourcc == b"XMP " {
             // Re-appended cleanly at the end.
+            if &fourcc == b"XMP " && old_xmp.is_none() {
+                return Err(UNREADABLE_XMP.into());
+            }
         } else {
             if detected_dims.is_none() {
                 detected_dims = webp_canvas_size_from_bitstream(&fourcc, data);
@@ -910,7 +1110,14 @@ fn write_webp_metadata(bytes: &[u8], meta: ImageRatingMeta) -> Result<Vec<u8>, S
         let (w, h, has_alpha) = detected_dims
             .ok_or_else(|| "Could not determine WebP canvas dimensions for VP8X header".to_string())?;
         let mut vp8x = [0u8; 10];
-        vp8x[0] = 0x08 | 0x04 | if has_alpha { 0x10 } else { 0 };
+        let has_iccp = chunks.iter().any(|(c, _)| c == b"ICCP");
+        let has_alph_chunk = chunks.iter().any(|(c, _)| c == b"ALPH");
+        let has_anim = chunks.iter().any(|(c, _)| c == b"ANIM");
+        vp8x[0] = 0x08
+            | 0x04
+            | if has_alpha || has_alph_chunk { 0x10 } else { 0 }
+            | if has_iccp { 0x20 } else { 0 }
+            | if has_anim { 0x02 } else { 0 };
         let wm1 = w.saturating_sub(1);
         let hm1 = h.saturating_sub(1);
         vp8x[4..7].copy_from_slice(&wm1.to_le_bytes()[0..3]);
@@ -926,10 +1133,14 @@ fn write_webp_metadata(bytes: &[u8], meta: ImageRatingMeta) -> Result<Vec<u8>, S
     push_riff_chunk(&mut body, b"EXIF", &new_tiff);
     push_riff_chunk(&mut body, b"XMP ", new_xmp.as_bytes());
 
+    let body_len = u32::try_from(body.len())
+        .map_err(|_| "WebP container exceeds 4 GiB RIFF limit".to_string())?;
     let mut out = Vec::with_capacity(8 + body.len());
     out.extend_from_slice(b"RIFF");
-    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(&body_len.to_le_bytes());
     out.extend_from_slice(&body);
+    // A few stray bytes at the end, too short for another chunk.
+    out.extend_from_slice(bytes.get(pos..).unwrap_or_default());
     Ok(out)
 }
 
@@ -1015,10 +1226,12 @@ fn push_isom_box(out: &mut Vec<u8>, box_type: &[u8; 4], payload: &[u8]) {
 }
 
 fn decompress_brotli(compressed: &[u8]) -> Option<Vec<u8>> {
-    let mut decomp = brotli_decompressor::Decompressor::new(compressed, 4096);
+    // Metadata boxes are tiny; the cap stops a crafted file from expanding into gigabytes.
+    const MAX_METADATA_BYTES: u64 = 64 * 1024 * 1024;
+    let decomp = brotli_decompressor::Decompressor::new(compressed, 4096);
     let mut out = Vec::new();
-    decomp.read_to_end(&mut out).ok()?;
-    Some(out)
+    decomp.take(MAX_METADATA_BYTES + 1).read_to_end(&mut out).ok()?;
+    (out.len() as u64 <= MAX_METADATA_BYTES).then_some(out)
 }
 
 fn extract_jxl_exif_from_payload(payload: &[u8]) -> Option<Vec<u8>> {
@@ -1034,6 +1247,11 @@ fn extract_jxl_exif_from_payload(payload: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
+/// `xml ` boxes may hold any XML document; only XMP packets are ours to read and replace.
+fn is_xmp_packet(xml: &str) -> bool {
+    xml.contains("<x:xmpmeta") || xml.contains("<rdf:RDF") || xml.contains("<rdf:Description")
+}
+
 fn read_jxl_exif_xmp(bytes: &[u8]) -> (Option<Vec<u8>>, Option<String>) {
     let Ok(boxes) = parse_isom_boxes(bytes) else {
         return (None, None);
@@ -1046,6 +1264,7 @@ fn read_jxl_exif_xmp(bytes: &[u8]) -> (Option<Vec<u8>>, Option<String>) {
         } else if &bx.box_type == b"xml "
             && xmp.is_none()
             && let Ok(s) = std::str::from_utf8(bx.payload)
+            && is_xmp_packet(s)
         {
             xmp = Some(s.to_string());
         } else if &bx.box_type == b"brob" && bx.payload.len() > 4 {
@@ -1059,6 +1278,7 @@ fn read_jxl_exif_xmp(bytes: &[u8]) -> (Option<Vec<u8>>, Option<String>) {
                 && xmp.is_none()
                 && let Some(raw) = decompress_brotli(&bx.payload[4..])
                 && let Ok(s) = std::str::from_utf8(&raw)
+                && is_xmp_packet(s)
             {
                 xmp = Some(s.to_string());
             }
@@ -1072,7 +1292,7 @@ fn write_jxl_metadata(bytes: &[u8], kind: ContainerKind, meta: ImageRatingMeta) 
         ContainerKind::JxlBare => {
             // Losslessly wrap the bare JXL codestream into a standard ISOBMFF JXL container.
             let new_tiff = patch_exif_tiff(None, meta.rating);
-            let new_xmp = patch_xmp_packet(None, meta);
+            let new_xmp = try_patch_xmp_packet(None, meta)?;
 
             let mut exif_box_payload = Vec::with_capacity(4 + new_tiff.len());
             exif_box_payload.extend_from_slice(&0u32.to_be_bytes());
@@ -1089,7 +1309,7 @@ fn write_jxl_metadata(bytes: &[u8], kind: ContainerKind, meta: ImageRatingMeta) 
         ContainerKind::JxlContainer => {
             let (old_exif, old_xmp) = read_jxl_exif_xmp(bytes);
             let new_tiff = patch_exif_tiff(old_exif.as_deref(), meta.rating);
-            let new_xmp = patch_xmp_packet(old_xmp.as_deref(), meta);
+            let new_xmp = try_patch_xmp_packet(old_xmp.as_deref(), meta)?;
 
             let mut exif_box_payload = Vec::with_capacity(4 + new_tiff.len());
             exif_box_payload.extend_from_slice(&0u32.to_be_bytes());
@@ -1103,7 +1323,25 @@ fn write_jxl_metadata(bytes: &[u8], kind: ContainerKind, meta: ImageRatingMeta) 
                     || (&bx.box_type == b"brob"
                         && bx.payload.len() >= 4
                         && (&bx.payload[0..4] == b"Exif" || &bx.payload[0..4] == b"xml "));
-                if !is_replaced_meta {
+                if is_replaced_meta {
+                    let is_xmp = &bx.box_type == b"xml "
+                        || (&bx.box_type == b"brob" && bx.payload.starts_with(b"xml "));
+                    if is_xmp {
+                        let raw = if &bx.box_type == b"brob" {
+                            decompress_brotli(&bx.payload[4..])
+                        } else {
+                            Some(bx.payload.to_vec())
+                        };
+                        match raw.as_deref().map(std::str::from_utf8) {
+                            Some(Ok(xml)) if is_xmp_packet(xml) => {}
+                            Some(Ok(_)) => push_isom_box(&mut out, &bx.box_type, bx.payload),
+                            _ => return Err(UNREADABLE_XMP.into()),
+                        }
+                    }
+                    if !is_xmp && old_exif.is_none() && bx.payload.len() > 4 {
+                        return Err("Existing EXIF metadata is unreadable; left the file unchanged".into());
+                    }
+                } else {
                     // Always write explicit box length so any previous `size == 0` EOF box stays valid!
                     push_isom_box(&mut out, &bx.box_type, bx.payload);
                 }
@@ -1319,6 +1557,7 @@ fn read_jxl_exif_xmp_stream<R: Read + Seek>(r: &mut R) -> (Option<Vec<u8>>, Opti
             } else if box_type == b"xml "
                 && xmp.is_none()
                 && let Ok(s) = std::str::from_utf8(&payload)
+                && is_xmp_packet(s)
             {
                 xmp = Some(s.to_string());
             } else if box_type == b"brob" && payload.len() > 4 {
@@ -1332,6 +1571,7 @@ fn read_jxl_exif_xmp_stream<R: Read + Seek>(r: &mut R) -> (Option<Vec<u8>>, Opti
                     && xmp.is_none()
                     && let Some(raw) = decompress_brotli(&payload[4..])
                     && let Ok(s) = std::str::from_utf8(&raw)
+                    && is_xmp_packet(s)
                 {
                     xmp = Some(s.to_string());
                 }
@@ -1350,13 +1590,14 @@ fn read_jxl_exif_xmp_stream<R: Read + Seek>(r: &mut R) -> (Option<Vec<u8>>, Opti
 /// Reads existing star rating (`0–5`) and digiKam PickLabel (`0/1/3`) from embedded metadata
 /// (with `.xmp` sidecar fallback if one already exists alongside RAW/bare-JXL files).
 /// Uses header-only / chunk-seeking I/O so multi-megabyte pixel payloads are never read.
-pub fn read_image_metadata(path: &Path) -> ImageRatingMeta {
+///
+/// An error means "unknown", which must never be mistaken for "unrated".
+pub fn read_image_metadata(path: &Path) -> std::io::Result<ImageRatingMeta> {
     // Prefer embedded metadata for supported containers via streaming header reads.
-    if supports_embedded_metadata(path)
-        && let Ok(mut file) = fs::File::open(path)
-    {
+    if supports_embedded_metadata(path) {
+        let mut file = fs::File::open(path)?;
         let mut magic = [0u8; 12];
-        let n = file.read(&mut magic).unwrap_or(0);
+        let n = file.read(&mut magic)?;
         let (exif, xmp) = match detect_container(&magic[..n]) {
             ContainerKind::Jpeg => read_jpeg_exif_xmp_stream(&mut file),
             ContainerKind::Png => read_png_exif_xmp_stream(&mut file),
@@ -1368,24 +1609,33 @@ pub fn read_image_metadata(path: &Path) -> ImageRatingMeta {
             .as_deref()
             .map(parse_xmp_meta)
             .unwrap_or_default();
-        if meta.rating == 0
+        // An explicit `xmp:Rating="0"` or `MicrosoftPhoto:Rating="0"` means "cleared": do not
+        // resurrect an older rating from EXIF or from a sidecar that belongs to a RAW sibling.
+        let xmp_is_explicit = xmp.as_deref().is_some_and(|x| {
+            extract_xml_value(x, "xmp:Rating").is_some()
+                || extract_xml_value(x, "MicrosoftPhoto:Rating").is_some()
+        });
+        if !xmp_is_explicit
+            && meta.rating == 0
             && let Some(ref tiff) = exif
             && let Some(r) = read_exif_rating(tiff)
         {
             meta.rating = r;
         }
-        if meta != ImageRatingMeta::default() {
-            return meta;
+        if xmp_is_explicit || meta != ImageRatingMeta::default() {
+            return Ok(meta);
         }
     }
 
-    if let Some(sidecar) = find_existing_sidecar(path)
-        && let Ok(raw) = fs::read_to_string(sidecar)
-    {
-        return parse_xmp_meta(&raw);
+    match find_existing_sidecar(path).map(fs::read) {
+        Some(Ok(raw)) => Ok(parse_xmp_meta(&String::from_utf8_lossy(&raw))),
+        Some(Err(e)) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(ImageRatingMeta::default()),
     }
+}
 
-    ImageRatingMeta::default()
+fn read_metadata_contained(path: &Path) -> Option<ImageRatingMeta> {
+    contain_decoder_panic(None, || read_image_metadata(path).ok())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1396,6 +1646,17 @@ pub enum WriteOutcome {
 }
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Follows a symlinked photo to the real file so the atomic replace updates the original
+/// instead of turning the link into a detached copy.
+fn resolve_symlink(path: &Path) -> PathBuf {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => {
+            fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+        }
+        _ => path.to_path_buf(),
+    }
+}
 
 #[cfg(windows)]
 fn to_wide_null(path: &Path) -> Vec<u16> {
@@ -1432,28 +1693,16 @@ fn read_file_times(path: &Path) -> Option<(FILETIME, FILETIME, FILETIME)> {
 }
 
 #[cfg(windows)]
-fn restore_file_times(path: &Path, times: (FILETIME, FILETIME, FILETIME)) {
-    let wide = to_wide_null(path);
-    unsafe {
-        if let Ok(handle) = CreateFileW(
-            PCWSTR(wide.as_ptr()),
-            FILE_WRITE_ATTRIBUTES.0,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            None,
-            OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL,
-            None,
-        ) && handle != INVALID_HANDLE_VALUE
-        {
-            let _ = SetFileTime(handle, Some(&times.0), Some(&times.1), Some(&times.2));
-            let _ = CloseHandle(handle);
-        }
-    }
-}
-
-#[cfg(windows)]
 fn notify_shell_item_updated(path: &Path) {
-    let wide = to_wide_null(path);
+    let s = path.to_string_lossy();
+    let clean: std::borrow::Cow<'_, Path> = if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        std::borrow::Cow::Owned(PathBuf::from(format!(r"\\{rest}")))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        std::borrow::Cow::Owned(PathBuf::from(rest))
+    } else {
+        std::borrow::Cow::Borrowed(path)
+    };
+    let wide = to_wide_null(&clean);
     unsafe {
         SHChangeNotify(
             SHCNE_UPDATEITEM,
@@ -1464,18 +1713,159 @@ fn notify_shell_item_updated(path: &Path) {
     }
 }
 
-/// Crash-safe Windows atomic file write:
-/// 1. Write full bytes to a temp sibling file in the same directory
-/// 2. `sync_all()` (`FlushFileBuffers`)
-/// 3. `ReplaceFileW` (preserving ACLs/streams) or `MoveFileExW` for brand-new files, with retry
-/// 4. Optionally restore original `LastWriteTime` (`mtime`)
-/// 5. `SHChangeNotify(SHCNE_UPDATEITEM)` so Explorer immediately refreshes stars
+/// Size and modification time, used to notice that another program changed a file meanwhile.
+type FileStamp = (u64, std::time::SystemTime);
+
+/// `None` if the file does not exist (or can't be examined).
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let m = fs::metadata(path).ok()?;
+    Some((m.len(), m.modified().ok()?))
+}
+
+const CHANGED_MEANWHILE: &str = "The file was changed, moved or deleted by another program";
+
+/// Gives the replacement file everything of the original that is not its content: alternate data
+/// streams, attributes, permissions and times.
 #[cfg(windows)]
-pub fn atomic_write_file(
+fn create_replacement(target: &Path, tmp: &Path) -> std::io::Result<fs::File> {
+    use std::os::windows::fs::MetadataExt;
+    use windows::Win32::Foundation::{LocalFree, HLOCAL};
+    use windows::Win32::Security::Authorization::{
+        GetNamedSecurityInfoW, SetNamedSecurityInfoW, SE_FILE_OBJECT,
+    };
+    use windows::Win32::Security::{
+        GetSecurityDescriptorControl, ACL, DACL_SECURITY_INFORMATION,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SE_DACL_PROTECTED,
+        UNPROTECTED_DACL_SECURITY_INFORMATION,
+    };
+    use windows::Win32::Storage::FileSystem::{
+        FindClose, FindFirstStreamW, FindNextStreamW, FindStreamInfoStandard, SetFileAttributesW,
+        FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_ENCRYPTED, FILE_ATTRIBUTE_HIDDEN,
+        FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, FILE_ATTRIBUTE_SYSTEM, FILE_FLAGS_AND_ATTRIBUTES,
+        WIN32_FIND_STREAM_DATA,
+    };
+
+    let (target_w, tmp_w) = (to_wide_null(target), to_wide_null(tmp));
+    let (target_p, tmp_p) = (PCWSTR(target_w.as_ptr()), PCWSTR(tmp_w.as_ptr()));
+    let attributes = fs::metadata(target)?.file_attributes();
+    let mut alt_streams: Vec<String> = Vec::new();
+    let mut streams_incomplete = false;
+    unsafe {
+        let mut data = WIN32_FIND_STREAM_DATA::default();
+        let out = std::ptr::from_mut(&mut data).cast();
+        // Fails on drives without ADS support, where there are no alternate streams to keep.
+        if let Ok(find) = FindFirstStreamW(target_p, FindStreamInfoStandard, out, None) {
+            loop {
+                let len = data
+                    .cStreamName
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(data.cStreamName.len());
+                let name = String::from_utf16_lossy(&data.cStreamName[..len]);
+                // Skip the main file content stream (`::$DATA`).
+                if !name.eq_ignore_ascii_case("::$DATA") {
+                    if name.starts_with(':') {
+                        alt_streams.push(name);
+                    } else {
+                        streams_incomplete = true;
+                    }
+                }
+                if FindNextStreamW(find, out).is_err() {
+                    break;
+                }
+            }
+            let _ = FindClose(find);
+        }
+    }
+    let needs_full_copy = streams_incomplete
+        || attributes & (FILE_ATTRIBUTE_ENCRYPTED.0 | FILE_ATTRIBUTE_COMPRESSED.0) != 0;
+    let file = if needs_full_copy {
+        // Rare (EFS encrypted or NTFS compressed). A real copy keeps those flags; content is
+        // overwritten immediately afterwards.
+        fs::copy(target, tmp)?;
+        fs::OpenOptions::new().write(true).open(tmp)?
+    } else {
+        let file = fs::OpenOptions::new().write(true).create_new(true).open(tmp)?;
+        let keep = attributes
+            & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED).0;
+        if keep != 0 {
+            unsafe { SetFileAttributesW(tmp_p, FILE_FLAGS_AND_ATTRIBUTES(keep)) }?;
+        }
+        // Copy only tiny alternate data streams (such as `:Zone.Identifier`) instead of
+        // duplicating the multi-megabyte main image stream twice on disk.
+        for stream_suffix in &alt_streams {
+            let mut src_stream = target.as_os_str().to_os_string();
+            src_stream.push(stream_suffix);
+            let mut dst_stream = tmp.as_os_str().to_os_string();
+            dst_stream.push(stream_suffix);
+            let mut src_f = fs::File::open(PathBuf::from(src_stream))?;
+            let mut dst_f = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(PathBuf::from(dst_stream))?;
+            std::io::copy(&mut src_f, &mut dst_f)?;
+            dst_f.sync_all()?;
+        }
+        file
+    };
+    unsafe {
+        // Best effort, like the times: network drives often don't allow it.
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let mut descriptor = PSECURITY_DESCRIPTOR::default();
+        if GetNamedSecurityInfoW(
+            target_p,
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            Some(&mut dacl),
+            None,
+            &mut descriptor,
+        )
+        .is_ok()
+        {
+            let (mut control, mut revision) = (0u16, 0u32);
+            let _ = GetSecurityDescriptorControl(descriptor, &mut control, &mut revision);
+            let inherit = if control & SE_DACL_PROTECTED.0 != 0 {
+                PROTECTED_DACL_SECURITY_INFORMATION
+            } else {
+                UNPROTECTED_DACL_SECURITY_INFORMATION
+            };
+            if !dacl.is_null() {
+                let _ = SetNamedSecurityInfoW(
+                    tmp_p,
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION | inherit,
+                    None,
+                    None,
+                    Some(dacl),
+                    None,
+                );
+            }
+            let _ = LocalFree(Some(HLOCAL(descriptor.0)));
+        }
+    }
+    Ok(file)
+}
+
+/// Replaces the content of `target` so that a crash or power cut at any moment leaves either the
+/// complete old or the complete new file under its name:
+/// 1. Write everything to a temp file in the same directory and flush it to the disk
+/// 2. Rename it over the original, which NTFS does in a single step. (`ReplaceFileW` does not: it
+///    moves the original away first, and a crash right then leaves no file under that name.)
+/// 3. `SHChangeNotify(SHCNE_UPDATEITEM)` so Explorer immediately refreshes stars
+///
+/// `before` is the state of `target` when its content was read (`None`: it did not exist). If that
+/// has changed, nothing is written and the error is `CHANGED_MEANWHILE`.
+#[cfg(windows)]
+fn atomic_write_file(
     target: &Path,
     new_bytes: &[u8],
     preserve_mtime: bool,
+    before: Option<FileStamp>,
 ) -> Result<(), String> {
+    let resolved = resolve_symlink(target);
+    let target = resolved.as_path();
     let parent = target
         .parent()
         .ok_or_else(|| "Target file has no parent directory".to_string())?;
@@ -1483,74 +1873,131 @@ pub fn atomic_write_file(
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "file".to_string());
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    if file_stamp(target) != before {
+        return Err(CHANGED_MEANWHILE.into());
+    }
+    if before.is_some() && fs::metadata(target).is_ok_and(|m| m.permissions().readonly()) {
+        return Err("File is read-only".to_string());
+    }
     let pid = std::process::id();
-    let tmp_path = parent.join(format!(".{file_name}.imgview.tmp.{pid}.{seq}"));
-
-    let existed = target.exists();
-    let saved_times = if existed && preserve_mtime {
-        read_file_times(target)
-    } else {
-        None
+    let tmp_path = loop {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = parent.join(format!(".{file_name}{TMP_MARKER}{pid}.{seq}"));
+        // Never reuse a leftover of a crashed run that happened to have the same process id.
+        if !path.exists() {
+            break path;
+        }
     };
 
-    {
-        let mut f = fs::File::create(&tmp_path)
-            .map_err(|e| format!("Failed to create temp file: {e}"))?;
-        if let Err(e) = f.write_all(new_bytes).and_then(|()| f.sync_all()) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(format!("Failed to flush temp file: {e}"));
+    let write_tmp = || -> std::io::Result<()> {
+        let mut f = if before.is_some() {
+            create_replacement(target, &tmp_path)?
+        } else {
+            fs::OpenOptions::new().write(true).create_new(true).open(&tmp_path)?
+        };
+        f.write_all(new_bytes)?;
+        f.set_len(new_bytes.len() as u64)?;
+        if let Some((created, _, modified)) = read_file_times(target) {
+            let modified = preserve_mtime.then_some(&modified as *const _);
+            let handle = HANDLE(std::os::windows::io::AsRawHandle::as_raw_handle(&f));
+            unsafe {
+                let _ = SetFileTime(handle, Some(&created), None, modified);
+            }
         }
+        f.sync_all()?;
+        if f.metadata()?.len() != new_bytes.len() as u64 {
+            return Err(std::io::Error::other("incomplete"));
+        }
+        Ok(())
+    };
+    if let Err(e) = write_tmp() {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Failed to write temp file: {e}"));
     }
 
     let target_w = to_wide_null(target);
     let tmp_w = to_wide_null(&tmp_path);
-
     let mut last_err = String::new();
-    let mut replaced = false;
     for attempt in 0..5 {
-        let res = unsafe {
-            if existed {
-                ReplaceFileW(
-                    PCWSTR(target_w.as_ptr()),
-                    PCWSTR(tmp_w.as_ptr()),
-                    PCWSTR::null(),
-                    REPLACE_FILE_FLAGS(0),
-                    None,
-                    None,
-                )
-            } else {
-                MoveFileExW(
-                    PCWSTR(tmp_w.as_ptr()),
-                    PCWSTR(target_w.as_ptr()),
-                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-                )
-            }
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(25 * attempt));
+        }
+        if file_stamp(target) != before {
+            last_err = CHANGED_MEANWHILE.into();
+            break;
+        }
+        // A new file must not overwrite one that appears at the last moment.
+        let flags = if before.is_some() {
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
+        } else {
+            MOVEFILE_WRITE_THROUGH
         };
-        match res {
+        match unsafe { MoveFileExW(PCWSTR(tmp_w.as_ptr()), PCWSTR(target_w.as_ptr()), flags) } {
             Ok(()) => {
-                replaced = true;
-                break;
+                notify_shell_item_updated(target);
+                return Ok(());
             }
-            Err(e) => {
-                last_err = format!("Atomic replace failed: {e}");
-                if attempt < 4 {
-                    std::thread::sleep(std::time::Duration::from_millis(25 * (attempt + 1)));
-                }
-            }
+            Err(e) => last_err = format!("The file is in use or protected: {}", e.message()),
         }
     }
+    let _ = fs::remove_file(&tmp_path);
+    Err(last_err)
+}
 
-    if !replaced {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(last_err);
-    }
+/// Part of the names of temp files, followed by process id and a number.
+pub const TMP_MARKER: &str = ".imgview.tmp.";
 
-    if let Some(times) = saved_times {
-        restore_file_times(target, times);
+/// Removes temp files that a crashed or killed imgview left behind. They never hold the only copy
+/// of anything: the original stays in place until the finished temp file replaces it. To be sure,
+/// a file is only removed while a non-empty original exists next to it.
+#[cfg(windows)]
+pub fn remove_stale_temp_files(files: Vec<PathBuf>) {
+    use windows::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    let is_running_imgview = |pid: u32| unsafe {
+        let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let out = windows::core::PWSTR(buf.as_mut_ptr());
+        let named = QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, out, &mut len).is_ok();
+        // An ended process can still be opened while another program holds on to it.
+        let mut exit_code = 0;
+        let ended = GetExitCodeProcess(process, &mut exit_code).is_ok()
+            && exit_code != STILL_ACTIVE.0 as u32;
+        let _ = CloseHandle(process);
+        if ended {
+            return false;
+        }
+        // The id may belong to an unrelated program by now.
+        !named || String::from_utf16_lossy(&buf[..len as usize]).to_lowercase().contains("imgview")
+    };
+    for tmp in files {
+        let Some(name) = tmp.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some((original, id)) = name.strip_prefix('.').and_then(|n| n.rsplit_once(TMP_MARKER))
+        else {
+            continue;
+        };
+        let Some((Ok(pid), Ok(_))) =
+            id.split_once('.').map(|(p, s)| (p.parse::<u32>(), s.parse::<u64>()))
+        else {
+            continue;
+        };
+        // Another computer may be writing to a shared folder right now.
+        let old_enough = fs::metadata(&tmp)
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| t.elapsed().is_ok_and(|age| age.as_secs() >= 60));
+        let original_exists =
+            fs::metadata(tmp.with_file_name(original)).is_ok_and(|m| m.is_file() && m.len() > 0);
+        if old_enough && original_exists && !is_running_imgview(pid) {
+            let _ = fs::remove_file(&tmp);
+        }
     }
-    notify_shell_item_updated(target);
-    Ok(())
 }
 
 /// Crash-safe POSIX atomic file write:
@@ -1559,11 +2006,17 @@ pub fn atomic_write_file(
 /// 3. Restore original permissions and optional `mtime` via `set_modified()`
 /// 4. Atomically `fs::rename()` over target and best-effort fsync parent dir
 #[cfg(not(windows))]
-pub fn atomic_write_file(
+fn atomic_write_file(
     target: &Path,
     new_bytes: &[u8],
     preserve_mtime: bool,
+    before: Option<FileStamp>,
 ) -> Result<(), String> {
+    let resolved = resolve_symlink(target);
+    let target = resolved.as_path();
+    if file_stamp(target) != before {
+        return Err(CHANGED_MEANWHILE.into());
+    }
     let parent = target
         .parent()
         .ok_or_else(|| "Target file has no parent directory".to_string())?;
@@ -1578,9 +2031,13 @@ pub fn atomic_write_file(
         .unwrap_or_else(|| "file".to_string());
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
-    let tmp_path = parent_dir.join(format!(".{file_name}.imgview.tmp.{pid}.{seq}"));
+    let tmp_path = parent_dir.join(format!(".{file_name}{TMP_MARKER}{pid}.{seq}"));
 
     let existing_meta = fs::metadata(target).ok();
+    // `rename` only needs a writable directory, so write protection must be honoured explicitly.
+    if existing_meta.as_ref().is_some_and(|m| m.permissions().readonly()) {
+        return Err("File is read-only".to_string());
+    }
     let saved_mtime = if preserve_mtime {
         existing_meta.as_ref().and_then(|m| m.modified().ok())
     } else {
@@ -1603,6 +2060,10 @@ pub fn atomic_write_file(
         }
     }
 
+    if file_stamp(target) != before {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(CHANGED_MEANWHILE.into());
+    }
     if let Err(e) = fs::rename(&tmp_path, target) {
         let _ = fs::remove_file(&tmp_path);
         return Err(format!("Atomic replace failed: {e}"));
@@ -1614,6 +2075,135 @@ pub fn atomic_write_file(
     Ok(())
 }
 
+/// Everything in an image file except the metadata that a rating edit rewrites. `None` if the file
+/// can't be taken apart.
+fn untouched_parts(kind: ContainerKind, bytes: &[u8]) -> Option<Vec<&[u8]>> {
+    let mut parts = Vec::new();
+    let mut pos;
+    match kind {
+        ContainerKind::Jpeg => {
+            pos = 2;
+            loop {
+                let marker = *bytes.get(pos + 1)?;
+                if bytes[pos] != 0xFF {
+                    break;
+                }
+                if marker == 0xFF {
+                    pos += 1;
+                    continue;
+                }
+                if marker == 0xDA || marker == 0xD9 {
+                    break;
+                }
+                if (0xD0..=0xD8).contains(&marker) || marker == 0x01 {
+                    parts.push(&bytes[pos..pos + 2]);
+                    pos += 2;
+                    continue;
+                }
+                let len = u16::from_be_bytes([*bytes.get(pos + 2)?, *bytes.get(pos + 3)?]);
+                let end = pos + 2 + usize::from(len);
+                let segment = bytes.get(pos..end).filter(|s| s.len() >= 4)?;
+                let payload = &segment[4..];
+                let rewritten = match marker {
+                    0xE1 => {
+                        payload.starts_with(JPEG_XMP_PREFIX) || payload.starts_with(JPEG_EXIF_PREFIX)
+                    }
+                    // Holds file positions that move along.
+                    0xE2 => payload.starts_with(b"MPF\0"),
+                    _ => false,
+                };
+                if !rewritten {
+                    parts.push(segment);
+                }
+                pos = end;
+            }
+        }
+        ContainerKind::Png => {
+            pos = 8;
+            while let Some(head) = bytes.get(pos..pos + 8) {
+                let len = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as usize;
+                let chunk = bytes.get(pos..pos.checked_add(len)?.checked_add(12)?)?;
+                let is_xmp = &head[4..] == b"iTXt" && png_is_xmp_keyword(&chunk[8..]);
+                if &head[4..] != b"eXIf" && !is_xmp {
+                    parts.push(chunk);
+                }
+                pos += chunk.len();
+                if &head[4..] == b"IEND" {
+                    break;
+                }
+            }
+        }
+        ContainerKind::Webp => {
+            pos = 12;
+            while let Some(head) = bytes.get(pos..pos + 8) {
+                let len = u32::from_le_bytes([head[4], head[5], head[6], head[7]]) as usize;
+                let chunk = bytes.get(pos..pos.checked_add(len)?.checked_add(8)?)?;
+                if !matches!(&head[..4], b"VP8X" | b"EXIF" | b"XMP ") {
+                    parts.push(chunk);
+                }
+                pos += chunk.len() + (len & 1);
+            }
+        }
+        ContainerKind::JxlBare => return Some(vec![bytes]),
+        ContainerKind::JxlContainer => {
+            for b in parse_isom_boxes(bytes).ok()? {
+                let is_exif = &b.box_type == b"Exif"
+                    || (&b.box_type == b"brob" && b.payload.starts_with(b"Exif"));
+                let is_xmp = (&b.box_type == b"xml "
+                    && std::str::from_utf8(b.payload).is_ok_and(is_xmp_packet))
+                    || (&b.box_type == b"brob"
+                        && b.payload.starts_with(b"xml ")
+                        && decompress_brotli(&b.payload[4..])
+                            .as_deref()
+                            .and_then(|raw| std::str::from_utf8(raw).ok())
+                            .is_some_and(is_xmp_packet));
+                if !is_exif && !is_xmp {
+                    parts.push(b.payload);
+                }
+            }
+            return Some(parts);
+        }
+        ContainerKind::Unsupported => return None,
+    }
+    parts.push(bytes.get(pos..).unwrap_or_default());
+    Some(parts)
+}
+
+/// Last line of defence against bugs in the code that rebuilds image files: the original is only
+/// replaced if the new file still contains the same image data and holds the wanted rating.
+fn check_rewritten(
+    kind: ContainerKind,
+    old: &[u8],
+    new: &[u8],
+    meta: ImageRatingMeta,
+) -> Result<(), String> {
+    let new_kind = detect_container(new);
+    let same_image = match (untouched_parts(kind, old), untouched_parts(new_kind, new)) {
+        // A bare codestream was wrapped into a container: signature, file type, codestream.
+        (Some(a), Some(b)) if kind == ContainerKind::JxlBare => b.len() == 3 && a[0] == b[2],
+        (Some(a), Some(b)) => kind == new_kind && a == b,
+        _ => false,
+    };
+    let read = match new_kind {
+        ContainerKind::Jpeg => read_jpeg_exif_xmp,
+        ContainerKind::Png => read_png_exif_xmp,
+        ContainerKind::Webp => read_webp_exif_xmp,
+        _ => read_jxl_exif_xmp,
+    };
+    let (old_exif_len, stored) = (
+        if kind == ContainerKind::JxlBare { 0 } else { read(old).0.map_or(0, |e| e.len()) },
+        read(new),
+    );
+    if same_image
+        && stored.0.is_some_and(|e| e.len() >= old_exif_len)
+        && stored.1.is_some_and(|x| parse_xmp_meta(&x) == meta)
+    {
+        Ok(())
+    } else {
+        Err("Unexpected file layout; left the file unchanged".into())
+    }
+}
+
 /// Writes star rating & accept/reject flag cleanly to disk.
 pub fn write_image_metadata(
     path: &Path,
@@ -1621,6 +2211,28 @@ pub fn write_image_metadata(
     enable_sidecars: bool,
     preserve_mtime: bool,
 ) -> Result<WriteOutcome, String> {
+    let mut result = Err(CHANGED_MEANWHILE.to_string());
+    for _ in 0..3 {
+        result = try_write_image_metadata(path, meta, enable_sidecars, preserve_mtime);
+        // Start over from what the other program has written.
+        if !result.as_ref().is_err_and(|e| e == CHANGED_MEANWHILE) || !path.exists() {
+            break;
+        }
+    }
+    result
+}
+
+fn try_write_image_metadata(
+    path: &Path,
+    meta: ImageRatingMeta,
+    enable_sidecars: bool,
+    preserve_mtime: bool,
+) -> Result<WriteOutcome, String> {
+    let before = file_stamp(path);
+    if before.is_none() {
+        // Without this a sidecar would be created for an image that is gone.
+        return Err("The image no longer exists".into());
+    }
     if supports_embedded_metadata(path) {
         let bytes = fs::read(path).map_err(|e| format!("Failed to read file for metadata: {e}"))?;
         let kind = detect_container(&bytes);
@@ -1635,7 +2247,8 @@ pub fn write_image_metadata(
                 return write_sidecar_or_skip(path, meta, enable_sidecars, preserve_mtime);
             }
         };
-        atomic_write_file(path, &updated, preserve_mtime)?;
+        check_rewritten(kind, &bytes, &updated, meta)?;
+        atomic_write_file(path, &updated, preserve_mtime, before)?;
         return Ok(WriteOutcome::WrittenEmbedded);
     }
 
@@ -1652,9 +2265,18 @@ fn write_sidecar_or_skip(
         return Ok(WriteOutcome::SkippedSidecarsDisabled);
     }
     let sidecar_path = target_sidecar_path(path);
-    let existing = fs::read_to_string(&sidecar_path).ok();
-    let xmp = patch_xmp_packet(existing.as_deref(), meta);
-    atomic_write_file(&sidecar_path, xmp.as_bytes(), preserve_mtime)?;
+    let before = file_stamp(&sidecar_path);
+    let existing = match fs::read_to_string(&sidecar_path) {
+        Ok(text) => Some(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        // Unreadable or non-UTF-8 sidecar: it may hold RAW develop settings, never overwrite it.
+        Err(e) => return Err(format!("Cannot read existing XMP sidecar: {e}")),
+    };
+    let xmp = try_patch_xmp_packet(existing.as_deref(), meta)?;
+    if parse_xmp_meta(&xmp) != meta {
+        return Err(UNREADABLE_XMP.into());
+    }
+    atomic_write_file(&sidecar_path, xmp.as_bytes(), preserve_mtime, before)?;
     Ok(WriteOutcome::WrittenSidecar(sidecar_path))
 }
 
@@ -1668,10 +2290,37 @@ pub enum MetadataEvent {
         path: PathBuf,
         meta: ImageRatingMeta,
     },
+    /// The file could not be read right now (e.g. locked or inaccessible). Callers must NEVER
+    /// treat it as unrated, nor keep waiting on it forever.
+    ReadFailed {
+        #[cfg_attr(not(windows), allow(dead_code))]
+        path: PathBuf,
+    },
     Written {
+        path: PathBuf,
         outcome: Result<WriteOutcome, String>,
     },
 }
+
+/// Rating of `path` from `cache`, reading the file's header right now if it isn't cached yet.
+///
+/// Edits rewrite rating and flag together, so they must start from what the file really holds:
+/// treating a not-yet-loaded image as unrated would erase its existing rating on disk. For the
+/// same reason `None` (the file can't be read right now) must stop the edit.
+pub fn cached_or_read_rating(
+    cache: &mut HashMap<PathBuf, ImageRatingMeta>,
+    path: &Path,
+) -> Option<ImageRatingMeta> {
+    if let Some(meta) = cache.get(path) {
+        return Some(*meta);
+    }
+    let meta = read_metadata_contained(path)?;
+    cache.insert(path.to_path_buf(), meta);
+    Some(meta)
+}
+
+/// Queued reads beyond this are dropped; callers ask again for whatever is still missing.
+const MAX_QUEUED_READS: usize = 4096;
 
 struct WriteJob {
     meta: ImageRatingMeta,
@@ -1684,11 +2333,13 @@ struct WorkerInner {
     write_jobs: HashMap<PathBuf, WriteJob>,
     read_queue: VecDeque<PathBuf>,
     queued_reads: HashSet<PathBuf>,
+    /// Path currently being written on the worker thread, if any.
+    writing_path: Option<PathBuf>,
     shutdown: bool,
 }
 
 /// Shared map updated whenever `imgview` atomically writes metadata to image files,
-/// allowing `FolderWatcher` to ignore self-triggered `ReplaceFileW` / `rename` notifications
+/// allowing `FolderWatcher` to ignore self-triggered `rename` notifications
 /// even during rapid multi-file rating bursts.
 pub type RecentSelfWrite = Arc<Mutex<HashMap<String, Instant>>>;
 
@@ -1697,7 +2348,7 @@ pub fn record_self_write(recent: &RecentSelfWrite, file_name: &str) {
         let now = Instant::now();
         map.retain(|_, ts| now.saturating_duration_since(*ts) < std::time::Duration::from_secs(3));
         #[cfg(windows)]
-        let key = file_name.to_ascii_lowercase();
+        let key = file_name.to_lowercase();
         #[cfg(not(windows))]
         let key = file_name.to_string();
         map.insert(key, now);
@@ -1713,9 +2364,9 @@ pub fn is_recent_self_write(
         return false;
     };
     #[cfg(windows)]
-    let key = file_name.to_ascii_lowercase();
+    let key = file_name.to_lowercase();
     #[cfg(not(windows))]
-    let key = file_name;
+    let key = file_name.to_string();
     map.get(&key)
         .is_some_and(|ts| ts.elapsed() < window)
 }
@@ -1729,7 +2380,9 @@ pub struct MetadataWorker {
 }
 
 impl MetadataWorker {
-    pub fn new<F>(on_event: F) -> Self
+    /// `recent_self_write` is stamped right around every write, so folder watchers can tell our
+    /// own writes from external edits even when a long queue delays them.
+    pub fn new<F>(recent_self_write: RecentSelfWrite, on_event: F) -> Self
     where
         F: Fn(MetadataEvent) + Send + 'static,
     {
@@ -1739,6 +2392,7 @@ impl MetadataWorker {
                 write_jobs: HashMap::new(),
                 read_queue: VecDeque::new(),
                 queued_reads: HashSet::new(),
+                writing_path: None,
                 shutdown: false,
             }),
             Condvar::new(),
@@ -1760,6 +2414,7 @@ impl MetadataWorker {
                             if let Some(path) = guard.write_order.pop_front()
                                 && let Some(job) = guard.write_jobs.remove(&path)
                             {
+                                guard.writing_path = Some(path.clone());
                                 break Some(Task::Write(path, job));
                             }
                             if guard.shutdown {
@@ -1777,18 +2432,52 @@ impl MetadataWorker {
                     };
                     match task {
                         Task::Write(path, job) => {
-                            let outcome = write_image_metadata(
-                                &path,
-                                job.meta,
-                                job.enable_sidecars,
-                                job.preserve_mtime,
+                            let file_name =
+                                path.file_name().map(|n| n.to_string_lossy().into_owned());
+                            let expected_sidecar = (!supports_embedded_metadata(&path)
+                                && job.enable_sidecars)
+                                .then(|| {
+                                    target_sidecar_path(&path)
+                                        .file_name()
+                                        .map(|n| n.to_string_lossy().into_owned())
+                                })
+                                .flatten();
+                            if let Some(ref name) = file_name {
+                                record_self_write(&recent_self_write, name);
+                            }
+                            if let Some(ref sname) = expected_sidecar {
+                                record_self_write(&recent_self_write, sname);
+                            }
+                            // The file is only touched by the final atomic replace, so a panic
+                            // while building the new bytes leaves the original intact.
+                            let outcome = contain_decoder_panic(
+                                Err("Unexpected metadata layout; file left unchanged".to_string()),
+                                || {
+                                    write_image_metadata(
+                                        &path,
+                                        job.meta,
+                                        job.enable_sidecars,
+                                        job.preserve_mtime,
+                                    )
+                                },
                             );
-                            on_event(MetadataEvent::Written { outcome });
+                            if let Some(ref name) = file_name {
+                                record_self_write(&recent_self_write, name);
+                            }
+                            if let Ok(WriteOutcome::WrittenSidecar(ref sp)) = outcome
+                                && let Some(sname) = sp.file_name()
+                            {
+                                record_self_write(&recent_self_write, &sname.to_string_lossy());
+                            } else if let Some(ref sname) = expected_sidecar {
+                                record_self_write(&recent_self_write, sname);
+                            }
+                            inner_bg.0.lock().unwrap().writing_path = None;
+                            on_event(MetadataEvent::Written { path, outcome });
                         }
-                        Task::Read(path) => {
-                            let meta = read_image_metadata(&path);
-                            on_event(MetadataEvent::Read { path, meta });
-                        }
+                        Task::Read(path) => match read_metadata_contained(&path) {
+                            Some(meta) => on_event(MetadataEvent::Read { path, meta }),
+                            None => on_event(MetadataEvent::ReadFailed { path }),
+                        },
                     }
                 }
             })
@@ -1807,7 +2496,7 @@ impl MetadataWorker {
             guard.queued_reads.insert(path.clone());
         }
         guard.read_queue.push_front(path);
-        while guard.read_queue.len() > 512 {
+        while guard.read_queue.len() > MAX_QUEUED_READS {
             if let Some(dropped) = guard.read_queue.pop_back() {
                 guard.queued_reads.remove(&dropped);
             }
@@ -1824,7 +2513,7 @@ impl MetadataWorker {
         let mut guard = lock.lock().unwrap();
         let mut added = false;
         for p in paths {
-            if guard.read_queue.len() >= 512 {
+            if guard.read_queue.len() >= MAX_QUEUED_READS {
                 break;
             }
             if guard.queued_reads.insert(p.clone()) {
@@ -1835,6 +2524,39 @@ impl MetadataWorker {
         if added {
             cv.notify_one();
         }
+    }
+
+    /// Whether ratings are still being saved. Files must not be moved until they are: the write
+    /// would fail, or leave a stray sidecar behind. A `Written` event follows every write.
+    pub fn has_pending_writes(&self) -> bool {
+        let guard = self.inner.0.lock().unwrap();
+        guard.writing_path.is_some() || !guard.write_jobs.is_empty()
+    }
+
+    /// Whether a write for `path` is currently queued or in progress.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn has_pending_write_for(&self, path: &Path) -> bool {
+        let guard = self.inner.0.lock().unwrap();
+        guard.write_jobs.contains_key(path) || guard.writing_path.as_deref() == Some(path)
+    }
+
+    /// Number of metadata reads currently waiting in the queue.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn pending_read_count(&self) -> usize {
+        self.inner.0.lock().unwrap().read_queue.len()
+    }
+
+    /// Waits until all ratings are on the disk, for at most `timeout`.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn wait_for_writes(&self, timeout: std::time::Duration) -> bool {
+        let start = Instant::now();
+        while self.has_pending_writes() {
+            if start.elapsed() >= timeout {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        true
     }
 
     pub fn enqueue_write(
@@ -1882,6 +2604,34 @@ mod tests {
     use super::*;
     use crate::core::decode::decode_file;
     use image::{ImageFormat, Rgba, RgbaImage};
+
+    #[test]
+    fn pending_writes_are_reported_until_the_last_one_is_on_disk() {
+        let dir = temp_test_dir("pending");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = MetadataWorker::new(RecentSelfWrite::default(), move |ev| {
+            let _ = tx.send(ev);
+        });
+        assert!(!worker.has_pending_writes());
+        let meta = ImageRatingMeta { rating: 3, ..Default::default() };
+        for i in 0..5 {
+            let path = dir.join(format!("{i}.jpg"));
+            image::RgbImage::new(8, 8).save(&path).unwrap();
+            worker.enqueue_write(path, meta, false, false);
+        }
+        assert!(worker.has_pending_writes());
+        for _ in 0..5 {
+            assert!(matches!(
+                rx.recv_timeout(std::time::Duration::from_secs(20)),
+                Ok(MetadataEvent::Written { outcome: Ok(WriteOutcome::WrittenEmbedded), .. })
+            ));
+        }
+        assert!(!worker.has_pending_writes());
+        for i in 0..5 {
+            assert_eq!(read_image_metadata(&dir.join(format!("{i}.jpg"))).unwrap().rating, 3);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     fn temp_test_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -1933,6 +2683,428 @@ mod tests {
         let cleaned = strip_xml_element(tricky, "xmp:Rating");
         assert!(cleaned.contains("<xmp:RatingCustom>2</xmp:RatingCustom>"));
         assert!(!cleaned.contains("<xmp:Rating>3</xmp:Rating>"));
+    }
+
+    #[test]
+    fn xmp_patch_declares_prefixes_in_scope_with_one_description_per_namespace() {
+        // Layout written by ExifTool: every namespace gets its own rdf:Description.
+        let existing = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+ <rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/" dc:source="a > b"><dc:title>T</dc:title></rdf:Description>
+ <rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="2"><xmp:Rating/><xmp:Label>Red</xmp:Label><xmp:Rating>2</xmp:Rating></rdf:Description>
+</rdf:RDF></x:xmpmeta>"#;
+        let patched = patch_xmp_packet(
+            Some(existing),
+            ImageRatingMeta { rating: 4, pick_label: PICK_NONE },
+        );
+        let start = patched.find("<rdf:Description").unwrap();
+        let head = &patched[start..start + xml_tag_len(&patched[start..]).unwrap()];
+        assert!(head.contains(NS_XMP) && head.contains(NS_MS_PHOTO) && head.contains(NS_DIGIKAM));
+        assert!(head.contains(r#"dc:source="a > b""#));
+        assert!(head.contains(r#"xmp:Rating="4""#));
+        assert_eq!(patched.matches("xmp:Rating").count(), 1, "stale ratings must be gone");
+        assert!(patched.contains("<xmp:Label>Red</xmp:Label>"));
+        assert!(patched.contains("<dc:title>T</dc:title>"));
+    }
+
+    #[test]
+    fn edits_start_from_the_rating_on_disk() {
+        let dir = temp_test_dir("disk_rating");
+        let path = dir.join("a.jpg");
+        image::RgbImage::from_pixel(8, 8, image::Rgb([9, 9, 9]))
+            .save_with_format(&path, ImageFormat::Jpeg)
+            .unwrap();
+        let rated = ImageRatingMeta { rating: 4, pick_label: PICK_NONE };
+        write_image_metadata(&path, rated, false, false).unwrap();
+        let mut cache = HashMap::new();
+        assert_eq!(cached_or_read_rating(&mut cache, &path), Some(rated));
+        assert_eq!(cache.get(&path), Some(&rated));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn small_jpeg(path: &Path) -> Vec<u8> {
+        image::RgbImage::from_pixel(8, 8, image::Rgb([9, 9, 9]))
+            .save_with_format(path, ImageFormat::Jpeg)
+            .unwrap();
+        fs::read(path).unwrap()
+    }
+
+    const FOUR: ImageRatingMeta = ImageRatingMeta { rating: 4, pick_label: PICK_NONE };
+
+    #[test]
+    fn damaged_output_never_replaces_an_image() {
+        let dir = temp_test_dir("verify");
+        for format in [ImageFormat::Jpeg, ImageFormat::Png, ImageFormat::WebP] {
+            let path = dir.join("a.img");
+            image::RgbImage::from_fn(40, 30, |x, y| image::Rgb([x as u8 * 6, y as u8 * 8, 77]))
+                .save_with_format(&path, format)
+                .unwrap();
+            let old = fs::read(&path).unwrap();
+            let kind = detect_container(&old);
+            let new = match kind {
+                ContainerKind::Jpeg => write_jpeg_metadata(&old, FOUR),
+                ContainerKind::Png => write_png_metadata(&old, FOUR),
+                _ => write_webp_metadata(&old, FOUR),
+            }
+            .unwrap();
+            check_rewritten(kind, &old, &new, FOUR).unwrap();
+            let wrong = ImageRatingMeta { rating: 3, ..FOUR };
+            assert!(check_rewritten(kind, &old, &new, wrong).is_err());
+            assert!(check_rewritten(kind, &old, &old, FOUR).is_err());
+            assert!(check_rewritten(kind, &old, &[], FOUR).is_err());
+            assert!(check_rewritten(kind, &old, &new[..new.len() - 2], FOUR).is_err());
+            let half = new.len() / 2;
+            assert!(check_rewritten(kind, &old, &new[..half], FOUR).is_err());
+            // Every flipped byte of the image data is noticed.
+            let data = untouched_parts(kind, &old).unwrap().into_iter().max_by_key(|p| p.len());
+            let data = data.unwrap();
+            let at = new.windows(data.len()).position(|w| w == data).unwrap();
+            for i in (at..at + data.len()).step_by(7) {
+                let mut bad = new.clone();
+                bad[i] ^= 1;
+                assert!(check_rewritten(kind, &old, &bad, FOUR).is_err(), "{format:?} {i}");
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_changed_or_removed_meanwhile_is_left_alone() {
+        let dir = temp_test_dir("meanwhile");
+        let path = dir.join("a.jpg");
+        small_jpeg(&path);
+        let before = file_stamp(&path);
+        fs::write(&path, b"edited by someone else").unwrap();
+        assert_eq!(atomic_write_file(&path, b"x", false, before), Err(CHANGED_MEANWHILE.into()));
+        assert_eq!(fs::read(&path).unwrap(), b"edited by someone else");
+        fs::remove_file(&path).unwrap();
+        assert_eq!(atomic_write_file(&path, b"x", false, before), Err(CHANGED_MEANWHILE.into()));
+        assert!(write_image_metadata(&path, FOUR, true, false).is_err());
+        assert!(write_image_metadata(&dir.join("gone.cr3"), FOUR, true, false).is_err());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0, "no file comes back, nothing is left");
+
+        // A new sidecar never replaces one that appeared in the meantime.
+        fs::write(dir.join("n.xmp"), b"new").unwrap();
+        assert!(atomic_write_file(&dir.join("n.xmp"), b"x", false, None).is_err());
+        assert_eq!(fs::read(dir.join("n.xmp")).unwrap(), b"new");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sidecars_of_unknown_layout_are_not_overwritten() {
+        let dir = temp_test_dir("unknown_xmp");
+        let raw = dir.join("a.cr3");
+        let xmp = dir.join("a.xmp");
+        fs::write(&raw, b"raw").unwrap();
+        for text in [
+            r#"<x:xmpmeta><r:RDF><r:Description crs:Exposure="1"/></r:RDF></x:xmpmeta>"#,
+            r#"<x:xmpmeta><rdf:RDF><dc:Image dc:title="Typed Node"/></rdf:RDF></x:xmpmeta>"#,
+            r#"<x:xmpmeta><rdf:RDF><rdf:Description rdf:about="" crs:Exposure="1""#,
+            "my notes",
+        ] {
+            fs::write(&xmp, text).unwrap();
+            assert!(write_image_metadata(&raw, FOUR, true, false).is_err(), "must refuse: {text}");
+            assert_eq!(fs::read_to_string(&xmp).unwrap(), text);
+        }
+        for text in [
+            "",
+            " \n",
+            "<x:xmpmeta><rdf:RDF></rdf:RDF></x:xmpmeta>",
+            "<x:xmpmeta><rdf:RDF/></x:xmpmeta>",
+        ] {
+            fs::write(&xmp, text).unwrap();
+            write_image_metadata(&raw, FOUR, true, false).unwrap();
+            assert_eq!(read_image_metadata(&raw).unwrap(), FOUR);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn self_closing_xmp_elements_and_ms_photo_zero_and_png_custom_itxt() {
+        // Space before `/>` in a self-closing element must not swallow the following rating element.
+        let xml = r#"<rdf:Description><xmp:Rating /><xmp:Rating>4</xmp:Rating></rdf:Description>"#;
+        assert_eq!(parse_xmp_meta(xml).rating, 4);
+
+        // Explicit `MicrosoftPhoto:Rating="0"` in XMP prevents resurrecting an older EXIF rating.
+        let dir = temp_test_dir("ms_zero");
+        let jpg_path = dir.join("cleared_in_explorer.jpg");
+        let base = small_jpeg(&jpg_path);
+        let exif = [JPEG_EXIF_PREFIX, &patch_exif_tiff(None, 5)].concat();
+        let xmp_str = r#"<x:xmpmeta><rdf:RDF><rdf:Description MicrosoftPhoto:Rating="0"/></rdf:RDF></x:xmpmeta>"#;
+        let xmp = [JPEG_XMP_PREFIX, xmp_str.as_bytes()].concat();
+        let mut custom_jpg = vec![0xFF, 0xD8];
+        for payload in [&exif[..], &xmp[..]] {
+            custom_jpg.extend_from_slice(&[0xFF, 0xE1]);
+            custom_jpg.extend_from_slice(&((payload.len() + 2) as u16).to_be_bytes());
+            custom_jpg.extend_from_slice(payload);
+        }
+        custom_jpg.extend_from_slice(&base[2..]);
+        fs::write(&jpg_path, &custom_jpg).unwrap();
+        assert_eq!(read_image_metadata(&jpg_path).unwrap().rating, 0);
+
+        // PNG with a custom `iTXt` chunk whose keyword starts with `XML:com.adobe.xmp.custom`
+        // must be preserved verbatim (not rejected as unreadable XMP), and `fcTL` stays before `IDAT`.
+        let png_path = dir.join("custom_itxt.png");
+        RgbaImage::from_pixel(4, 4, Rgba([10, 20, 30, 255])).save(&png_path).unwrap();
+        let orig_png = fs::read(&png_path).unwrap();
+        let mut crafted = orig_png[..8].to_vec();
+        let mut pos = 8usize;
+        let mut inserted_custom = false;
+        while pos + 12 <= orig_png.len() {
+            let len = u32::from_be_bytes([
+                orig_png[pos],
+                orig_png[pos + 1],
+                orig_png[pos + 2],
+                orig_png[pos + 3],
+            ]) as usize;
+            let ctype = &orig_png[pos + 4..pos + 8];
+            let chunk_end = pos + 12 + len;
+            if ctype == b"IDAT" && !inserted_custom {
+                let mut custom_itxt = b"XML:com.adobe.xmp.custom".to_vec();
+                custom_itxt.extend_from_slice(&[0, 0, 0, 0, 0]);
+                custom_itxt.extend_from_slice(b"keep-me");
+                push_png_chunk(&mut crafted, b"iTXt", &custom_itxt);
+                push_png_chunk(&mut crafted, b"fcTL", &[0u8; 26]);
+                inserted_custom = true;
+            }
+            crafted.extend_from_slice(&orig_png[pos..chunk_end]);
+            pos = chunk_end;
+        }
+        let patched = write_png_metadata(&crafted, FOUR).unwrap();
+        check_rewritten(ContainerKind::Png, &crafted, &patched, FOUR).unwrap();
+        assert!(patched.windows(7).any(|w| w == b"keep-me"));
+        let fctl_pos = patched.windows(4).position(|w| w == b"fcTL").unwrap();
+        let idat_pos = patched.windows(4).position(|w| w == b"IDAT").unwrap();
+        let exif_pos = patched.windows(4).position(|w| w == b"eXIf").unwrap();
+        assert!(exif_pos < fctl_pos && fctl_pos < idat_pos);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn metadata_worker_reports_read_failures() {
+        let dir = temp_test_dir("read_fail");
+        let missing = dir.join("missing.jpg");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = MetadataWorker::new(RecentSelfWrite::default(), move |ev| {
+            let _ = tx.send(ev);
+        });
+        worker.request_read(missing.clone());
+        match rx.recv_timeout(std::time::Duration::from_secs(5)) {
+            Ok(MetadataEvent::ReadFailed { path }) => assert_eq!(path, missing),
+            other => panic!("expected ReadFailed, got {other:?}"),
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn locked_files_are_not_mistaken_for_unrated() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = temp_test_dir("locked");
+        let path = dir.join("a.jpg");
+        small_jpeg(&path);
+        write_image_metadata(&path, FOUR, false, false).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        let mut cache = HashMap::new();
+        let lock = fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+        assert_eq!(cached_or_read_rating(&mut cache, &path), None);
+        assert!(cache.is_empty());
+        assert!(write_image_metadata(&path, ImageRatingMeta::default(), false, false).is_err());
+        drop(lock);
+        // Readable, but not replaceable.
+        let lock = fs::OpenOptions::new().read(true).share_mode(1).open(&path).unwrap();
+        assert!(write_image_metadata(&path, ImageRatingMeta::default(), false, false).is_err());
+        drop(lock);
+        let set_read_only = |on| {
+            let mut p = fs::metadata(&path).unwrap().permissions();
+            p.set_readonly(on);
+            fs::set_permissions(&path, p).unwrap();
+        };
+        set_read_only(true);
+        assert!(write_image_metadata(&path, ImageRatingMeta::default(), false, false).is_err());
+        set_read_only(false);
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "no temp file stays behind");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn saving_keeps_streams_attributes_and_times() {
+        use std::os::windows::fs::MetadataExt;
+        let dir = temp_test_dir("extras");
+        for with_stream in [false, true] {
+            let path = dir.join(format!("{with_stream}.jpg"));
+            small_jpeg(&path);
+            let stream = PathBuf::from(format!("{}:note", path.display()));
+            if with_stream {
+                fs::write(&stream, b"[ZoneTransfer]").unwrap();
+            }
+            let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1 << 30);
+            let times = std::os::windows::fs::FileTimesExt::set_created(
+                fs::FileTimes::new().set_modified(old),
+                old,
+            );
+            fs::OpenOptions::new().write(true).open(&path).unwrap().set_times(times).unwrap();
+            unsafe {
+                windows::Win32::Storage::FileSystem::SetFileAttributesW(
+                    PCWSTR(to_wide_null(&path).as_ptr()),
+                    windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_HIDDEN,
+                )
+                .unwrap();
+            }
+            for preserve in [true, false] {
+                write_image_metadata(&path, FOUR, false, preserve).unwrap();
+                let m = fs::metadata(&path).unwrap();
+                assert_eq!(m.created().unwrap(), old);
+                assert_eq!(m.modified().unwrap() == old, preserve);
+                assert_ne!(m.file_attributes() & 2, 0, "still hidden");
+                if with_stream {
+                    assert_eq!(fs::read(&stream).unwrap(), b"[ZoneTransfer]");
+                }
+                assert_eq!(read_image_metadata(&path).unwrap(), FOUR);
+            }
+        }
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn only_our_own_old_temp_files_are_removed() {
+        let dir = temp_test_dir("stale");
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        let put = |name: &str, content: &[u8], time| {
+            fs::write(dir.join(name), content).unwrap();
+            let f = fs::OpenOptions::new().write(true).open(dir.join(name)).unwrap();
+            f.set_modified(time).unwrap();
+        };
+        let now = std::time::SystemTime::now();
+        put("a.jpg", b"photo", old);
+        put("empty.jpg", b"", old);
+        let gone = 4_294_967_292u32; // Never a valid process id.
+        let own = std::process::id();
+        put(&format!(".a.jpg.imgview.tmp.{gone}.1"), b"x", old);
+        let keep = [
+            format!(".a.jpg.imgview.tmp.{gone}.2"), // Too new.
+            format!(".a.jpg.imgview.tmp.{own}.3"),  // Being written.
+            format!(".b.jpg.imgview.tmp.{gone}.4"), // No original.
+            format!(".empty.jpg.imgview.tmp.{gone}.5"),
+            ".a.jpg.imgview.tmp.backup".to_string(),
+            format!("a.jpg.imgview.tmp.{gone}.6"),
+        ];
+        for (i, name) in keep.iter().enumerate() {
+            put(name, b"x", if i == 0 { now } else { old });
+        }
+        remove_stale_temp_files(
+            fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect(),
+        );
+        for name in &keep {
+            assert!(dir.join(name).exists(), "{name}");
+        }
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), keep.len() + 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn jpeg_rewrite_keeps_mpf_preview_and_extra_exif_segments() {
+        let seg = |marker: u8, payload: &[u8]| {
+            let mut s = vec![0xFF, marker];
+            s.extend_from_slice(&((payload.len() + 2) as u16).to_be_bytes());
+            s.extend_from_slice(payload);
+            s
+        };
+        let xmp = [JPEG_XMP_PREFIX, patch_xmp_packet(None, ImageRatingMeta::default()).as_bytes()]
+            .concat();
+        // One-entry IFD (0xB002) at 8, two 16-byte MP entries at 26.
+        let mut mpf = b"MPF\0II*\0".to_vec();
+        mpf.extend_from_slice(&8u32.to_le_bytes());
+        mpf.extend_from_slice(&1u16.to_le_bytes());
+        mpf.extend_from_slice(&0xB002u16.to_le_bytes());
+        mpf.extend_from_slice(&7u16.to_le_bytes());
+        mpf.extend_from_slice(&32u32.to_le_bytes());
+        mpf.extend_from_slice(&26u32.to_le_bytes());
+        mpf.extend_from_slice(&0u32.to_le_bytes());
+        mpf.extend_from_slice(&[0; 32]);
+        let mut jpg = vec![0xFF, 0xD8];
+        jpg.extend(seg(0xE1, &[JPEG_EXIF_PREFIX, &patch_exif_tiff(None, 1)].concat()));
+        jpg.extend(seg(0xE1, &[JPEG_EXIF_PREFIX, b"continued"].concat()));
+        let mpf_header = jpg.len() + 4 + 4;
+        jpg.extend(seg(0xE2, &mpf));
+        jpg.extend(seg(0xE1, &xmp));
+        jpg.extend_from_slice(&[0xFF, 0xD9]);
+        let preview_at = jpg.len();
+        jpg.extend_from_slice(b"PREVIEW");
+        let entry = mpf_header + 26 + 16 + 8;
+        jpg[entry..entry + 4].copy_from_slice(&((preview_at - mpf_header) as u32).to_le_bytes());
+
+        let out = write_jpeg_metadata(&jpg, ImageRatingMeta { rating: 3, pick_label: PICK_NONE })
+            .unwrap();
+        let find = |needle: &[u8]| out.windows(needle.len()).position(|w| w == needle);
+        let header = find(b"MPF\0").unwrap() + 4;
+        let rel = read_u32_e(&out, header + 26 + 16 + 8, true) as usize;
+        assert_eq!(&out[header + rel..header + rel + 7], b"PREVIEW");
+        assert!(find(b"continued").is_some());
+        let (_, new_xmp) = read_jpeg_exif_xmp(&out);
+        assert_eq!(parse_xmp_meta(&new_xmp.unwrap()).rating, 3);
+    }
+
+    #[test]
+    fn foreign_xml_and_compressed_xmp_are_left_alone() {
+        let mut jxl = JXL_SIG_BOX.to_vec();
+        jxl.extend_from_slice(&JXL_FTYP_BOX);
+        push_isom_box(&mut jxl, b"xml ", b"<project>notes</project>");
+        push_isom_box(&mut jxl, b"jxlc", &[0xFF, 0x0A]);
+        let meta = ImageRatingMeta { rating: 2, pick_label: PICK_NONE };
+        let out = write_jxl_metadata(&jxl, ContainerKind::JxlContainer, meta).unwrap();
+        assert!(out.windows(24).any(|w| w == b"<project>notes</project>"));
+        assert_eq!(parse_xmp_meta(&read_jxl_exif_xmp(&out).1.unwrap()).rating, 2);
+
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        let compressed = [PNG_XMP_KEYWORD, &[0, 1, 0, 0, 0, 0x78, 0x9C]].concat();
+        push_png_chunk(&mut png, b"iTXt", &compressed);
+        push_png_chunk(&mut png, b"IEND", &[]);
+        assert!(write_png_metadata(&png, meta).is_err());
+    }
+
+    #[test]
+    fn unparseable_metadata_is_never_replaced() {
+        let odd_exif = b"not a tiff header at all".to_vec();
+        assert_eq!(patch_exif_tiff(Some(&odd_exif), 5), odd_exif);
+
+        // JPEG whose XMP packet is not UTF-8 must be refused, not overwritten.
+        let mut jpg = vec![0xFF, 0xD8, 0xFF, 0xE1];
+        let mut payload = JPEG_XMP_PREFIX.to_vec();
+        payload.extend_from_slice(b"<x>\xFF\xFE</x>");
+        jpg.extend_from_slice(&((payload.len() + 2) as u16).to_be_bytes());
+        jpg.extend_from_slice(&payload);
+        jpg.extend_from_slice(&[0xFF, 0xD9]);
+        assert!(write_jpeg_metadata(&jpg, ImageRatingMeta::default()).is_err());
+
+        let dir = temp_test_dir("bad_sidecar");
+        let raw = dir.join("a.cr3");
+        let sidecar = dir.join("a.xmp");
+        fs::write(&raw, b"raw").unwrap();
+        fs::write(&sidecar, [0xFF, 0xFE, b'<', 0]).unwrap();
+        let meta = ImageRatingMeta { rating: 3, pick_label: PICK_NONE };
+        assert!(write_image_metadata(&raw, meta, true, false).is_err());
+        assert_eq!(fs::read(&sidecar).unwrap(), [0xFF, 0xFE, b'<', 0]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn png_trailing_data_survives_and_cleared_rating_beats_raw_sidecar() {
+        let dir = temp_test_dir("png_trailer");
+        let png = dir.join("a.png");
+        RgbaImage::from_pixel(4, 4, Rgba([1, 2, 3, 255])).save(&png).unwrap();
+        let mut bytes = fs::read(&png).unwrap();
+        bytes.extend_from_slice(b"APPENDED-DATA");
+        fs::write(&png, &bytes).unwrap();
+        fs::write(dir.join("a.xmp"), r#"<rdf:Description xmp:Rating="5"/>"#).unwrap();
+
+        write_image_metadata(&png, ImageRatingMeta::default(), false, false).unwrap();
+        assert!(fs::read(&png).unwrap().ends_with(b"APPENDED-DATA"));
+        assert_eq!(read_image_metadata(&png).unwrap(), ImageRatingMeta::default());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1997,7 +3169,7 @@ mod tests {
             };
             let outcome = write_image_metadata(&p, wanted, false, true).unwrap();
             assert_eq!(outcome, WriteOutcome::WrittenEmbedded);
-            assert_eq!(read_image_metadata(&p), wanted);
+            assert_eq!(read_image_metadata(&p).unwrap(), wanted);
 
             let after_mtime = fs::metadata(&p).unwrap().modified().unwrap();
             assert_eq!(before_mtime, after_mtime, "mtime changed for {fname}!");
@@ -2014,7 +3186,7 @@ mod tests {
                 pick_label: PICK_NONE,
             };
             write_image_metadata(&p, cleared, false, true).unwrap();
-            assert_eq!(read_image_metadata(&p), cleared);
+            assert_eq!(read_image_metadata(&p).unwrap(), cleared);
         }
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2047,7 +3219,7 @@ mod tests {
             };
             let outcome = write_image_metadata(&dst, wanted, false, true).unwrap();
             assert_eq!(outcome, WriteOutcome::WrittenEmbedded);
-            assert_eq!(read_image_metadata(&dst), wanted);
+            assert_eq!(read_image_metadata(&dst).unwrap(), wanted);
 
             let after = decode_file(&dst).unwrap();
             assert_eq!(
@@ -2073,7 +3245,7 @@ mod tests {
 
             let out = write_image_metadata(&raw_dst, wanted, true, true).unwrap();
             assert!(matches!(out, WriteOutcome::WrittenSidecar(_)));
-            assert_eq!(read_image_metadata(&raw_dst), wanted);
+            assert_eq!(read_image_metadata(&raw_dst).unwrap(), wanted);
         }
 
         let _ = fs::remove_dir_all(&dir);

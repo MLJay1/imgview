@@ -8,6 +8,13 @@ pub struct HistogramData {
     pub peak: u32,
 }
 
+fn gcd(mut a: usize, mut b: usize) -> usize {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
+}
+
 /// Computes an RGB + luminance histogram over BGRA8 pixels.
 /// Uses strided sampling on images larger than ~512K pixels so even 60 MP images finish in < 0.3 ms.
 pub fn compute_histogram(bgra: &[u8], width: u32, height: u32) -> HistogramData {
@@ -27,24 +34,34 @@ pub fn compute_histogram(bgra: &[u8], width: u32, height: u32) -> HistogramData 
         };
     }
 
-    let step = if pixel_count > 512_000 {
+    let mut step = if pixel_count > 512_000 {
         (pixel_count / 256_000).max(1)
     } else {
         1
     };
+    // A step sharing a factor with the width would only ever sample some of the columns.
+    while gcd(step, width as usize) != 1 {
+        step += 1;
+    }
 
     let mut i = 0usize;
     while i < pixel_count {
         let off = i * 4;
-        let bv = bgra[off] as usize;
-        let gv = bgra[off + 1] as usize;
-        let rv = bgra[off + 2] as usize;
+        i += step;
+        // Pixels are premultiplied: skip invisible ones and undo the darkening of the rest.
+        let alpha = usize::from(bgra[off + 3]);
+        if alpha == 0 {
+            continue;
+        }
+        let straight = |v: u8| ((usize::from(v) * 255 + alpha / 2) / alpha).min(255);
+        let bv = straight(bgra[off]);
+        let gv = straight(bgra[off + 1]);
+        let rv = straight(bgra[off + 2]);
         let y = (54 * rv + 183 * gv + 19 * bv) >> 8;
         b[bv] += 1;
         g[gv] += 1;
         r[rv] += 1;
         luma[y.min(255)] += 1;
-        i += step;
     }
 
     // Use inner bins (1..255) for peak scaling when possible so pure black/white clipping
@@ -97,5 +114,19 @@ mod tests {
         assert_eq!(h.luma[(183 * 255) >> 8], 1);
         assert_eq!(h.luma[(19 * 255) >> 8], 1);
         assert!(h.peak >= 1);
+    }
+
+    #[test]
+    fn histogram_ignores_transparent_pixels_and_samples_every_column() {
+        // Transparent, and 50% white (premultiplied).
+        let h = compute_histogram(&[0, 0, 0, 0, 128, 128, 128, 128], 2, 1);
+        assert_eq!((h.r[0], h.r[255]), (0, 1));
+
+        // Only every fourth column is black; a step of 4 over 1024 columns used to see just those.
+        let bgra: Vec<u8> = (0..1024 * 1024)
+            .flat_map(|i| if i % 4 == 0 { [0, 0, 0, 255] } else { [200, 200, 200, 255] })
+            .collect();
+        let h = compute_histogram(&bgra, 1024, 1024);
+        assert!(h.r[200] > 2 * h.r[0], "{} vs {}", h.r[200], h.r[0]);
     }
 }

@@ -14,7 +14,10 @@ A fast, lightweight image viewer for **Windows** and **Linux** written in Rust. 
 - JPEG XR (`.jxr`) via Windows Imaging Component (WIC) on Windows
 - Camera RAW formats (CR2, CR3, CRW, NEF, NRW, ARW, SRF, SR2, DNG, RAF, ORF, ORI, RW2, RWL, PEF, SRW, 3FR, FFF, ERF, KDC, K25, DCR, MRW, MDC, IIQ, MEF, MOS, X3F, ARI): loads the embedded JPEG preview by default, with optional direct demosaicing (`D`)
 - Star ratings (1–5) and accept/reject flags (`XMP:Rating`, `MicrosoftPhoto:Rating`, `digiKam:PickLabel`)
+- Folder overview (`Shift+G`): the whole folder as a grid of thumbnails, with the same filters, search, and sorting. Select many images to rate, flag, move, copy, or delete them together
 - Gallery thumbnail strip with rating/flag filtering, EXIF + histogram overlay (`I`), and basic slideshow
+- Sort by name, date modified, or size, in either direction
+- Images edited or replaced by another program refresh on their own
 - Per-user file association registration (no admin / `sudo` required)
 - Configurable keybinds, titlebar fields, and behavior in Settings (`Ctrl+,`), stored in:
   - Windows: `%APPDATA%\imgview\config.json`
@@ -72,19 +75,23 @@ All shortcuts can be changed in Settings (`Ctrl+,`). Right-click the canvas for 
 
 | Action | Default |
 | --- | --- |
-| Next / Previous image | `Right` / `Left` |
+| Next / Previous image | `Right` / `Left`, or the mouse's forward / back buttons |
 | Skip 10 images | `PageDown` / `PageUp` |
+| Sort dropdown / Reverse the order | `O` / `Shift+O` |
 | Fit to window / 100% zoom | `F` / `Z` (or `Ctrl+0`) |
 | Zoom in / out | Mouse wheel, `+` / `-` |
 | Rotate / Flip (view only) | `Q` / `E`, `H` / `V` |
-| Rate 1–5 stars / Clear | `1`–`5` / `0` |
+| Rate 1–5 stars / Clear | `1`–`5` / `0` (number row or numpad) |
 | Accept / Reject flag | `A` / `R` |
 | Undo metadata edit | `Ctrl+Z` |
 | Toggle RAW direct demosaic | `D` |
-| Toggle gallery strip / filter | `G` / `Ctrl+F` |
+| Toggle gallery strip / search / filter | `G` / `Ctrl+F` / `Ctrl+Shift+F` |
+| Toggle folder overview | `Shift+G` |
+| Select in the overview | Click, `Ctrl`/`Shift`+click, `Space`, `Ctrl+A` for all shown images |
+| Move image or selection to a folder | `M` |
 | Toggle EXIF & histogram HUD | `I` |
 | Fullscreen | `F11` (or double-click) |
-| Move to Recycle Bin / Trash | `Delete` |
+| Move to Recycle Bin / Trash (asks first for several images, or if the drive has no Recycle Bin) | `Delete` |
 | Settings | `Ctrl+,` |
 
 ## Limitations

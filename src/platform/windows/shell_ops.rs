@@ -1,6 +1,13 @@
 use crate::core::canvas::{bake_transform_and_unpremultiply, ViewTransform};
 use std::os::windows::ffi::OsStrExt;
-use std::path::Path;
+use crate::core::overview::{plan_transfer, FileOp, FileOpKind};
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL};
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
 use windows::Win32::Graphics::Gdi::{BITMAPINFOHEADER, BI_RGB};
 use windows::Win32::System::DataExchange::{
@@ -8,12 +15,22 @@ use windows::Win32::System::DataExchange::{
     SetClipboardData,
 };
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::Foundation::E_ABORT;
+use windows::Win32::Storage::FileSystem::{GetVolumePathNameW, MoveFileExW, MOVE_FILE_FLAGS};
 use windows::Win32::UI::Shell::{
-    SHFileOperationW, SHObjectProperties, SHOpenWithDialog, FOF_ALLOWUNDO, FOF_NOCONFIRMATION,
-    FOF_WANTNUKEWARNING, FO_DELETE, OAIF_ALLOW_REGISTRATION, OAIF_EXEC, OPENASINFO,
-    SHFILEOPSTRUCTW, SHOP_FILEPATH,
+    FileOperation, IFileOperation, IFileOperationProgressSink, IFileOperationProgressSink_Impl,
+    IShellItem, SHCreateItemFromParsingName, SHObjectProperties, SHOpenWithDialog,
+    FILEOPERATION_FLAGS, FOFX_RECYCLEONDELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION,
+    FOF_NOCONFIRMMKDIR, FOF_NO_CONNECTED_ELEMENTS, FOF_RENAMEONCOLLISION, FOF_WANTNUKEWARNING,
+    OAIF_ALLOW_REGISTRATION, OAIF_EXEC, OPENASINFO, SHOP_FILEPATH, SIGDN_FILESYSPATH,
+    TSF_DELETE_RECYCLE_IF_POSSIBLE,
 };
-use windows::core::{w, PCWSTR};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DispatchMessageW, MessageBoxW, MsgWaitForMultipleObjects, PeekMessageW, PostQuitMessage,
+    TranslateMessage, IDYES, MB_DEFBUTTON1, MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO, MSG,
+    PM_REMOVE, QS_ALLINPUT, WM_QUIT,
+};
+use windows::core::{implement, w, HRESULT, PCWSTR, Ref};
 
 const CF_DIB_ID: u32 = 8;
 const CF_UNICODETEXT_ID: u32 = 13;
@@ -30,50 +47,625 @@ fn clean_windows_path(path: &Path) -> String {
     }
 }
 
-/// Moves `path` (and optional existing `.xmp` sidecar) to the Windows Recycle Bin.
-/// Returns `Ok(true)` if recycled, `Ok(false)` if cancelled by the user.
-pub fn move_to_recycle_bin(
+/// Absolute path without the verbatim prefix, which the shell does not accept. Links are not followed:
+/// the operation must act on what the user sees in the folder.
+fn shell_path(path: &Path) -> OsString {
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    match abs.to_str() {
+        Some(s) if s.starts_with(r"\\?\UNC\") => format!(r"\\{}", &s[8..]).into(),
+        Some(s) if s.starts_with(r"\\?\") => s[4..].into(),
+        _ => abs.into_os_string(),
+    }
+}
+
+fn to_wide(s: &std::ffi::OsStr) -> Vec<u16> {
+    s.encode_wide().chain(std::iter::once(0)).collect()
+}
+
+fn shell_item(path: &Path) -> windows::core::Result<IShellItem> {
+    let wide = to_wide(&shell_path(path));
+    unsafe { SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None) }
+}
+
+fn new_file_operation(hwnd: HWND, flags: FILEOPERATION_FLAGS) -> windows::core::Result<IFileOperation> {
+    unsafe {
+        let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
+        op.SetOperationFlags(flags)?;
+        if !hwnd.is_invalid() {
+            op.SetOwnerWindow(hwnd)?;
+        }
+        Ok(op)
+    }
+}
+
+/// Runs a batch operation through the Windows shell, which shows its own progress window. Blocks
+/// (pumping messages) until done, so it must be invoked OUTSIDE any `RefCell<WindowState>` borrow.
+///
+/// Nothing is ever overwritten. `on_check(done, total)` reports the checking of copies.
+///
+/// `Ok(false)` means the user cancelled, or some files were missing.
+pub fn run_file_op(
     hwnd: HWND,
-    path: &Path,
-    sidecar: Option<&Path>,
+    op: &FileOp,
+    sidecars: &[PathBuf],
+    on_check: &mut dyn FnMut(usize, usize),
 ) -> Result<bool, String> {
-    if !path.exists() {
-        return Err("File no longer exists on disk".into());
+    let files: Vec<PathBuf> = op
+        .paths
+        .iter()
+        .chain(sidecars)
+        .filter(|p| !matches!(p.try_exists(), Ok(false)))
+        .cloned()
+        .collect();
+    if files.is_empty() {
+        return Err("The files no longer exist".into());
     }
-    let mut wide_list: Vec<u16> = Vec::new();
-    let main_clean = clean_windows_path(path);
-    wide_list.extend(std::ffi::OsStr::new(&main_clean).encode_wide());
-    wide_list.push(0);
-
-    if let Some(sc) = sidecar
-        && sc.is_file()
-    {
-        let sc_clean = clean_windows_path(sc);
-        wide_list.extend(std::ffi::OsStr::new(&sc_clean).encode_wide());
-        wide_list.push(0);
-    }
-    // Double-null terminator required by SHFileOperationW!
-    wide_list.push(0);
-
-    let mut op = SHFILEOPSTRUCTW {
-        hwnd,
-        wFunc: FO_DELETE,
-        pFrom: PCWSTR(wide_list.as_ptr()),
-        pTo: PCWSTR::null(),
-        fFlags: (FOF_ALLOWUNDO.0 | FOF_NOCONFIRMATION.0 | FOF_WANTNUKEWARNING.0) as u16,
-        fAnyOperationsAborted: false.into(),
-        hNameMappings: std::ptr::null_mut(),
-        lpszProgressTitle: PCWSTR::null(),
+    let missing = files.len() < op.paths.len() + sidecars.len();
+    let done = match &op.kind {
+        FileOpKind::Recycle => recycle(hwnd, &files)?,
+        FileOpKind::Move(dest) => transfer(hwnd, &files, dest, false, on_check)?,
+        FileOpKind::Copy(dest) => transfer(hwnd, &files, dest, true, on_check)?,
     };
+    Ok(done && !missing)
+}
 
-    let ret = unsafe { SHFileOperationW(&mut op) };
-    if op.fAnyOperationsAborted.as_bool() {
+const RECYCLE_FLAGS: FILEOPERATION_FLAGS = FILEOPERATION_FLAGS(
+    FOFX_RECYCLEONDELETE.0
+        | FOF_ALLOWUNDO.0
+        | FOF_NOCONFIRMATION.0
+        | FOF_WANTNUKEWARNING.0
+        | FOF_NO_CONNECTED_ELEMENTS.0,
+);
+
+/// Watches a delete operation and stops it before anything is deleted that would not end up in
+/// the Recycle Bin. Windows itself does not even ask on network drives.
+#[implement(IFileOperationProgressSink)]
+struct RecycleGuard {
+    refused: Rc<Cell<bool>>,
+    /// Tests only want to know what would happen.
+    dry_run: bool,
+}
+
+fn recycle(hwnd: HWND, files: &[PathBuf]) -> Result<bool, String> {
+    let refused = Rc::new(Cell::new(false));
+    let result = delete_guarded(hwnd, files, &refused, false);
+    if !refused.get() {
+        return result.map_err(|e| format!("Could not move to the Recycle Bin: {}", e.message()));
+    }
+    // Part of the files may be on another drive and already be recycled.
+    let left: Vec<PathBuf> = files.iter().filter(|p| p.exists()).cloned().collect();
+    if left.is_empty() {
+        return Ok(true);
+    }
+    let text = format!(
+        "This drive has no Recycle Bin.\n\nDelete {} permanently? This cannot be undone.",
+        match &left[..] {
+            [one] => one.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+            many => format!("{} files", many.len()),
+        }
+    );
+    if !confirm(hwnd, &text, false) {
         return Ok(false);
     }
-    if ret != 0 {
-        return Err(format!("Recycle Bin operation failed (code {ret})"));
+    let failed = left.iter().filter(|p| std::fs::remove_file(p).is_err()).count();
+    if failed > 0 {
+        return Err(format!("{failed} of {} files could not be deleted", left.len()));
     }
     Ok(true)
+}
+
+fn delete_guarded(
+    hwnd: HWND,
+    files: &[PathBuf],
+    refused: &Rc<Cell<bool>>,
+    dry_run: bool,
+) -> windows::core::Result<bool> {
+    unsafe {
+        let op = new_file_operation(hwnd, RECYCLE_FLAGS)?;
+        let guard: IFileOperationProgressSink =
+            RecycleGuard { refused: refused.clone(), dry_run }.into();
+        for file in files {
+            op.DeleteItem(&shell_item(file)?, &guard)?;
+        }
+        let performed = op.PerformOperations();
+        if op.GetAnyOperationsAborted()?.as_bool() {
+            return Ok(false);
+        }
+        performed.map(|()| true)
+    }
+}
+
+impl IFileOperationProgressSink_Impl for RecycleGuard_Impl {
+    fn PreDeleteItem(&self, flags: u32, _: Ref<'_, IShellItem>) -> windows::core::Result<()> {
+        if flags & TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32 == 0 {
+            self.refused.set(true);
+            return Err(E_ABORT.into());
+        }
+        if self.dry_run { Err(E_ABORT.into()) } else { Ok(()) }
+    }
+    fn StartOperations(&self) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn FinishOperations(&self, _: HRESULT) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PreRenameItem(&self, _: u32, _: Ref<'_, IShellItem>, _: &PCWSTR) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PostRenameItem(
+        &self,
+        _: u32,
+        _: Ref<'_, IShellItem>,
+        _: &PCWSTR,
+        _: HRESULT,
+        _: Ref<'_, IShellItem>,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PreMoveItem(
+        &self,
+        _: u32,
+        _: Ref<'_, IShellItem>,
+        _: Ref<'_, IShellItem>,
+        _: &PCWSTR,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PostMoveItem(
+        &self,
+        _: u32,
+        _: Ref<'_, IShellItem>,
+        _: Ref<'_, IShellItem>,
+        _: &PCWSTR,
+        _: HRESULT,
+        _: Ref<'_, IShellItem>,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PreCopyItem(
+        &self,
+        _: u32,
+        _: Ref<'_, IShellItem>,
+        _: Ref<'_, IShellItem>,
+        _: &PCWSTR,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PostCopyItem(
+        &self,
+        _: u32,
+        _: Ref<'_, IShellItem>,
+        _: Ref<'_, IShellItem>,
+        _: &PCWSTR,
+        _: HRESULT,
+        _: Ref<'_, IShellItem>,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PostDeleteItem(
+        &self,
+        _: u32,
+        _: Ref<'_, IShellItem>,
+        _: HRESULT,
+        _: Ref<'_, IShellItem>,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PreNewItem(&self, _: u32, _: Ref<'_, IShellItem>, _: &PCWSTR) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PostNewItem(
+        &self,
+        _: u32,
+        _: Ref<'_, IShellItem>,
+        _: &PCWSTR,
+        _: &PCWSTR,
+        _: u32,
+        _: HRESULT,
+        _: Ref<'_, IShellItem>,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn UpdateProgress(&self, _: u32, _: u32) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn ResetTimer(&self) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PauseTimer(&self) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn ResumeTimer(&self) -> windows::core::Result<()> {
+        Ok(())
+    }
+}
+
+/// Asks a yes/no question. Runs a message loop, like the operations above.
+pub fn confirm(hwnd: HWND, text: &str, default_yes: bool) -> bool {
+    let wide = to_wide(text.as_ref());
+    let default = if default_yes { MB_DEFBUTTON1 } else { MB_DEFBUTTON2 };
+    let style = MB_YESNO | MB_ICONWARNING | default;
+    unsafe { MessageBoxW(Some(hwnd), PCWSTR(wide.as_ptr()), w!("imgview"), style) == IDYES }
+}
+
+/// Whether both folders are certainly on the same drive, where a move only changes the name.
+fn on_same_volume(a: &Path, b: &Path) -> bool {
+    let volume = |dir: &Path| -> Option<Vec<u16>> {
+        let real = to_wide(std::fs::canonicalize(dir).ok()?.as_os_str());
+        let mut root = vec![0u16; real.len() + 2];
+        unsafe { GetVolumePathNameW(PCWSTR(real.as_ptr()), &mut root) }.ok()?;
+        let len = root.iter().position(|&c| c == 0)?;
+        Some(String::from_utf16_lossy(&root[..len]).to_lowercase().encode_utf16().collect())
+    };
+    matches!((volume(a), volume(b)), (Some(a), Some(b)) if a == b)
+}
+
+fn shell_item_path(item: Ref<'_, IShellItem>) -> Option<PathBuf> {
+    let item = item.as_ref()?;
+    unsafe {
+        let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let s = pwstr.to_string().ok();
+        CoTaskMemFree(Some(pwstr.0 as *const _));
+        s.map(PathBuf::from)
+    }
+}
+
+fn path_key(path: &Path) -> String {
+    shell_path(path).to_string_lossy().to_lowercase()
+}
+
+/// Records the exact destination path Windows created for each copied or moved source file.
+/// Even if another program created a colliding filename mid-transfer and Windows auto-renamed
+/// our copy/move, we know the exact file we produced and never touch anyone else's.
+#[implement(IFileOperationProgressSink)]
+struct TransferRecorder {
+    moved_or_copied: Rc<RefCell<HashMap<String, PathBuf>>>,
+}
+
+impl TransferRecorder {
+    fn record(&self, source: Ref<'_, IShellItem>, hr: HRESULT, created: Ref<'_, IShellItem>) {
+        if hr.is_ok()
+            && let (Some(src), Some(dst)) = (shell_item_path(source), shell_item_path(created))
+        {
+            self.moved_or_copied.borrow_mut().insert(path_key(&src), dst);
+        }
+    }
+}
+
+impl IFileOperationProgressSink_Impl for TransferRecorder_Impl {
+    fn PostMoveItem(
+        &self,
+        _: u32,
+        psiitem: Ref<'_, IShellItem>,
+        _: Ref<'_, IShellItem>,
+        _: &PCWSTR,
+        hrmove: HRESULT,
+        psinewlycreated: Ref<'_, IShellItem>,
+    ) -> windows::core::Result<()> {
+        self.record(psiitem, hrmove, psinewlycreated);
+        Ok(())
+    }
+    fn PostCopyItem(
+        &self,
+        _: u32,
+        psiitem: Ref<'_, IShellItem>,
+        _: Ref<'_, IShellItem>,
+        _: &PCWSTR,
+        hrcopy: HRESULT,
+        psinewlycreated: Ref<'_, IShellItem>,
+    ) -> windows::core::Result<()> {
+        self.record(psiitem, hrcopy, psinewlycreated);
+        Ok(())
+    }
+    fn StartOperations(&self) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn FinishOperations(&self, _: HRESULT) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PreRenameItem(&self, _: u32, _: Ref<'_, IShellItem>, _: &PCWSTR) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PostRenameItem(
+        &self,
+        _: u32,
+        _: Ref<'_, IShellItem>,
+        _: &PCWSTR,
+        _: HRESULT,
+        _: Ref<'_, IShellItem>,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PreMoveItem(
+        &self,
+        _: u32,
+        _: Ref<'_, IShellItem>,
+        _: Ref<'_, IShellItem>,
+        _: &PCWSTR,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PreCopyItem(
+        &self,
+        _: u32,
+        _: Ref<'_, IShellItem>,
+        _: Ref<'_, IShellItem>,
+        _: &PCWSTR,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PreDeleteItem(&self, _: u32, _: Ref<'_, IShellItem>) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PostDeleteItem(
+        &self,
+        _: u32,
+        _: Ref<'_, IShellItem>,
+        _: HRESULT,
+        _: Ref<'_, IShellItem>,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PreNewItem(&self, _: u32, _: Ref<'_, IShellItem>, _: &PCWSTR) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PostNewItem(
+        &self,
+        _: u32,
+        _: Ref<'_, IShellItem>,
+        _: &PCWSTR,
+        _: &PCWSTR,
+        _: u32,
+        _: HRESULT,
+        _: Ref<'_, IShellItem>,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn UpdateProgress(&self, _: u32, _: u32) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn ResetTimer(&self) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PauseTimer(&self) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn ResumeTimer(&self) -> windows::core::Result<()> {
+        Ok(())
+    }
+}
+
+fn transfer(
+    hwnd: HWND,
+    files: &[PathBuf],
+    dest: &Path,
+    copy: bool,
+    on_check: &mut dyn FnMut(usize, usize),
+) -> Result<bool, String> {
+    let verb = if copy { "Copy" } else { "Move" };
+    let plan = plan_transfer(files, dest)
+        .map_err(|e| format!("{verb} failed: cannot read the target folder: {e}"))?;
+    if copy {
+        return shell_transfer(hwnd, &plan, dest, true, true).0
+            .map_err(|e| format!("Copy failed: {}", e.message()));
+    }
+    // Moving between drives is copying and deleting. Windows deletes each original as soon as its
+    // copy is written, although that may still be in memory only. Do it in safe order instead.
+    let (near, far): (Vec<_>, Vec<_>) = plan.into_iter().partition(|group| {
+        group[0].0.parent().is_some_and(|folder| on_same_volume(folder, dest))
+    });
+    let mut complete = true;
+    if !near.is_empty() {
+        let (result, moved) = shell_transfer(hwnd, &near, dest, false, true);
+        reunite_groups(&near, &moved);
+        complete &= result.map_err(|e| format!("Move failed: {}", e.message()))?;
+    }
+    if !far.is_empty() {
+        // Without undo: undoing only this half would delete the copies.
+        let (result, copied) = shell_transfer(hwnd, &far, dest, true, false);
+        let (kept, total) = (AtomicUsize::new(0), far.len());
+        let checked = AtomicUsize::new(0);
+        run_while_pumping(
+            || {
+                let mut bufs = (vec![0u8; 256 * 1024], vec![0u8; 256 * 1024]);
+                for group in &far {
+                    // Only remove originals when every member of the group was copied by us and
+                    // verified byte-for-byte against the exact destination path Windows created.
+                    let resolved: Option<Vec<(PathBuf, PathBuf)>> = group
+                        .iter()
+                        .map(|(src, _)| {
+                            copied.get(&path_key(src)).map(|dst| (src.clone(), dst.clone()))
+                        })
+                        .collect();
+                    let ok = resolved
+                        .as_deref()
+                        .is_some_and(|pairs| remove_copied_originals_with_bufs(pairs, &mut bufs).is_ok());
+                    if !ok {
+                        kept.fetch_add(1, Ordering::Relaxed);
+                    }
+                    checked.fetch_add(1, Ordering::Relaxed);
+                }
+            },
+            || on_check(checked.load(Ordering::Relaxed), total),
+        );
+        complete &= result.map_err(|e| format!("Move failed: {}", e.message()))?;
+        let kept = kept.into_inner();
+        if complete && kept > 0 {
+            return Err(format!("{kept} of {total} originals were kept: checking the copy failed"));
+        }
+    }
+    Ok(complete)
+}
+
+fn shell_transfer(
+    hwnd: HWND,
+    plan: &[Vec<(PathBuf, PathBuf)>],
+    dest: &Path,
+    copy: bool,
+    undo: bool,
+) -> (windows::core::Result<bool>, HashMap<String, PathBuf>) {
+    // The planned names are free. Should one be taken meanwhile, Windows picks another instead of
+    // overwriting. Without NO_CONNECTED_ELEMENTS it may move an "NAME_files" folder along.
+    let mut flags = FOF_NOCONFIRMMKDIR | FOF_NO_CONNECTED_ELEMENTS | FOF_RENAMEONCOLLISION;
+    if undo {
+        flags |= FOF_ALLOWUNDO;
+    }
+    #[cfg(test)]
+    {
+        flags |= windows::Win32::UI::Shell::FOF_NO_UI;
+    }
+    let recorded = Rc::new(RefCell::new(HashMap::new()));
+    let res = unsafe {
+        (|| -> windows::core::Result<bool> {
+            let op = new_file_operation(hwnd, flags)?;
+            let sink: IFileOperationProgressSink =
+                TransferRecorder { moved_or_copied: Rc::clone(&recorded) }.into();
+            let dest = shell_item(dest)?;
+            for (source, target) in plan.iter().flatten() {
+                let source = shell_item(source)?;
+                let name = to_wide(target.file_name().unwrap_or_default());
+                let name = PCWSTR(name.as_ptr());
+                if copy {
+                    op.CopyItem(&source, &dest, name, &sink)?;
+                } else {
+                    op.MoveItem(&source, &dest, name, &sink)?;
+                }
+            }
+            let performed = op.PerformOperations();
+            if op.GetAnyOperationsAborted()?.as_bool() {
+                return Ok(false);
+            }
+            performed.map(|()| true)
+        })()
+    };
+    (res, recorded.take())
+}
+
+/// If only part of a picture could be moved (say its sidecar, but the RAW is in use), brings that
+/// part back, so ratings and develop settings stay with their image. Only touches destinations we
+/// actually created in this operation.
+fn reunite_groups(plan: &[Vec<(PathBuf, PathBuf)>], moved: &HashMap<String, PathBuf>) {
+    for group in plan {
+        if !group.iter().any(|(source, _)| source.exists()) {
+            continue;
+        }
+        for (source, _) in group {
+            if matches!(source.try_exists(), Ok(false))
+                && let Some(actual_dest) = moved.get(&path_key(source))
+                && actual_dest.exists()
+            {
+                let (from, to) = (to_wide(actual_dest.as_os_str()), to_wide(source.as_os_str()));
+                // Without flags this never replaces an existing file.
+                let flags = MOVE_FILE_FLAGS(0);
+                let _ = unsafe { MoveFileExW(PCWSTR(from.as_ptr()), PCWSTR(to.as_ptr()), flags) };
+            }
+        }
+    }
+}
+
+/// Second half of a move between drives: deletes the originals of one picture, but only after all
+/// its copies have reached the disk and are identical.
+#[cfg(test)]
+fn remove_copied_originals(group: &[(PathBuf, PathBuf)]) -> std::io::Result<()> {
+    let mut bufs = (vec![0u8; 256 * 1024], vec![0u8; 256 * 1024]);
+    remove_copied_originals_with_bufs(group, &mut bufs)
+}
+
+fn remove_copied_originals_with_bufs(
+    group: &[(PathBuf, PathBuf)],
+    bufs: &mut (Vec<u8>, Vec<u8>),
+) -> std::io::Result<()> {
+    for (source, copy) in group {
+        flush_and_compare(source, copy, bufs)?;
+    }
+    for (source, _) in group {
+        let mut permissions = std::fs::metadata(source)?.permissions();
+        let read_only = permissions.readonly();
+        if read_only {
+            permissions.set_readonly(false);
+            std::fs::set_permissions(source, permissions.clone())?;
+        }
+        if let Err(e) = std::fs::remove_file(source) {
+            if read_only {
+                permissions.set_readonly(true);
+                let _ = std::fs::set_permissions(source, permissions);
+            }
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+fn flush_and_compare(
+    source: &Path,
+    copy: &Path,
+    (buf_a, buf_b): &mut (Vec<u8>, Vec<u8>),
+) -> std::io::Result<()> {
+    use std::io::Read;
+    // Flushing needs write access, which a read-only copy has to be given for a moment.
+    let before = std::fs::metadata(copy)?.permissions();
+    if before.readonly() {
+        let mut writable = before.clone();
+        writable.set_readonly(false);
+        std::fs::set_permissions(copy, writable)?;
+    }
+    let flushed =
+        std::fs::OpenOptions::new().read(true).write(true).open(copy).and_then(|f| f.sync_all());
+    if before.readonly() {
+        std::fs::set_permissions(copy, before)?;
+    }
+    flushed?;
+
+    let different = || std::io::Error::other("the copy is not identical");
+    let (mut a, mut b) = (std::fs::File::open(source)?, std::fs::File::open(copy)?);
+    let len = a.metadata()?.len();
+    if len != b.metadata()?.len() {
+        return Err(different());
+    }
+    let chunk = buf_a.len().min(buf_b.len()).max(1);
+    let mut left = len;
+    while left > 0 {
+        let n = left.min(chunk as u64) as usize;
+        a.read_exact(&mut buf_a[..n])?;
+        b.read_exact(&mut buf_b[..n])?;
+        if buf_a[..n] != buf_b[..n] {
+            return Err(different());
+        }
+        left -= n as u64;
+    }
+    Ok(())
+}
+
+/// Runs `work` on another thread while the window stays responsive. Calls `tick` now and then.
+fn run_while_pumping(work: impl FnOnce() + Send, mut tick: impl FnMut()) {
+    let mut quit = None;
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(work);
+        let mut last_tick = std::time::Instant::now();
+        while !worker.is_finished() {
+            unsafe {
+                MsgWaitForMultipleObjects(None, false, 30, QS_ALLINPUT);
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    if msg.message == WM_QUIT {
+                        quit = Some(msg.wParam.0 as i32);
+                        continue;
+                    }
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            if last_tick.elapsed().as_millis() >= 500 {
+                last_tick = std::time::Instant::now();
+                tick();
+            }
+        }
+        // A panic must not take the app down; whatever was not checked is still there.
+        let _ = worker.join();
+    });
+    if let Some(code) = quit {
+        unsafe { PostQuitMessage(code) };
+    }
 }
 
 /// Opens the native Windows File Properties dialog (Details / Metadata) for `path`.
@@ -185,6 +777,22 @@ pub fn copy_image_to_clipboard(
         biClrImportant: 0,
     };
 
+    // Also publish a "PNG" clipboard format when transparent so modern apps preserve alpha.
+    // Encoded before opening the clipboard: no other app can copy or paste while it is open.
+    let png_bytes = has_alpha
+        .then(|| {
+            let mut rgba = pixels.clone();
+            for px in rgba.chunks_exact_mut(4) {
+                px.swap(0, 2);
+            }
+            let img = image::RgbaImage::from_raw(out_w, out_h, rgba)?;
+            let mut png = Vec::new();
+            img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+                .ok()?;
+            Some(png)
+        })
+        .flatten();
+
     unsafe {
         if OpenClipboard(Some(hwnd)).is_err() {
             return false;
@@ -218,44 +826,173 @@ pub fn copy_image_to_clipboard(
             let _ = GlobalFree(Some(hmem));
         }
 
-        // Also publish a "PNG" clipboard format when transparent so modern apps preserve alpha.
-        if ok && has_alpha {
+        if ok && let Some(png_bytes) = png_bytes {
             let cf_png = RegisterClipboardFormatW(w!("PNG"));
-            if cf_png != 0 {
-                let mut rgba = pixels;
-                for px in rgba.chunks_exact_mut(4) {
-                    px.swap(0, 2);
-                }
-                if let Some(img) = image::RgbaImage::from_raw(out_w, out_h, rgba) {
-                    let mut png_bytes = Vec::new();
-                    if img
-                        .write_to(
-                            &mut std::io::Cursor::new(&mut png_bytes),
-                            image::ImageFormat::Png,
-                        )
-                        .is_ok()
-                        && let Ok(png_hmem) = GlobalAlloc(GMEM_MOVEABLE, png_bytes.len())
-                    {
-                        let png_ptr = GlobalLock(png_hmem) as *mut u8;
-                        if !png_ptr.is_null() {
-                            std::ptr::copy_nonoverlapping(
-                                png_bytes.as_ptr(),
-                                png_ptr,
-                                png_bytes.len(),
-                            );
-                            let _ = GlobalUnlock(png_hmem);
-                            if SetClipboardData(cf_png, Some(HANDLE(png_hmem.0))).is_err() {
-                                let _ = GlobalFree(Some(png_hmem));
-                            }
-                        } else {
-                            let _ = GlobalFree(Some(HGLOBAL(png_hmem.0)));
-                        }
+            if cf_png != 0
+                && let Ok(png_hmem) = GlobalAlloc(GMEM_MOVEABLE, png_bytes.len())
+            {
+                let png_ptr = GlobalLock(png_hmem) as *mut u8;
+                if !png_ptr.is_null() {
+                    std::ptr::copy_nonoverlapping(png_bytes.as_ptr(), png_ptr, png_bytes.len());
+                    let _ = GlobalUnlock(png_hmem);
+                    if SetClipboardData(cf_png, Some(HANDLE(png_hmem.0))).is_err() {
+                        let _ = GlobalFree(Some(png_hmem));
                     }
+                } else {
+                    let _ = GlobalFree(Some(HGLOBAL(png_hmem.0)));
                 }
             }
         }
 
         let _ = CloseClipboard();
         ok
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    struct Folder(PathBuf);
+
+    impl Folder {
+        fn new(name: &str) -> Self {
+            crate::platform::windows::wic::ensure_com_initialized();
+            let root =
+                std::env::temp_dir().join(format!("imgview_shell_{name}_{}", std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            fs::create_dir_all(root.join("src")).unwrap();
+            fs::create_dir_all(root.join("dst")).unwrap();
+            Self(root)
+        }
+        fn write(&self, name: &str, content: &str) -> PathBuf {
+            fs::write(self.0.join(name), content).unwrap();
+            self.0.join(name)
+        }
+        fn read(&self, name: &str) -> Option<String> {
+            fs::read_to_string(self.0.join(name)).ok()
+        }
+        fn count(&self, dir: &str) -> usize {
+            fs::read_dir(self.0.join(dir)).unwrap().count()
+        }
+        /// The same folder, but Windows treats it as another drive.
+        fn as_network_path(&self, dir: &str) -> Option<PathBuf> {
+            let p = self.0.join(dir);
+            let s = p.to_str()?;
+            let unc = PathBuf::from(format!(r"\\localhost\{}${}", &s[..1], &s[2..]));
+            unc.is_dir().then_some(unc)
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn quiet_transfer(files: &[PathBuf], dest: &Path, copy: bool) -> Result<bool, String> {
+        transfer(HWND::default(), files, dest, copy, &mut |_, _| {})
+    }
+
+    #[test]
+    fn moving_and_copying_never_overwrites() {
+        let t = Folder::new("transfer");
+        let files: Vec<PathBuf> =
+            (0..40).map(|i| t.write(&format!("src/img ü{i}.jpg"), &format!("new{i}"))).collect();
+        for i in 0..3 {
+            t.write(&format!("dst/IMG Ü{i}.JPG"), "old");
+        }
+        let dst = t.0.join("dst");
+        assert_eq!(quiet_transfer(&files[..5], &dst, true), Ok(true));
+        assert_eq!((t.count("src"), t.count("dst")), (40, 8));
+        assert_eq!(quiet_transfer(&files, &dst, false), Ok(true));
+        assert_eq!((t.count("src"), t.count("dst")), (0, 48));
+        assert_eq!(t.read("dst/IMG Ü0.JPG").as_deref(), Some("old"));
+        assert_eq!(t.read("dst/img ü0 (1).jpg").as_deref(), Some("new0"));
+        assert_eq!(t.read("dst/img ü0 (2).jpg").as_deref(), Some("new0"));
+        assert!(quiet_transfer(&files[..1], &t.0.join("nowhere"), false).is_err());
+    }
+
+    #[test]
+    fn a_picture_moves_completely_or_not_at_all() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let t = Folder::new("groups");
+        let files =
+            ["p.cr3", "p.xmp", "q.jpg"].map(|n| t.write(&format!("src/{n}"), n));
+        let lock = fs::OpenOptions::new().read(true).share_mode(1).open(&files[0]).unwrap();
+        assert_ne!(quiet_transfer(&files, &t.0.join("dst"), false), Ok(true));
+        assert_eq!(t.read("src/p.xmp").as_deref(), Some("p.xmp"), "stays with its RAW");
+        assert_eq!(t.read("src/p.cr3").as_deref(), Some("p.cr3"));
+        drop(lock);
+        assert_eq!(quiet_transfer(&files[..2], &t.0.join("dst"), false), Ok(true));
+        assert_eq!(t.read("dst/p.xmp").as_deref(), Some("p.xmp"));
+
+        // `reunite_groups` must NEVER move back a destination file that we did not create.
+        let keep_src = t.write("src/stay.cr3", "stay");
+        let missing_src = t.0.join("src/gone.xmp");
+        let foreign_dst = t.write("dst/gone.xmp", "belongs to someone else");
+        let plan = vec![vec![
+            (keep_src, t.0.join("dst/stay.cr3")),
+            (missing_src.clone(), foreign_dst.clone()),
+        ]];
+        reunite_groups(&plan, &HashMap::new());
+        assert_eq!(t.read("dst/gone.xmp").as_deref(), Some("belongs to someone else"));
+        assert!(!missing_src.exists());
+    }
+
+    #[test]
+    fn moving_to_another_drive_checks_the_copies() {
+        let t = Folder::new("drives");
+        let Some(dst) = t.as_network_path("dst") else {
+            return;
+        };
+        assert!(!on_same_volume(&t.0.join("src"), &dst));
+        assert!(on_same_volume(&t.0.join("src"), &t.0.join("dst")));
+        let files: Vec<PathBuf> =
+            (0..5).map(|i| t.write(&format!("src/{i}.jpg"), &"x".repeat(i * 700_000))).collect();
+        let mut p = fs::metadata(&files[1]).unwrap().permissions();
+        p.set_readonly(true);
+        fs::set_permissions(&files[1], p).unwrap();
+        assert_eq!(quiet_transfer(&files, &dst, false), Ok(true));
+        assert_eq!((t.count("src"), t.count("dst")), (0, 5));
+        let moved = fs::metadata(dst.join("1.jpg")).unwrap();
+        assert!(moved.permissions().readonly() && moved.len() == 700_000);
+        let mut p = moved.permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        p.set_readonly(false);
+        fs::set_permissions(dst.join("1.jpg"), p).unwrap();
+
+        // Damaged, shortened or missing copies keep the original.
+        let source = t.write("src/a.jpg", "good");
+        for bad in [Some("goof"), Some("goo"), None] {
+            match bad {
+                Some(content) => drop(t.write("dst/a.jpg", content)),
+                None => fs::remove_file(dst.join("a.jpg")).unwrap(),
+            }
+            assert!(remove_copied_originals(&[(source.clone(), dst.join("a.jpg"))]).is_err());
+            assert_eq!(t.read("src/a.jpg").as_deref(), Some("good"));
+        }
+    }
+
+    /// Never really deletes: the guard stops the operation right before.
+    #[test]
+    fn recycling_refuses_drives_without_recycle_bin() {
+        let t = Folder::new("recycle");
+        let file = t.write("src/a.jpg", "a");
+        let refused = Rc::new(Cell::new(false));
+        let _ = delete_guarded(HWND::default(), &[file], &refused, true);
+        assert!(!refused.get() && t.count("src") == 1);
+        if let Some(net) = t.as_network_path("src") {
+            let _ = delete_guarded(HWND::default(), &[net.join("a.jpg")], &refused, true);
+            assert!(refused.get() && t.count("src") == 1);
+        }
+    }
+
+    #[test]
+    fn shell_paths_lose_the_verbatim_prefix() {
+        assert_eq!(shell_path(Path::new(r"\\?\C:\a\b.jpg")), r"C:\a\b.jpg");
+        assert_eq!(shell_path(Path::new(r"\\?\UNC\nas\p\b.jpg")), r"\\nas\p\b.jpg");
+        assert_eq!(shell_path(Path::new("C:/a/b.jpg")), r"C:\a\b.jpg");
     }
 }

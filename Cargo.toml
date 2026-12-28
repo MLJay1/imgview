@@ -42,6 +42,7 @@ zune-core = "0.5"
 zune-jpeg = "0.5"
 
 [target.'cfg(windows)'.dependencies]
+windows-core = "0.60"
 windows-numerics = "0.1"
 
 [target.'cfg(windows)'.dependencies.windows]
@@ -59,6 +60,7 @@ features = [
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Imaging",
     "Win32_Security",
+    "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
@@ -68,6 +70,7 @@ features = [
     "Win32_System_Memory",
     "Win32_System_Pipes",
     "Win32_System_Registry",
+    "Win32_System_Shutdown",
     "Win32_System_Threading",
     "Win32_System_Variant",
     "Win32_UI_Controls",
@@ -95,4 +98,5 @@ winit = "0.30"
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
-panic = "abort"
+# Not "abort": decoder panics on malformed files are caught (see `contain_decoder_panic`).
+panic = "unwind"

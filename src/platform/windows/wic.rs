@@ -204,8 +204,7 @@ pub fn decode_wic_thumbnail(
                     if let Some(stride) = cw.checked_mul(bpp)
                         && let Some(total) = (stride as usize).checked_mul(ch as usize)
                     {
-                        let mut raw = Vec::with_capacity(total);
-                        let dst_slice = std::slice::from_raw_parts_mut(raw.as_mut_ptr(), total);
+                        let mut raw = vec![0u8; total];
                         if transform
                             .CopyPixels(
                                 std::ptr::null(),
@@ -214,11 +213,11 @@ pub fn decode_wic_thumbnail(
                                 &dst_fmt,
                                 WICBitmapTransformRotate0,
                                 stride,
-                                dst_slice,
+                                &mut raw,
                             )
                             .is_ok()
                         {
-                            raw.set_len(total);
+                            let has_alpha = bpp == 4 && premultiply_bgra8_in_place(&mut raw);
                             let (tw, th, thumb_bgra) = if bpp == 4 {
                                 crate::core::thumbnails::build_oriented_thumbnail(
                                     cw,
@@ -254,7 +253,7 @@ pub fn decode_wic_thumbnail(
                                 width: tw,
                                 height: th,
                                 bgra: thumb_bgra,
-                                has_alpha: false,
+                                has_alpha,
                             });
                         }
                     }

@@ -2,7 +2,8 @@ use crate::core::canvas::ViewTransform;
 use crate::core::cr3::{next_jpeg_segment, read_tiff_u16, read_tiff_u32, tiff_byte_order};
 use crate::core::decode::{
     decode_for_thumbnail_fallback, downscale_bgra_box, downscale_rgb_to_bgra_box, is_cr3_extension,
-    is_jpeg_extension, is_raw_extension, DecodedImage,
+    has_fast_scrub_preview, is_jpeg_extension, is_raw_extension, try_decode_fast_scrub_preview,
+    DecodedImage,
 };
 use rawler::decoders::RawDecodeParams;
 use rawler::rawsource::RawSource;
@@ -265,6 +266,145 @@ fn skip_wic_for_thumbnail(path: &Path) -> bool {
         })
 }
 
+/// Strips symmetric solid-black letterbox/pillarbox bars that cameras bake into fixed 4:3
+/// (`160×120`) EXIF IFD1 / RAW `THMB` embedded thumbnails for 3:2, 16:9, or 1:1 photos.
+/// Uses `top.min(bottom)` / `left.min(right)` symmetry so legitimate dark skies or dark
+/// foregrounds on one side are never cropped, and never alters pure-black images.
+fn crop_embedded_letterbox_bars(w: u32, h: u32, bgra: Vec<u8>) -> (u32, u32, Vec<u8>) {
+    let sw = w as usize;
+    let sh = h as usize;
+    // Only the small fixed-format thumbnails get bars baked in; larger previews never do.
+    if w > 360 || h > 360 {
+        return (w, h, bgra);
+    }
+    if sw < 32 || sh < 32 || bgra.len() < sw.saturating_mul(sh).saturating_mul(4) {
+        return (w, h, bgra);
+    }
+
+    let row_stats = |y: usize| -> (u32, usize, u8) {
+        let base = y * sw * 4;
+        let mut sum = 0u64;
+        let mut non_black = 0usize;
+        let mut peak = 0u8;
+        for x in 0..sw {
+            let off = base + x * 4;
+            let v = bgra[off].max(bgra[off + 1]).max(bgra[off + 2]);
+            sum += u64::from(v);
+            if v > 22 {
+                non_black += 1;
+            }
+            if v > peak {
+                peak = v;
+            }
+        }
+        ((sum / sw as u64) as u32, non_black, peak)
+    };
+
+    let col_stats = |x: usize| -> (u32, usize, u8) {
+        let mut sum = 0u64;
+        let mut non_black = 0usize;
+        let mut peak = 0u8;
+        for y in 0..sh {
+            let off = (y * sw + x) * 4;
+            let v = bgra[off].max(bgra[off + 1]).max(bgra[off + 2]);
+            sum += u64::from(v);
+            if v > 22 {
+                non_black += 1;
+            }
+            if v > peak {
+                peak = v;
+            }
+        }
+        ((sum / sh as u64) as u32, non_black, peak)
+    };
+
+    let is_bar = |(mean, non_black, peak): (u32, usize, u8), len: usize| -> bool {
+        mean <= 10 && non_black * 20 <= len && peak <= 44
+    };
+
+    // 1. Check horizontal letterbox bars (top & bottom — standard 3:2 / 16:9 inside 160x120 4:3).
+    let max_y = (sh * 28) / 100;
+    let mut top = 0usize;
+    while top < max_y && is_bar(row_stats(top), sw) {
+        top += 1;
+    }
+    let mut bottom = 0usize;
+    while bottom < max_y && is_bar(row_stats(sh - 1 - bottom), sw) {
+        bottom += 1;
+    }
+    let mut sym_y = top.min(bottom);
+    if sym_y >= 4 {
+        // Trim up to 2 JPEG 8×8 DCT ringing transition rows right inside the black bar.
+        for _ in 0..2 {
+            if sym_y >= max_y || sym_y + 2 >= sh / 2 {
+                break;
+            }
+            let tb = row_stats(sym_y).0;
+            let ti = row_stats(sym_y + 1).0;
+            let bb = row_stats(sh - 1 - sym_y).0;
+            let bi = row_stats(sh - 2 - sym_y).0;
+            let top_fringe = tb <= 14 || (ti >= 12 && tb * 10 < ti * 7);
+            let bot_fringe = bb <= 14 || (bi >= 12 && bb * 10 < bi * 7);
+            if top_fringe && bot_fringe {
+                sym_y += 1;
+            } else {
+                break;
+            }
+        }
+        let new_h = sh - 2 * sym_y;
+        // Guard against cropping a pure-black lens-cap photo.
+        let has_content = (sym_y..sh - sym_y).step_by((new_h / 8).max(1)).any(|y| row_stats(y).2 > 16);
+        if has_content && new_h >= 24 {
+            let start = sym_y * sw * 4;
+            let end = (sh - sym_y) * sw * 4;
+            return (w, new_h as u32, bgra[start..end].to_vec());
+        }
+        return (w, h, bgra);
+    }
+
+    // 2. Check vertical pillarbox bars (left & right — e.g. 1:1 / 4:5 inside 160x120 4:3).
+    let max_x = (sw * 28) / 100;
+    let mut left = 0usize;
+    while left < max_x && is_bar(col_stats(left), sh) {
+        left += 1;
+    }
+    let mut right = 0usize;
+    while right < max_x && is_bar(col_stats(sw - 1 - right), sh) {
+        right += 1;
+    }
+    let mut sym_x = left.min(right);
+    if sym_x >= 4 {
+        for _ in 0..2 {
+            if sym_x >= max_x || sym_x + 2 >= sw / 2 {
+                break;
+            }
+            let lb = col_stats(sym_x).0;
+            let li = col_stats(sym_x + 1).0;
+            let rb = col_stats(sw - 1 - sym_x).0;
+            let ri = col_stats(sw - 2 - sym_x).0;
+            let left_fringe = lb <= 14 || (li >= 12 && lb * 10 < li * 7);
+            let right_fringe = rb <= 14 || (ri >= 12 && rb * 10 < ri * 7);
+            if left_fringe && right_fringe {
+                sym_x += 1;
+            } else {
+                break;
+            }
+        }
+        let new_w = sw - 2 * sym_x;
+        let has_content = (sym_x..sw - sym_x).step_by((new_w / 8).max(1)).any(|x| col_stats(x).2 > 16);
+        if has_content && new_w >= 24 {
+            let mut out = Vec::with_capacity(new_w * sh * 4);
+            for y in 0..sh {
+                let row_start = (y * sw + sym_x) * 4;
+                out.extend_from_slice(&bgra[row_start..row_start + new_w * 4]);
+            }
+            return (new_w as u32, h, out);
+        }
+    }
+
+    (w, h, bgra)
+}
+
 fn decode_embedded_jpeg_thumbnail(
     path: &Path,
     jpeg_slice: &[u8],
@@ -281,8 +421,9 @@ fn decode_embedded_jpeg_thumbnail(
         return None;
     }
     let bgra = decoder.decode().ok()?;
+    let (cw, ch, cropped) = crop_embedded_letterbox_bars(w, h, bgra);
     let (tw, th, thumb_bgra) =
-        build_oriented_thumbnail(w, h, &bgra, ViewTransform::from_exif(orient), max_dim);
+        build_oriented_thumbnail(cw, ch, &cropped, ViewTransform::from_exif(orient), max_dim);
     Some(DecodedThumbnail {
         path: path.to_path_buf(),
         width: tw,
@@ -365,25 +506,31 @@ pub fn decode_thumbnail_with_max_dim(path: &Path, max_dim: u32) -> Option<Decode
             .or_else(|| decoder.preview_image(&rawfile, &params).ok().flatten())
             .or_else(|| decoder.full_image(&rawfile, &params).ok().flatten());
         if let Some(dyn_img) = thumb_img {
-            let (tw, th, thumb_bgra) = if let Some(rgb) = dyn_img.as_rgb8() {
-                let (w, h) = rgb.dimensions();
-                build_oriented_thumbnail_rgb8(
-                    w,
-                    h,
-                    rgb.as_raw(),
-                    ViewTransform::from_exif(orient_u16),
-                    max_dim,
-                )
-            } else {
+            let (tw, th, thumb_bgra) = {
                 let rgb = dyn_img.to_rgb8();
                 let (w, h) = rgb.dimensions();
-                build_oriented_thumbnail_rgb8(
-                    w,
-                    h,
-                    rgb.as_raw(),
-                    ViewTransform::from_exif(orient_u16),
-                    max_dim,
-                )
+                if w <= 360 && h <= 360 {
+                    let mut bgra = Vec::with_capacity((w as usize) * (h as usize) * 4);
+                    for px in rgb.as_raw().chunks_exact(3) {
+                        bgra.extend_from_slice(&[px[2], px[1], px[0], 255]);
+                    }
+                    let (cw, ch, cropped) = crop_embedded_letterbox_bars(w, h, bgra);
+                    build_oriented_thumbnail(
+                        cw,
+                        ch,
+                        &cropped,
+                        ViewTransform::from_exif(orient_u16),
+                        max_dim,
+                    )
+                } else {
+                    build_oriented_thumbnail_rgb8(
+                        w,
+                        h,
+                        rgb.as_raw(),
+                        ViewTransform::from_exif(orient_u16),
+                        max_dim,
+                    )
+                }
             };
             return Some(DecodedThumbnail {
                 path: path.to_path_buf(),
@@ -413,6 +560,32 @@ pub fn decode_thumbnail_with_max_dim(path: &Path, max_dim: u32) -> Option<Decode
     })
 }
 
+/// Sharper thumbnails for the large cards of the folder overview: uses WIC 1/8 DCT scaling for
+/// JPEGs on Windows (single open, zero full-res decode) and the ~1600 px embedded preview cameras
+/// store in RAW files, because the usual 160x120 EXIF thumbnail looks blurry at larger sizes.
+pub fn decode_overview_thumbnail(path: &Path, max_dim: u32) -> Option<DecodedThumbnail> {
+    #[cfg(windows)]
+    if max_dim > 160
+        && is_jpeg_extension(path)
+        && let Some(thumb) =
+            crate::platform::windows::wic::decode_wic_thumbnail(path, max_dim, None)
+    {
+        return Some(thumb);
+    }
+    if max_dim > 160 && has_fast_scrub_preview(path) {
+        let preview = try_decode_fast_scrub_preview(path);
+        if let Some(img) = &preview
+            && img.meta.texture_width.max(img.meta.texture_height) >= max_dim
+        {
+            return Some(thumbnail_from_decoded(path, img, max_dim));
+        }
+        if let Some(img) = &preview {
+            return Some(thumbnail_from_decoded(path, img, max_dim));
+        }
+    }
+    decode_thumbnail_with_max_dim(path, max_dim)
+}
+
 #[allow(dead_code)]
 pub fn decode_thumbnail(path: &Path) -> Option<DecodedThumbnail> {
     decode_thumbnail_with_max_dim(path, THUMB_MAX_DIM)
@@ -422,13 +595,14 @@ struct ThumbQueueInner {
     queue: VecDeque<(PathBuf, u64)>,
     queued_set: HashSet<PathBuf>,
     in_flight: HashSet<PathBuf>,
+    queue_dim: u32,
     shutdown: bool,
 }
 
 /// Bounded multi-threaded low-priority thumbnail worker pool with coalesced batch UI wakeup.
 pub struct ThumbnailScheduler {
     inner: Arc<(Mutex<ThumbQueueInner>, Condvar)>,
-    ready_batch: Arc<Mutex<Vec<DecodedThumbnail>>>,
+    ready_batch: Arc<Mutex<Vec<(DecodedThumbnail, u32)>>>,
     notify_pending: Arc<AtomicBool>,
     max_dim: Arc<AtomicU32>,
     generation: Arc<AtomicU64>,
@@ -440,18 +614,34 @@ impl ThumbnailScheduler {
     where
         F: Fn() + Send + Sync + 'static,
     {
+        Self::with_decoder(
+            initial_max_dim.clamp(64, 256),
+            decode_thumbnail_with_max_dim,
+            on_notify,
+        )
+    }
+
+    pub fn with_decoder<F>(
+        initial_max_dim: u32,
+        decode: fn(&Path, u32) -> Option<DecodedThumbnail>,
+        on_notify: F,
+    ) -> Self
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
         let inner = Arc::new((
             Mutex::new(ThumbQueueInner {
                 queue: VecDeque::new(),
                 queued_set: HashSet::new(),
                 in_flight: HashSet::new(),
+                queue_dim: initial_max_dim,
                 shutdown: false,
             }),
             Condvar::new(),
         ));
         let ready_batch = Arc::new(Mutex::new(Vec::new()));
         let notify_pending = Arc::new(AtomicBool::new(false));
-        let max_dim = Arc::new(AtomicU32::new(initial_max_dim.clamp(64, 256)));
+        let max_dim = Arc::new(AtomicU32::new(initial_max_dim));
         let generation = Arc::new(AtomicU64::new(0));
         let alive = Arc::new(AtomicBool::new(true));
         let notify_cb = Arc::new(on_notify);
@@ -510,7 +700,9 @@ impl ThumbnailScheduler {
                             return;
                         }
                         let cur_dim = dim_bg.load(Ordering::Acquire);
-                        let thumb_opt = decode_thumbnail_with_max_dim(&item, cur_dim);
+                        let thumb_opt = crate::core::decode::contain_decoder_panic(None, || {
+                            decode(&item, cur_dim)
+                        });
                         {
                             let (lock, _) = &*inner_bg;
                             lock.lock().unwrap().in_flight.remove(&item);
@@ -520,7 +712,7 @@ impl ThumbnailScheduler {
                         {
                             {
                                 let mut batch = batch_bg.lock().unwrap();
-                                batch.push(thumb);
+                                batch.push((thumb, cur_dim));
                             }
                             if pending_bg
                                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -545,7 +737,7 @@ impl ThumbnailScheduler {
     }
 
     pub fn set_max_dim(&self, max_dim: u32) {
-        self.max_dim.store(max_dim.clamp(64, 256), Ordering::Release);
+        self.max_dim.store(max_dim.clamp(64, 512), Ordering::Release);
     }
 
     pub fn max_dim(&self) -> u32 {
@@ -554,6 +746,11 @@ impl ThumbnailScheduler {
 
     /// Drains all completed thumbnails accumulated since the last UI wakeup.
     pub fn drain_ready(&self) -> Vec<DecodedThumbnail> {
+        self.drain_ready_with_dim().into_iter().map(|(t, _)| t).collect()
+    }
+
+    /// Drains all completed thumbnails together with the `max_dim` they were decoded at.
+    pub fn drain_ready_with_dim(&self) -> Vec<(DecodedThumbnail, u32)> {
         // Clear pending BEFORE locking & draining so any concurrent push re-arms notification cleanly.
         self.notify_pending.store(false, Ordering::Release);
         let mut guard = self.ready_batch.lock().unwrap();
@@ -562,9 +759,23 @@ impl ThumbnailScheduler {
 
     /// Replaces the pending thumbnail batch with the prioritized gallery slice.
     pub fn request_visible(&self, paths: Vec<PathBuf>) {
-        let next_gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let cur_dim = self.max_dim.load(Ordering::Acquire);
         let (lock, cv) = &*self.inner;
         let mut guard = lock.lock().unwrap();
+        // Avoid bumping generation and thrashing the queue when an identical batch is re-requested.
+        if guard.queue_dim == cur_dim {
+            let mut incoming = paths.iter().filter(|p| !guard.in_flight.contains(*p));
+            let same = guard
+                .queue
+                .iter()
+                .all(|(q, _)| incoming.next() == Some(q))
+                && incoming.next().is_none();
+            if same {
+                return;
+            }
+        }
+        let next_gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        guard.queue_dim = cur_dim;
         guard.queue.clear();
         guard.queued_set.clear();
         for p in paths {
@@ -657,6 +868,69 @@ mod tests {
         // 80x60 rotated 90° CW -> 60x80!
         assert_eq!((extracted.width, extracted.height), (60, 80));
         assert!(extracted.bgra[1] > 180, "expected green channel high");
+    }
+
+    #[test]
+    fn overview_thumbnails_are_as_sharp_as_the_card_needs() {
+        let dir = std::env::temp_dir().join(format!("imgview_ovthumb_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.jpg");
+        image::RgbImage::new(1600, 1000).save(&path).unwrap();
+        for dim in [128, 256, 512] {
+            let t = decode_overview_thumbnail(&path, dim).unwrap();
+            assert_eq!(t.width.max(t.height), dim);
+            assert_eq!(t.bgra.len(), (t.width * t.height * 4) as usize);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strips_camera_letterbox_bars_without_cropping_dark_skies() {
+        // 1. 160x120 (4:3) embedded thumbnail with 7px black bars top/bottom (3:2 photo inside)
+        //    plus a dark sky (luma ~6) in rows 7..16 on the top only.
+        let (w, h) = (160u32, 120u32);
+        let mut bgra = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let off = ((y * w + x) * 4) as usize;
+                let (r, g, b) = if y < 7 || y >= 113 {
+                    (0, 0, 0) // baked-in camera letterbox bar
+                } else if y < 18 {
+                    (4, 5, 6) // dark night sky at top of photo
+                } else {
+                    (180, 140, 80) // lit subject + bottom trees
+                };
+                bgra[off] = b;
+                bgra[off + 1] = g;
+                bgra[off + 2] = r;
+                bgra[off + 3] = 255;
+            }
+        }
+        let (cw, ch, cropped) = crop_embedded_letterbox_bars(w, h, bgra);
+        assert_eq!((cw, ch), (160, 106), "should crop symmetric 7px bars while preserving dark sky");
+        // Bottom row of cropped image should be lit trees, not black!
+        let bot_off = ((ch - 1) * cw * 4) as usize;
+        assert!(cropped[bot_off + 2] > 150);
+
+        // 2. Genuine 4:3 night photo (dark sky at top only, NO bar at bottom) must NOT be cropped!
+        let mut night = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let off = ((y * w + x) * 4) as usize;
+                let val = if y < 25 { 2 } else { 140 };
+                night[off] = val;
+                night[off + 1] = val;
+                night[off + 2] = val;
+                night[off + 3] = 255;
+            }
+        }
+        let (nw, nh, _) = crop_embedded_letterbox_bars(w, h, night);
+        assert_eq!((nw, nh), (160, 120));
+
+        // 3. Pure-black lens-cap photo must NOT be cropped!
+        let black = vec![0u8; (w * h * 4) as usize];
+        let (bw, bh, _) = crop_embedded_letterbox_bars(w, h, black);
+        assert_eq!((bw, bh), (160, 120));
     }
 
     #[test]
