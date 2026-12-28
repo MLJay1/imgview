@@ -55,6 +55,69 @@ impl TitlebarField {
     }
 }
 
+/// Customizable buttons in the top toolbar (`Menu` is always kept visible so Settings stay reachable).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ToolbarItem {
+    Prev,
+    Next,
+    RotateCcw,
+    RotateCw,
+    FlipH,
+    FlipV,
+    Fit,
+    Zoom100,
+    Checkerboard,
+    RawDemosaic,
+    Gallery,
+    Filter,
+    Sort,
+    Overview,
+    Reveal,
+    OpenFile,
+}
+
+impl ToolbarItem {
+    pub const ALL: [Self; 16] = [
+        Self::Prev,
+        Self::Next,
+        Self::RotateCcw,
+        Self::RotateCw,
+        Self::FlipH,
+        Self::FlipV,
+        Self::Fit,
+        Self::Zoom100,
+        Self::Checkerboard,
+        Self::RawDemosaic,
+        Self::Gallery,
+        Self::Filter,
+        Self::Sort,
+        Self::Overview,
+        Self::Reveal,
+        Self::OpenFile,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Prev => "Previous Image",
+            Self::Next => "Next Image",
+            Self::RotateCcw => "Rotate Left 90°",
+            Self::RotateCw => "Rotate Right 90°",
+            Self::FlipH => "Flip Horizontal",
+            Self::FlipV => "Flip Vertical",
+            Self::Fit => "Fit to Window",
+            Self::Zoom100 => "Actual Size (100%)",
+            Self::Checkerboard => "Checkerboard",
+            Self::RawDemosaic => "RAW Demosaic",
+            Self::Gallery => "Gallery Strip",
+            Self::Filter => "Filter Gallery",
+            Self::Sort => "Sort Gallery",
+            Self::Overview => "Folder Overview",
+            Self::Reveal => "Reveal in File Manager",
+            Self::OpenFile => "Open File",
+        }
+    }
+}
+
 /// All bindable user actions in imgview.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Action {
@@ -425,6 +488,7 @@ pub struct AppConfig {
     pub gallery_visible: bool,
     pub gallery_overflow: bool,
     pub toolbar_visible: bool,
+    pub hidden_toolbar_items: Vec<ToolbarItem>,
     pub checkerboard_transparency: bool,
     pub gallery_accepted_border: bool,
     pub gallery_rejected_dim: bool,
@@ -468,6 +532,7 @@ impl Default for AppConfig {
             gallery_visible: true,
             gallery_overflow: true,
             toolbar_visible: true,
+            hidden_toolbar_items: Vec::new(),
             checkerboard_transparency: true,
             gallery_accepted_border: true,
             gallery_rejected_dim: true,
@@ -600,6 +665,18 @@ impl AppConfig {
         self.keybinds = default_keybinds();
     }
 
+    pub fn is_toolbar_item_visible(&self, item: ToolbarItem) -> bool {
+        !self.hidden_toolbar_items.contains(&item)
+    }
+
+    pub fn toggle_toolbar_item(&mut self, item: ToolbarItem) {
+        if let Some(pos) = self.hidden_toolbar_items.iter().position(|&x| x == item) {
+            self.hidden_toolbar_items.remove(pos);
+        } else {
+            self.hidden_toolbar_items.push(item);
+        }
+    }
+
     /// Ensures `titlebar_field_order` contains every field exactly once (migrating older configs
     /// seamlessly) and keeps `titlebar_fields` ordered to match `titlebar_field_order`.
     pub fn normalize_titlebar_order(&mut self) {
@@ -722,6 +799,13 @@ impl AppConfig {
         if self.rustyfiles_path.is_empty() {
             self.rustyfiles_path = default_rustyfiles_path();
         }
+        let mut dedup_hidden = Vec::with_capacity(self.hidden_toolbar_items.len());
+        for &item in &self.hidden_toolbar_items {
+            if !dedup_hidden.contains(&item) {
+                dedup_hidden.push(item);
+            }
+        }
+        self.hidden_toolbar_items = dedup_hidden;
         self.normalize_titlebar_order();
     }
 
@@ -760,6 +844,12 @@ impl AppConfig {
         let mut cfg: Self =
             serde_json::from_value(merged).map_err(|e| format!("Invalid config: {e}"))?;
 
+        if let Some(arr) = map.get("hidden_toolbar_items").and_then(|v| v.as_array()) {
+            cfg.hidden_toolbar_items = arr
+                .iter()
+                .filter_map(|v| serde_json::from_value::<ToolbarItem>(v.clone()).ok())
+                .collect();
+        }
         if let Some(arr) = map.get("titlebar_fields").and_then(|v| v.as_array()) {
             cfg.titlebar_fields = arr
                 .iter()
@@ -1065,5 +1155,35 @@ mod tests {
         .unwrap();
         assert!(!fallback.trackpad_pan);
         assert_eq!(fallback.trackpad_zoom_modifier, TrackpadZoomModifier::Ctrl);
+    }
+
+    #[test]
+    fn hidden_toolbar_items_toggle_round_trip_and_resilient_parse() {
+        let mut cfg = AppConfig::default();
+        assert!(cfg.is_toolbar_item_visible(ToolbarItem::FlipH));
+        cfg.toggle_toolbar_item(ToolbarItem::FlipH);
+        cfg.toggle_toolbar_item(ToolbarItem::Reveal);
+        assert!(!cfg.is_toolbar_item_visible(ToolbarItem::FlipH));
+        assert!(!cfg.is_toolbar_item_visible(ToolbarItem::Reveal));
+
+        let json = serde_json::to_string_pretty(&cfg).unwrap();
+        let parsed = AppConfig::parse_resilient(&json).unwrap();
+        assert_eq!(parsed.hidden_toolbar_items, vec![ToolbarItem::FlipH, ToolbarItem::Reveal]);
+
+        // Toggle back restores visibility.
+        let mut toggled = parsed;
+        toggled.toggle_toolbar_item(ToolbarItem::FlipH);
+        assert!(toggled.is_toolbar_item_visible(ToolbarItem::FlipH));
+        assert!(!toggled.is_toolbar_item_visible(ToolbarItem::Reveal));
+
+        // Unknown future/removed toolbar items are ignored without losing valid ones.
+        let resilient = AppConfig::parse_resilient(
+            r#"{"hidden_toolbar_items": ["FlipV", "FutureRemovedButton", "FlipV", "OpenFile"]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            resilient.hidden_toolbar_items,
+            vec![ToolbarItem::FlipV, ToolbarItem::OpenFile]
+        );
     }
 }

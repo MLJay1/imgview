@@ -1,7 +1,7 @@
 use crate::core::canvas::ViewTransform;
 use crate::core::config::{
     AccentColor, Action, AppConfig, CanvasBackground, DoubleClickAction, FileManagerPreference,
-    SortKey, SortOrder, TitlebarField, TrackpadZoomModifier, WheelBehavior,
+    SortKey, SortOrder, TitlebarField, ToolbarItem, TrackpadZoomModifier, WheelBehavior,
 };
 use crate::core::decode::ImageMeta;
 use crate::core::folder::FilterOption;
@@ -458,6 +458,30 @@ pub enum ToolbarIcon {
     Menu,
 }
 
+impl ToolbarIcon {
+    pub fn as_item(self) -> Option<ToolbarItem> {
+        match self {
+            Self::Prev => Some(ToolbarItem::Prev),
+            Self::Next => Some(ToolbarItem::Next),
+            Self::RotateCcw => Some(ToolbarItem::RotateCcw),
+            Self::RotateCw => Some(ToolbarItem::RotateCw),
+            Self::FlipH => Some(ToolbarItem::FlipH),
+            Self::FlipV => Some(ToolbarItem::FlipV),
+            Self::Fit => Some(ToolbarItem::Fit),
+            Self::Zoom100 => Some(ToolbarItem::Zoom100),
+            Self::Checkerboard => Some(ToolbarItem::Checkerboard),
+            Self::RawDemosaic => Some(ToolbarItem::RawDemosaic),
+            Self::Gallery => Some(ToolbarItem::Gallery),
+            Self::Filter => Some(ToolbarItem::Filter),
+            Self::Sort => Some(ToolbarItem::Sort),
+            Self::Overview => Some(ToolbarItem::Overview),
+            Self::Reveal => Some(ToolbarItem::Reveal),
+            Self::OpenFile => Some(ToolbarItem::OpenFile),
+            Self::Menu => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct ToolbarButton {
     pub icon: ToolbarIcon,
@@ -489,32 +513,37 @@ pub fn compute_toolbar_layout(
     gallery_active: bool,
     filter_active: bool,
     sort_active: bool,
+    hidden: &[ToolbarItem],
 ) -> ToolbarLayout {
-    layout_toolbar_groups(client_w_dip, &[
+    layout_toolbar_groups(
+        client_w_dip,
         &[
-            (ToolbarIcon::Prev, false, can_prev),
-            (ToolbarIcon::Next, false, can_next),
+            &[
+                (ToolbarIcon::Prev, false, can_prev),
+                (ToolbarIcon::Next, false, can_next),
+            ],
+            &[
+                (ToolbarIcon::RotateCcw, false, true),
+                (ToolbarIcon::RotateCw, false, true),
+                (ToolbarIcon::FlipH, false, true),
+                (ToolbarIcon::FlipV, false, true),
+            ],
+            &[
+                (ToolbarIcon::Fit, fit_active, true),
+                (ToolbarIcon::Zoom100, zoom_100_active, true),
+                (ToolbarIcon::Checkerboard, checker_active, true),
+            ],
+            &[
+                (ToolbarIcon::RawDemosaic, raw_demosaic_active, is_raw),
+                (ToolbarIcon::Gallery, gallery_active, true),
+                (ToolbarIcon::Filter, filter_active, true),
+                (ToolbarIcon::Sort, sort_active, true),
+                (ToolbarIcon::Overview, false, true),
+                (ToolbarIcon::Reveal, false, true),
+            ],
         ],
-        &[
-            (ToolbarIcon::RotateCcw, false, true),
-            (ToolbarIcon::RotateCw, false, true),
-            (ToolbarIcon::FlipH, false, true),
-            (ToolbarIcon::FlipV, false, true),
-        ],
-        &[
-            (ToolbarIcon::Fit, fit_active, true),
-            (ToolbarIcon::Zoom100, zoom_100_active, true),
-            (ToolbarIcon::Checkerboard, checker_active, true),
-        ],
-        &[
-            (ToolbarIcon::RawDemosaic, raw_demosaic_active, is_raw),
-            (ToolbarIcon::Gallery, gallery_active, true),
-            (ToolbarIcon::Filter, filter_active, true),
-            (ToolbarIcon::Sort, sort_active, true),
-            (ToolbarIcon::Overview, false, true),
-            (ToolbarIcon::Reveal, false, true),
-        ],
-    ])
+        hidden,
+    )
 }
 
 /// Toolbar while the folder overview is open: only what applies to the grid.
@@ -522,42 +551,69 @@ pub fn compute_overview_toolbar_layout(
     client_w_dip: f32,
     filter_active: bool,
     sort_active: bool,
+    hidden: &[ToolbarItem],
 ) -> ToolbarLayout {
-    layout_toolbar_groups(client_w_dip, &[&[
-        (ToolbarIcon::Overview, true, true),
-        (ToolbarIcon::Filter, filter_active, true),
-        (ToolbarIcon::Sort, sort_active, true),
-    ]])
+    layout_toolbar_groups(
+        client_w_dip,
+        &[&[
+            (ToolbarIcon::Overview, true, true),
+            (ToolbarIcon::Filter, filter_active, true),
+            (ToolbarIcon::Sort, sort_active, true),
+        ]],
+        hidden,
+    )
 }
 
-fn layout_toolbar_groups(client_w_dip: f32, all_groups: &[&[ToolbarSpec]]) -> ToolbarLayout {
+fn layout_toolbar_groups(
+    client_w_dip: f32,
+    all_groups: &[&[ToolbarSpec]],
+    hidden: &[ToolbarItem],
+) -> ToolbarLayout {
     const BTN_W: f32 = 32.0;
     const BTN_H: f32 = 28.0;
     const GAP: f32 = 4.0;
     const SEP_GAP: f32 = 12.0;
     let y = (TOOLBAR_HEIGHT_DIP - BTN_H) * 0.5;
 
-    let mut groups = all_groups.to_vec();
-    let width_of = |groups: &[&[ToolbarSpec]]| {
-        let buttons: usize = groups.iter().map(|g| g.len()).sum();
+    let mut groups: Vec<Vec<ToolbarSpec>> = all_groups
+        .iter()
+        .map(|g| {
+            g.iter()
+                .copied()
+                .filter(|(icon, _, _)| icon.as_item().is_none_or(|it| !hidden.contains(&it)))
+                .collect::<Vec<_>>()
+        })
+        .filter(|g| !g.is_empty())
+        .collect();
+
+    let width_of = |groups: &[Vec<ToolbarSpec>]| {
+        if groups.is_empty() {
+            return 0.0;
+        }
+        let buttons: usize = groups.iter().map(Vec::len).sum();
         (buttons as f32) * BTN_W
             + ((buttons.saturating_sub(groups.len())) as f32) * GAP
             + ((groups.len().saturating_sub(1)) as f32) * SEP_GAP
     };
-    let right_reserved = BTN_W * 2.0 + GAP + 20.0;
+    let show_open = !hidden.contains(&ToolbarItem::OpenFile);
+    let right_reserved = if show_open {
+        BTN_W * 2.0 + GAP + 20.0
+    } else {
+        BTN_W + 20.0
+    };
     // In narrow windows, drop rotate/flip and then zoom (both also in the menu and on keys)
     // rather than let the buttons cover Open and Menu on the right.
     while groups.len() > 2 && width_of(&groups) + 10.0 > client_w_dip - right_reserved {
         groups.remove(1);
     }
-    // Still too narrow: Reveal and Overview, last in their group, are in the menu and on a key.
+    // Still too narrow: trim tail items in the last group (all available in the menu and on keys).
     while width_of(&groups) + 10.0 > client_w_dip - right_reserved
         && let Some(last) = groups.last_mut()
         && last.len() > 4
     {
-        *last = &last[..last.len() - 1];
+        last.pop();
     }
-    let total_buttons: usize = groups.iter().map(|g| g.len()).sum();
+    let total_buttons: usize = groups.iter().map(Vec::len).sum();
     let total_w = width_of(&groups);
     let mut x = ((client_w_dip - total_w) * 0.5)
         .min(client_w_dip - right_reserved - total_w)
@@ -585,15 +641,17 @@ fn layout_toolbar_groups(client_w_dip: f32, all_groups: &[&[ToolbarSpec]]) -> To
         }
     }
 
-    // Right-aligned Open File + Hamburger Menu buttons
+    // Right-aligned Open File (optional) + Hamburger Menu (always visible)
     let menu_x = (client_w_dip - 10.0 - BTN_W).max(0.0);
-    let open_x = (menu_x - GAP - BTN_W).max(0.0);
-    buttons.push(ToolbarButton {
-        icon: ToolbarIcon::OpenFile,
-        rect: DipRect::new(open_x, y, BTN_W, BTN_H),
-        active: false,
-        enabled: true,
-    });
+    if show_open {
+        let open_x = (menu_x - GAP - BTN_W).max(0.0);
+        buttons.push(ToolbarButton {
+            icon: ToolbarIcon::OpenFile,
+            rect: DipRect::new(open_x, y, BTN_W, BTN_H),
+            active: false,
+            enabled: true,
+        });
+    }
     buttons.push(ToolbarButton {
         icon: ToolbarIcon::Menu,
         rect: DipRect::new(menu_x, y, BTN_W, BTN_H),
@@ -1010,6 +1068,10 @@ pub fn settings_tooltip(hit: &SettingsHit) -> Option<&'static str> {
         SettingsHit::SetAccentColor(_) => {
             Some("Change the highlight accent color used for buttons and selections")
         }
+        SettingsHit::ToggleToolbarItem(_) => {
+            Some("Show or hide this button in the top toolbar")
+        }
+        SettingsHit::ResetToolbarItems => Some("Show all buttons in the top toolbar"),
         SettingsHit::ToggleSidecars => Some("Write .xmp sidecars for RAW and unsupported formats"),
         SettingsHit::TogglePreserveMtime => {
             Some("Keep original Date Modified when rating or flagging")
@@ -1187,6 +1249,8 @@ pub enum SettingsHit {
     ToggleShowToasts,
     SetCanvasBackground(CanvasBackground),
     SetAccentColor(AccentColor),
+    ToggleToolbarItem(ToolbarItem),
+    ResetToolbarItems,
     ToggleSidecars,
     TogglePreserveMtime,
     ToggleAutoAdvance,
@@ -1232,6 +1296,7 @@ pub struct SettingsLayout {
     pub tab_rects: [(SettingsTab, DipRect); 5],
     pub content_clip: DipRect,
     pub titlebar_list_top_dip: f32,
+    pub toolbar_section_y: f32,
     pub hits: Vec<SettingsHitBox>,
     pub max_scroll: f32,
 }
@@ -1276,6 +1341,7 @@ pub fn compute_settings_layout(
     let mut y = content_clip.top + 6.0 - settings.scroll_y_dip;
     let content_start_y = y;
     let mut titlebar_list_top_dip = y;
+    let mut toolbar_section_y = y;
 
     match settings.tab {
         SettingsTab::General => {
@@ -1413,7 +1479,32 @@ pub fn compute_settings_layout(
                     hit: SettingsHit::SetAccentColor(acc),
                 });
             }
-            y += 52.0;
+            y += 60.0;
+            toolbar_section_y = y;
+            hits.push(SettingsHitBox {
+                rect: DipRect::new(inner_x + inner_w - 86.0, y - 3.0, 86.0, 22.0),
+                hit: SettingsHit::ResetToolbarItems,
+            });
+            y += 24.0;
+            let col_gap = 8.0;
+            let col_w = (inner_w - col_gap) * 0.5;
+            let row_h = 28.0;
+            let row_gap = 6.0;
+            for (idx, item) in ToolbarItem::ALL.into_iter().enumerate() {
+                let col = (idx % 2) as f32;
+                let row = (idx / 2) as f32;
+                hits.push(SettingsHitBox {
+                    rect: DipRect::new(
+                        inner_x + col * (col_w + col_gap),
+                        y + row * (row_h + row_gap),
+                        col_w,
+                        row_h,
+                    ),
+                    hit: SettingsHit::ToggleToolbarItem(item),
+                });
+            }
+            let rows = ToolbarItem::ALL.len().div_ceil(2) as f32;
+            y += rows * (row_h + row_gap) + 4.0;
         }
         SettingsTab::Titlebar => {
             let sep_w = 104.0;
@@ -1480,6 +1571,7 @@ pub fn compute_settings_layout(
         tab_rects,
         content_clip,
         titlebar_list_top_dip,
+        toolbar_section_y,
         hits,
         max_scroll,
     }
@@ -2086,7 +2178,7 @@ mod tests {
     #[test]
     fn sort_menu_picks_key_and_direction() {
         let toolbar = compute_toolbar_layout(
-            1280.0, true, true, true, false, true, true, false, true, false, true,
+            1280.0, true, true, true, false, true, true, false, true, false, true, &[],
         );
         let button = toolbar.buttons.iter().find(|b| b.icon == ToolbarIcon::Sort).unwrap();
         let menu = compute_sort_menu_layout(&toolbar, 1280.0, 800.0, true);
@@ -2113,7 +2205,7 @@ mod tests {
     #[test]
     fn toolbar_buttons_do_not_overlap_in_the_smallest_window() {
         let toolbar = compute_toolbar_layout(
-            320.0, true, true, true, false, true, true, false, true, false, false,
+            320.0, true, true, true, false, true, true, false, true, false, false, &[],
         );
         for pair in toolbar.buttons.windows(2) {
             assert!(pair[0].rect.right <= pair[1].rect.left + 0.01);
@@ -2123,7 +2215,7 @@ mod tests {
 
     #[test]
     fn overview_toolbar_keeps_its_controls_in_the_smallest_window() {
-        let layout = compute_overview_toolbar_layout(320.0, true, false);
+        let layout = compute_overview_toolbar_layout(320.0, true, false, &[]);
         for icon in [ToolbarIcon::Overview, ToolbarIcon::Filter, ToolbarIcon::Sort, ToolbarIcon::Menu] {
             assert!(layout.buttons.iter().any(|b| b.icon == icon), "{icon:?} missing");
         }
@@ -2136,9 +2228,40 @@ mod tests {
     }
 
     #[test]
+    fn hiding_toolbar_items_drops_buttons_and_empty_separators_while_keeping_menu() {
+        // Hide the entire rotate/flip group and OpenFile.
+        let hidden = [
+            ToolbarItem::RotateCcw,
+            ToolbarItem::RotateCw,
+            ToolbarItem::FlipH,
+            ToolbarItem::FlipV,
+            ToolbarItem::OpenFile,
+        ];
+        let layout = compute_toolbar_layout(
+            1280.0, true, true, true, false, true, true, false, true, false, false, &hidden,
+        );
+        assert_eq!(layout.buttons.len(), 17 - 5);
+        assert_eq!(layout.separators_x.len(), 2);
+        assert!(!layout.buttons.iter().any(|b| b.icon == ToolbarIcon::OpenFile));
+        assert!(layout.buttons.iter().any(|b| b.icon == ToolbarIcon::Menu));
+        for pair in layout.buttons.windows(2) {
+            assert!(pair[0].rect.right <= pair[1].rect.left + 0.01);
+        }
+
+        // Hiding every customizable button still keeps the Menu button reachable.
+        let all_hidden = compute_toolbar_layout(
+            1280.0, true, true, true, false, true, true, false, true, false, false, &ToolbarItem::ALL,
+        );
+        assert_eq!(all_hidden.buttons.len(), 1);
+        assert_eq!(all_hidden.buttons[0].icon, ToolbarIcon::Menu);
+        assert!(all_hidden.separators_x.is_empty());
+    }
+
+    #[test]
     fn toolbar_layout_keeps_buttons_in_bounds_and_non_overlapping() {
-        let layout =
-            compute_toolbar_layout(1280.0, true, true, true, false, true, true, false, true, false, false);
+        let layout = compute_toolbar_layout(
+            1280.0, true, true, true, false, true, true, false, true, false, false, &[],
+        );
         assert_eq!(layout.buttons.len(), 17);
         for pair in layout.buttons.windows(2) {
             assert!(
@@ -2266,6 +2389,15 @@ mod tests {
                 .iter()
                 .any(|hb| hb.hit == SettingsHit::SetAccentColor(AccentColor::Emerald))
         );
+        assert!(layout.hits.iter().any(|hb| hb.hit == SettingsHit::ResetToolbarItems));
+        for item in ToolbarItem::ALL {
+            assert!(
+                layout
+                    .hits
+                    .iter()
+                    .any(|hb| hb.hit == SettingsHit::ToggleToolbarItem(item))
+            );
+        }
         for (i, a) in layout.hits.iter().enumerate() {
             for b in &layout.hits[i + 1..] {
                 let overlap_x = a.rect.left < b.rect.right && a.rect.right > b.rect.left;

@@ -15,7 +15,7 @@ use crate::core::ui::{
     compute_sort_menu_layout, sort_menu_footer,
     fill_rect_cover, fit_rect_inside, format_exposure_summary, ordered_titlebar_fields,
     truncate_middle, DipRect, FilterMenuHit, FilterMenuState, GalleryItemLayout, GalleryState, SearchBarState, SortMenuState,
-    SettingsState, SettingsTab, ToolbarIcon, ToolbarLayout, TooltipState, GALLERY_HEIGHT_DIP,
+    SettingsHit, SettingsState, SettingsTab, ToolbarIcon, ToolbarLayout, TooltipState, GALLERY_HEIGHT_DIP,
     SEARCH_BAR_HEIGHT_DIP, SEPARATORS, TITLEBAR_ROW_H_DIP, TITLEBAR_ROW_PITCH_DIP,
     TOOLBAR_HEIGHT_DIP,
 };
@@ -2920,6 +2920,74 @@ impl WgpuRenderer {
                         let sel = p.config.accent_color == acc;
                         push_rect(&mut rects, r, clip, if sel { col_accent_fill } else { col_pill_bg }, if sel { col_accent_border } else { col_border }, 5.0, 1.0);
                         texts.push(TextSpec { text: acc.label().to_string(), rect: r, clip, font_size_dip: 11.5, color: txt_primary, bold: sel, center_h: true, center_v: true });
+                    }
+                    texts.push(TextSpec {
+                        text: "Toolbar buttons (click to show / hide)".to_string(),
+                        rect: DipRect::new(inner_x, layout.toolbar_section_y, inner_w - 92.0, 18.0),
+                        clip,
+                        font_size_dip: 11.5,
+                        color: txt_muted,
+                        bold: false,
+                        center_h: false,
+                        center_v: true,
+                    });
+                    for hb in &layout.hits {
+                        match hb.hit {
+                            SettingsHit::ResetToolbarItems => {
+                                let any_hidden = !p.config.hidden_toolbar_items.is_empty();
+                                push_rect(
+                                    &mut rects,
+                                    hb.rect,
+                                    clip,
+                                    if any_hidden { col_accent_fill } else { col_pill_bg },
+                                    if any_hidden { col_accent_border } else { col_border },
+                                    5.0,
+                                    1.0,
+                                );
+                                texts.push(TextSpec {
+                                    text: "Show All".to_string(),
+                                    rect: hb.rect,
+                                    clip,
+                                    font_size_dip: 11.0,
+                                    color: if any_hidden { txt_primary } else { txt_muted },
+                                    bold: any_hidden,
+                                    center_h: true,
+                                    center_v: true,
+                                });
+                            }
+                            SettingsHit::ToggleToolbarItem(item) => {
+                                let visible = p.config.is_toolbar_item_visible(item);
+                                push_rect(
+                                    &mut rects,
+                                    hb.rect,
+                                    clip,
+                                    if visible { col_accent_fill } else { col_pill_bg },
+                                    if visible { col_accent_border } else { col_border },
+                                    5.0,
+                                    0.85,
+                                );
+                                texts.push(TextSpec {
+                                    text: format!(
+                                        "{}  {}",
+                                        if visible { "✓" } else { "○" },
+                                        item.label()
+                                    ),
+                                    rect: DipRect::new(
+                                        hb.rect.left + 10.0,
+                                        hb.rect.top,
+                                        hb.rect.width() - 16.0,
+                                        hb.rect.height(),
+                                    ),
+                                    clip,
+                                    font_size_dip: 11.5,
+                                    color: if visible { txt_primary } else { txt_muted },
+                                    bold: false,
+                                    center_h: false,
+                                    center_v: true,
+                                });
+                            }
+                            _ => {}
+                        }
                     }
                 }
                 SettingsTab::Titlebar => {

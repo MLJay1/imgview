@@ -19,7 +19,7 @@ A fast, lightweight image viewer for **Windows** and **Linux** written in Rust. 
 - Sort by name, date modified, or size, in either direction
 - Images edited or replaced by another program refresh on their own
 - Per-user file association registration (no admin / `sudo` required)
-- Configurable keybinds, titlebar fields, and behavior in Settings (`Ctrl+,`), stored in:
+- Configurable keybinds, toolbar buttons, titlebar fields, and behavior in Settings (`Ctrl+,`), stored in:
   - Windows: `%APPDATA%\imgview\config.json`
   - Linux: `$XDG_CONFIG_HOME/imgview/config.json` (default `~/.config/imgview/config.json`)
 

@@ -394,6 +394,7 @@ impl AppCore {
                 client_w_dip,
                 self.filter_menu.open || self.folder_index.filter.is_active(),
                 self.sort_menu.open,
+                &self.config.hidden_toolbar_items,
             );
         }
         let zoom_100 = !self.camera.fit_mode && (self.camera.zoom - 1.0).abs() < 0.005;
@@ -411,6 +412,7 @@ impl AppCore {
             self.config.gallery_visible,
             self.filter_menu.open || self.folder_index.filter.is_active(),
             self.sort_menu.open,
+            &self.config.hidden_toolbar_items,
         )
     }
 
@@ -1206,6 +1208,17 @@ impl AppCore {
             SettingsHit::SetAccentColor(acc) => {
                 self.config.accent_color = acc;
                 self.save_config();
+            }
+            SettingsHit::ToggleToolbarItem(item) => {
+                self.config.toggle_toolbar_item(item);
+                self.save_config();
+            }
+            SettingsHit::ResetToolbarItems => {
+                if !self.config.hidden_toolbar_items.is_empty() {
+                    self.config.hidden_toolbar_items.clear();
+                    self.save_config();
+                    out.toast = Some("Restored all toolbar buttons");
+                }
             }
             SettingsHit::ToggleSidecars => {
                 self.config.enable_xmp_sidecars = !self.config.enable_xmp_sidecars;

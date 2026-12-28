@@ -15,7 +15,7 @@ use crate::core::ui::{
     compute_sort_menu_layout, sort_menu_footer,
     fill_src_rect_for_bounds, fit_rect_inside, format_exposure_summary, format_file_size,
     ordered_titlebar_fields, truncate_middle, DipRect, FilterMenuHit, FilterMenuState,
-    GalleryItemLayout, GalleryState, SearchBarState, SortMenuState, SettingsState, SettingsTab, ToolbarIcon, ToolbarLayout,
+    GalleryItemLayout, GalleryState, SearchBarState, SortMenuState, SettingsHit, SettingsState, SettingsTab, ToolbarIcon, ToolbarLayout,
     TooltipState, GALLERY_HEIGHT_DIP, SEARCH_BAR_HEIGHT_DIP, SEPARATORS, TITLEBAR_ROW_H_DIP,
     TITLEBAR_ROW_PITCH_DIP, TOOLBAR_HEIGHT_DIP,
 };
@@ -3056,6 +3056,71 @@ impl D2DRenderer {
                         let r = DipRect::new(inner_x + (i as f32) * (acc_w + 8.0), y + 20.0, acc_w, 28.0);
                         self.draw_pill_button(tr, r, acc.label(), config.accent_color == acc);
                     }
+                    draw_text(
+                        ctx,
+                        "Toolbar Buttons  (click to show / hide)",
+                        &tr.ui_left,
+                        DipRect::new(inner_x, layout.toolbar_section_y, inner_w - 92.0, 18.0),
+                        &self.dev.text_muted_brush,
+                        true,
+                    );
+                    for hb in &layout.hits {
+                        match hb.hit {
+                            SettingsHit::ResetToolbarItems => {
+                                self.draw_pill_button(
+                                    tr,
+                                    hb.rect,
+                                    "Show All",
+                                    !config.hidden_toolbar_items.is_empty(),
+                                );
+                            }
+                            SettingsHit::ToggleToolbarItem(item) => {
+                                let visible = config.is_toolbar_item_visible(item);
+                                let rr = to_rounded(hb.rect, 5.0);
+                                ctx.FillRoundedRectangle(
+                                    &rr,
+                                    if visible {
+                                        &self.dev.accent_fill_brush
+                                    } else {
+                                        &self.dev.pill_bg_brush
+                                    },
+                                );
+                                ctx.DrawRoundedRectangle(
+                                    &rr,
+                                    if visible {
+                                        &self.dev.accent_border_brush
+                                    } else {
+                                        &self.dev.border_brush
+                                    },
+                                    1.0,
+                                    None,
+                                );
+                                let label = format!(
+                                    "{}  {}",
+                                    if visible { "✓" } else { "○" },
+                                    item.label()
+                                );
+                                draw_text(
+                                    ctx,
+                                    &label,
+                                    &tr.ui_left,
+                                    DipRect::new(
+                                        hb.rect.left + 10.0,
+                                        hb.rect.top,
+                                        hb.rect.width() - 16.0,
+                                        hb.rect.height(),
+                                    ),
+                                    if visible {
+                                        &self.dev.text_brush
+                                    } else {
+                                        &self.dev.text_muted_brush
+                                    },
+                                    true,
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
                 }
                 SettingsTab::Titlebar => {
                     draw_text(
@@ -4011,7 +4076,7 @@ mod tests {
 
         let cfg = AppConfig::default();
         let toolbar = crate::core::ui::compute_toolbar_layout(
-            1280.0, true, true, true, false, true, true, false, true, true, false,
+            1280.0, true, true, true, false, true, true, false, true, true, false, &[],
         );
         let mut cam = CanvasCamera::default();
         let vp = renderer.canvas_viewport_px(true, true);
@@ -4193,7 +4258,7 @@ mod tests {
                     config: &cfg,
                     show_toolbar: true,
                     show_gallery: false,
-                    toolbar: &compute_overview_toolbar_layout(cw, false, false),
+                    toolbar: &compute_overview_toolbar_layout(cw, false, false, &[]),
                     hovered_toolbar: None,
                     gallery_items: &items,
                     gallery_total_count: items.len(),
