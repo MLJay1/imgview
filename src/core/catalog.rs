@@ -3,6 +3,7 @@
 //! any time. Everything here runs on one background thread that exists while the library is open.
 
 use crate::core::albums::{path_key, AlbumImages};
+use crate::core::bursts::{find_bursts, read_look, to_look_at, Frame, Look};
 use crate::core::config::{SortKey, SortOrder};
 use crate::core::dates::{date_label, day_number, file_date, is_date, Days};
 use crate::core::decode::{contain_decoder_panic, is_supported_extension, read_capture_info};
@@ -14,7 +15,7 @@ use crate::core::tags::{ColorLabel, TagSet};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::OsStr;
 use std::fs;
 use std::hash::{Hash, Hasher};
@@ -69,7 +70,7 @@ pub fn is_as_shown<'a>(paths: impl Iterator<Item = &'a PathBuf>, stamps: &HashMa
     })
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct Photo {
     #[serde(rename = "n")]
     name: String,
@@ -84,6 +85,16 @@ struct Photo {
     #[serde(rename = "m", with = "stored_meta", default)]
     /// `None`: the file could not be read, or is stored online only.
     meta: Option<ImageRatingMeta>,
+    /// Only read for photos that may be part of a burst, and only if those are shown as one.
+    #[serde(rename = "l", default, skip_serializing_if = "Option::is_none")]
+    look: Option<Look>,
+}
+
+fn frames(photos: &[Photo]) -> Vec<Frame<'_>> {
+    photos
+        .iter()
+        .map(|p| Frame { name: &p.name, camera: &p.shot.camera, taken: &p.taken, look: p.look.as_ref() })
+        .collect()
 }
 
 mod stored_meta {
@@ -323,6 +334,7 @@ fn read_photo(dir: &Path, item: &DirItem, stamps: [Stamp; 3]) -> Photo {
         taken: taken.filter(|d| is_date(d)).unwrap_or_else(modified),
         shot,
         meta,
+        look: None,
     }
 }
 
@@ -445,6 +457,8 @@ pub struct LibraryView {
     pub unverified: HashSet<PathBuf>,
     /// If sorted by date.
     pub days: Days,
+    /// Photo -> number of its burst, if bursts are shown as one image.
+    pub bursts: HashMap<PathBuf, u32>,
     pub nodes: Vec<FacetNode>,
     /// Images in all folders that fit the other choices.
     pub total: usize,
@@ -488,6 +502,7 @@ struct Query {
     /// The images of the album in `selection`.
     album: Option<Arc<AlbumImages>>,
     order: SortOrder,
+    bursts: bool,
 }
 
 /// Handle of the background thread, which ends when this is dropped.
@@ -529,6 +544,8 @@ impl CatalogWorker {
                 extra: HashMap::new(),
                 refresh: HashSet::new(),
                 own_writes: HashSet::new(),
+                bursts: false,
+                to_look_through: BTreeSet::new(),
                 pass_again: false,
                 asked: Vec::new(),
                 progress: None,
@@ -552,8 +569,10 @@ impl CatalogWorker {
         selection: Selection,
         album: Option<Arc<AlbumImages>>,
         order: SortOrder,
+        bursts: bool,
     ) {
-        let _ = self.commands.send(Command::Show(Query { id, selection, album, order }));
+        let query = Query { id, selection, album, order, bursts };
+        let _ = self.commands.send(Command::Show(query));
     }
 
     pub fn rescan(&self) {
@@ -607,6 +626,9 @@ struct Worker {
     /// Folders in which we have written to files ourselves, and those files.
     refresh: HashSet<PathBuf>,
     own_writes: HashSet<PathBuf>,
+    bursts: bool,
+    /// Folders in which there may be bursts that haven't been found yet.
+    to_look_through: BTreeSet<PathBuf>,
     pass_again: bool,
     /// Waiting for the end of this pass.
     asked: Vec<Sender<Vec<KnownPhoto>>>,
@@ -641,8 +663,12 @@ impl Worker {
                 if self.queue.is_empty() {
                     self.finish_pass();
                 }
+            } else if let Some(dir) = self.to_look_through.first().cloned()
+                && !self.look_through(&dir)
+            {
+                self.to_look_through.remove(&dir);
             }
-            let idle = self.queue.is_empty() && self.refresh.is_empty();
+            let idle = self.is_idle();
             if self.view_due && (idle || self.last_view.elapsed() >= VIEW_INTERVAL) {
                 self.send_view();
             }
@@ -661,6 +687,10 @@ impl Worker {
         }
     }
 
+    fn is_idle(&self) -> bool {
+        self.queue.is_empty() && self.refresh.is_empty() && self.to_look_through.is_empty()
+    }
+
     /// Handles what the window asked for. `false` to end. Between two folders it sleeps if there is
     /// nothing else to do.
     fn take_commands(&mut self, between_folders: bool) -> bool {
@@ -668,7 +698,7 @@ impl Worker {
             if self.stop.load(Atomic::Acquire) {
                 return false;
             }
-            let idle = self.queue.is_empty() && self.refresh.is_empty();
+            let idle = self.is_idle();
             let command = if between_folders && idle {
                 match self.inbox.recv() {
                     Ok(command) => command,
@@ -702,6 +732,11 @@ impl Worker {
                     self.send_view();
                 }
                 Command::Show(query) => {
+                    if query.bursts != self.bursts {
+                        self.bursts = query.bursts;
+                        let folders = self.index.folders.keys().filter(|_| query.bursts);
+                        self.to_look_through = folders.cloned().collect();
+                    }
                     self.query = Some(query);
                     let new = self.follow_album();
                     let idle = self.queue.is_empty();
@@ -894,7 +929,7 @@ impl Worker {
         self.view_due |= photos.len() + kept.len() != known_count;
         for chunk in to_read.chunks(READ_CHUNK) {
             let share = chunk.len().div_ceil(READ_THREADS);
-            let read: Vec<Photo> = std::thread::scope(|scope| {
+            let mut read: Vec<Photo> = std::thread::scope(|scope| {
                 let jobs: Vec<_> = chunk
                     .chunks(share)
                     .map(|part| {
@@ -905,8 +940,14 @@ impl Worker {
                     .collect();
                 jobs.into_iter().flat_map(|job| job.join().unwrap_or_default()).collect()
             });
-            for photo in &read {
-                kept.remove(&photo.name);
+            for photo in &mut read {
+                if let Some(old) = kept.remove(&photo.name)
+                    && (old.stamps[0] == photo.stamps[0]
+                        || self.own_writes.contains(&dir.join(&photo.name)))
+                {
+                    // We only write metadata.
+                    photo.look = old.look;
+                }
             }
             changed.extend(
                 chunk
@@ -931,10 +972,43 @@ impl Worker {
             }
         }
         self.store(dir, photos);
+        if self.bursts {
+            self.to_look_through.insert(dir.to_path_buf());
+        }
         self.view_due |= self.verified.insert(dir.to_path_buf());
         if !changed.is_empty() {
             (self.on_event)(CatalogEvent::Changed(changed));
         }
+    }
+
+    /// Reads what is needed to find the bursts in a folder, a few photos at a time. `false` when
+    /// there is nothing left to do.
+    fn look_through(&mut self, dir: &Path) -> bool {
+        let Some(photos) = self.index.folders.get_mut(dir) else { return false };
+        let to_read = to_look_at(&frames(photos));
+        let chunk = &to_read[..to_read.len().min(READ_CHUNK)];
+        if chunk.is_empty() {
+            return false;
+        }
+        let paths: Vec<(usize, PathBuf)> = chunk.iter().map(|&i| (i, dir.join(&photos[i].name))).collect();
+        let looks: Vec<(usize, Look)> = std::thread::scope(|scope| {
+            let jobs: Vec<_> = paths
+                .chunks(paths.len().div_ceil(READ_THREADS))
+                .map(|part| {
+                    let read = |(i, path): &(usize, PathBuf)| Some((*i, read_look(path)?));
+                    scope.spawn(move || part.iter().filter_map(read).collect::<Vec<_>>())
+                })
+                .collect();
+            jobs.into_iter().flat_map(|job| job.join().unwrap_or_default()).collect()
+        });
+        // What can't be opened now is tried again when the folder is visited next.
+        let all_read = looks.len() == chunk.len();
+        self.unsaved |= !looks.is_empty();
+        self.view_due |= !looks.is_empty();
+        for (i, look) in looks {
+            photos[i].look = Some(look);
+        }
+        all_read && to_read.len() > READ_CHUNK
     }
 
     fn store(&mut self, dir: &Path, mut photos: Vec<Photo>) {
@@ -1259,6 +1333,15 @@ fn build_view<'a>(
     let mut rank: Vec<&Path> = hits.iter().map(|(dir, _)| *dir).collect();
     rank.dedup();
     rank.sort_by(|a, b| natural_cmp_fallback(&a.to_string_lossy(), &b.to_string_lossy()));
+    if query.bursts {
+        for (dir, photos) in rank.iter().filter_map(|dir| index.folders.get_key_value(*dir)) {
+            for burst in find_bursts(&frames(photos)) {
+                // Different for every burst.
+                let id = view.bursts.len() as u32;
+                view.bursts.extend(burst.into_iter().map(|i| (dir.join(&photos[i].name), id)));
+            }
+        }
+    }
     let rank: HashMap<&Path, usize> = rank.into_iter().enumerate().map(|(i, dir)| (dir, i)).collect();
     hits.sort_by_key(|(dir, _)| rank[dir]);
     match order.key {
@@ -1308,6 +1391,7 @@ mod tests {
         events: Receiver<CatalogEvent>,
         query_id: u64,
         album: Option<Vec<PathBuf>>,
+        bursts: bool,
     }
 
     impl Lib {
@@ -1327,7 +1411,7 @@ mod tests {
             }
             fs::write(dir.join("photos/notes.txt"), "no image").unwrap();
             let (worker, events) = Self::open(&dir);
-            Self { dir, worker, events, query_id: 0, album: None }
+            Self { dir, worker, events, query_id: 0, album: None, bursts: false }
         }
 
         fn open(dir: &Path) -> (CatalogWorker, Receiver<CatalogEvent>) {
@@ -1346,7 +1430,7 @@ mod tests {
             self.query_id += 1;
             let album = self.album.as_ref().map(|images| Arc::new(AlbumImages::new(images)));
             let order = SortOrder { key, descending: false };
-            self.worker.show(self.query_id, selection.clone(), album, order);
+            self.worker.show(self.query_id, selection.clone(), album, order, self.bursts);
             self.worker.rescan();
             let (mut last, mut changed, mut finished) = (None, Vec::new(), false);
             loop {
@@ -1384,6 +1468,58 @@ mod tests {
 
     fn node<'a>(view: &'a LibraryView, label: &str) -> &'a FacetNode {
         view.nodes.iter().find(|n| n.label == label).unwrap_or_else(|| panic!("{label}: {:?}", view.nodes))
+    }
+
+    #[test]
+    fn bursts_are_found_once_and_survive_ratings() {
+        use crate::core::bursts::tests::{save_photo, scene};
+        let mut lib = Lib::new("bursts");
+        let dir = lib.dir.join("photos/burst");
+        fs::create_dir_all(&dir).unwrap();
+        for (name, subject, shift, taken) in [
+            ("1.jpg", 1, 0.0, "2026:05:01 12:30:10.1"),
+            ("2.jpg", 1, 0.05, "2026:05:01 12:30:10.3"),
+            ("3.jpg", 1, 0.1, "2026:05:01 12:30:10.5"),
+            // Something else right afterwards, and the first one again an hour later.
+            ("4.jpg", 2, 0.0, "2026:05:01 12:30:10.7"),
+            ("5.jpg", 1, 0.0, "2026:05:01 13:30:10"),
+        ] {
+            save_photo(&dir.join(name), &scene(subject, shift), taken);
+        }
+        let burst = |view: &LibraryView| {
+            let mut names: Vec<String> =
+                view.bursts.keys().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+            names.sort();
+            names
+        };
+        let everything = Selection::default();
+        assert!(lib.show(&everything, SortKey::Name).0.bursts.is_empty());
+        lib.bursts = true;
+        let (view, _) = lib.show(&everything, SortKey::Name);
+        assert_eq!(burst(&view), ["1.jpg", "2.jpg", "3.jpg"]);
+
+        // Our own ratings don't break it up, not even for a moment.
+        edit(&dir.join("2.jpg"), |m| m.rating = 5);
+        lib.worker.refresh(dir.join("2.jpg"));
+        loop {
+            match lib.events.recv_timeout(Duration::from_secs(20)).unwrap() {
+                CatalogEvent::View(view) => {
+                    assert_eq!(burst(&view).len(), 3);
+                    if view.metas[&dir.join("2.jpg")].rating == 5 {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Known right away next time.
+        lib.worker.stop.store(true, Atomic::Release);
+        lib.worker.rescan();
+        while lib.events.recv().is_ok() {}
+        let index = Index::load(&lib.dir.join("cache/index.json"));
+        let looked_at = index.folders[&dir].iter().filter(|p| p.look.is_some()).count();
+        assert_eq!((looked_at, find_bursts(&frames(&index.folders[&dir]))), (4, vec![vec![0, 1, 2]]));
     }
 
     #[test]
@@ -1596,6 +1732,7 @@ mod tests {
                 focal_length: 20 * size as u32,
             },
             meta: Some(ImageRatingMeta::default()),
+            look: None,
         };
         let root = PathBuf::from("root");
         let folders = LibraryFolders { shown: vec![root.clone()], hidden: Vec::new() };
@@ -1612,7 +1749,7 @@ mod tests {
         };
         let view = |selection: &Selection, key| {
             let order = SortOrder { key, descending: false };
-            let query = Query { id: 0, selection: selection.clone(), album: None, order };
+            let query = Query { id: 0, selection: selection.clone(), album: None, order, bursts: false };
             build_view(&index, &folders, &HashSet::new(), &HashMap::new(), &query)
         };
         let all = view(&Selection::default(), SortKey::DateTaken);

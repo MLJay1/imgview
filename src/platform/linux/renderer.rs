@@ -1992,6 +1992,7 @@ impl WgpuRenderer {
                 let selected = state.is_selected(path);
                 let hover = match state.hovered {
                     Some(OverviewHit::Card { index: h, on_check }) if h == index => Some(on_check),
+                    Some(OverviewHit::Stack(h)) if h == index => Some(false),
                     _ => None,
                 };
                 let highlight = if selected {
@@ -2888,6 +2889,21 @@ fn push_card<F>(
             font_size_dip: 9.5,
             color: rgba8(t.badge_star),
             bold: true,
+            center_h: true,
+            center_v: true,
+        });
+    }
+
+    if let Some((rect, label)) = frame.index.stack_badge(card, path) {
+        let edge = if is_hovered { t.knob } else { t.badge_edge };
+        push_rect(out.overlay, rect, clip, t.badge, edge, 4.0, 1.0);
+        out.texts.push(TextSpec {
+            text: label,
+            rect,
+            clip,
+            font_size_dip: 10.0,
+            color: rgba8(t.knob),
+            bold: false,
             center_h: true,
             center_v: true,
         });

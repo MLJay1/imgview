@@ -3,6 +3,7 @@ pub mod albums;
 pub mod app;
 pub mod avif;
 pub mod browse;
+pub mod bursts;
 pub mod cache;
 pub mod canvas;
 pub mod catalog;

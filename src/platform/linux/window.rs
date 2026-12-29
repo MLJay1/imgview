@@ -1280,6 +1280,12 @@ impl LinuxState {
                 self.show_toast(message);
                 self.update_title(true);
             }
+            Action::ToggleBursts => {
+                let message = self.core.toggle_bursts();
+                self.rebuild_gallery_filter_and_search();
+                self.show_toast(message);
+            }
+            Action::ToggleStack => self.toggle_stack(None),
             Action::MoveToFolder => self.pick_transfer_folder(false),
             Action::NextImage => {
                 self.last_nav_dir = 1;
@@ -1407,11 +1413,7 @@ impl LinuxState {
                 self.request_redraw();
             }
             Action::ToggleToolbar => {
-                self.config.toolbar_visible = !self.config.toolbar_visible;
-                if !self.config.toolbar_visible {
-                    self.close_menus();
-                }
-                self.save_config();
+                self.core.toggle_toolbar();
                 self.refit_if_needed();
                 self.relayout_overview();
                 self.request_redraw();
@@ -1478,8 +1480,7 @@ impl LinuxState {
                 self.request_redraw();
             }
             Action::ToggleFullscreen => {
-                self.fullscreen = !self.fullscreen;
-                self.fullscreen_gallery_override = false;
+                self.core.toggle_fullscreen();
                 if self.fullscreen {
                     self.window.set_fullscreen(Some(Fullscreen::Borderless(None)));
                 } else {
@@ -2235,6 +2236,8 @@ impl LinuxState {
             | Action::EditTags
             | Action::AddToAlbum
             | Action::TogglePairs
+            | Action::ToggleBursts
+            | Action::ToggleStack
             | Action::RenameFiles
             | Action::Export
             | Action::ImportPhotos
@@ -2361,9 +2364,8 @@ impl LinuxState {
     }
 
     fn overview_hit(&self, x_dip: f32, y_dip: f32) -> Option<OverviewHit> {
-        let ov = self.overview.as_ref()?;
-        let bar = self.overview_bar(ov.ui.selected_count());
-        ov.ui.hit_test(&self.overview_grid(), &bar, x_dip, y_dip)
+        let (client_w_dip, client_h_dip) = self.renderer.client_size_dip();
+        self.core.overview_hit(client_w_dip, client_h_dip, x_dip, y_dip)
     }
 
     /// Whether this click is the second one of a double-click.
@@ -2398,6 +2400,7 @@ impl LinuxState {
                     self.last_left_click = Some((Instant::now(), self.last_mouse_px));
                 }
             }
+            Some(OverviewHit::Stack(index)) => self.toggle_stack(Some(index)),
             Some(OverviewHit::Scrollbar) => {
                 ov.ui.grab_scrollbar(&grid, y_dip);
                 self.request_visible_thumbnails();
@@ -2433,7 +2436,7 @@ impl LinuxState {
                 let rect = bar.buttons.iter().find(|b| b.button == button)?.rect;
                 (overview_tooltip(button, &self.config), rect, rect.top)
             }
-            OverviewHit::Scrollbar => return None,
+            OverviewHit::Scrollbar | OverviewHit::Stack(_) => return None,
         };
         Some(TooltipState {
             text,
@@ -2464,6 +2467,14 @@ impl LinuxState {
         self.request_redraw();
     }
 
+    /// Opens or closes the stack of a card, or of the current photo.
+    fn toggle_stack(&mut self, index: Option<usize>) {
+        match self.core.toggle_stack(index) {
+            Ok(()) => self.rebuild_gallery_filter_and_search(),
+            Err(message) => self.show_toast(message),
+        }
+    }
+
     fn press_overview_button(&mut self, button: OverviewButton) {
         match button {
             OverviewButton::SelectAll => {
@@ -2487,7 +2498,7 @@ impl LinuxState {
 
     fn show_overview_menu(&mut self, x_dip: f32, y_dip: f32) {
         let hit = self.overview_hit(x_dip, y_dip);
-        if let Some(OverviewHit::Card { index, .. }) = hit {
+        if let Some(OverviewHit::Card { index, .. } | OverviewHit::Stack(index)) = hit {
             let c = &mut self.core;
             if let Some(ov) = c.overview.as_mut()
                 && c.folder_index

@@ -73,6 +73,8 @@ pub enum MenuItem {
     Filter,
     Sort,
     Pairs,
+    Bursts,
+    Stack,
 
     CopyImage,
     CopyPath,
@@ -110,7 +112,7 @@ pub const MENU_GROUPS: [MenuGroup; 8] = {
             "Browse",
             &[
                 FolderOverview, Library, NextImage, PreviousImage, Search, Browse, Filter, Sort,
-                Pairs,
+                Pairs, Bursts, Stack,
             ],
         ),
         ("File", &[CopyImage, CopyPath, OpenWith, Reveal, Properties]),
@@ -120,7 +122,7 @@ pub const MENU_GROUPS: [MenuGroup; 8] = {
 };
 
 /// Hidden until the user asks for them: all of these are in the toolbar or the main menu.
-pub const HIDDEN_BY_DEFAULT: [MenuItem; 15] = {
+pub const HIDDEN_BY_DEFAULT: [MenuItem; 16] = {
     use MenuItem::*;
     [
         Slideshow,
@@ -134,6 +136,7 @@ pub const HIDDEN_BY_DEFAULT: [MenuItem; 15] = {
         Filter,
         Sort,
         Pairs,
+        Bursts,
         GalleryStrip,
         Toolbar,
         Checkerboard,
@@ -177,6 +180,8 @@ impl MenuItem {
             Self::Filter => "Filter…",
             Self::Sort => "Sort…",
             Self::Pairs => "Combine RAW+JPEG Pairs",
+            Self::Bursts => "Stack Bursts",
+            Self::Stack => "Show All Photos of the Burst",
             Self::CopyImage => "Copy Image",
             Self::CopyPath => "Copy File Path",
             Self::OpenWith => "Open with…",
@@ -233,6 +238,8 @@ impl MenuItem {
             Self::Filter => Action::ToggleFilterMenu,
             Self::Sort => Action::ToggleSortMenu,
             Self::Pairs => Action::TogglePairs,
+            Self::Bursts => Action::ToggleBursts,
+            Self::Stack => Action::ToggleStack,
             Self::CopyImage => Action::CopyImage,
             Self::CopyPath => Action::CopyPath,
             Self::Reveal => Action::RevealInExplorer,
@@ -292,6 +299,7 @@ impl AppCore {
         let has_image = has_path || self.current_meta.is_some();
         let can_step = |by| has_path && self.folder_index.can_step(by, self.config.gallery_overflow);
         let meta = self.current_rating_meta();
+        let stack = self.focused_stack();
         let (applies, checked) = match item {
             Open | SelectAll | SelectExtraCopies | FindIdentical | FindSimilar => (false, false),
             ShowAll => (self.is_list_narrowed(), false),
@@ -313,11 +321,13 @@ impl AppCore {
             Library => (self.config.grid_views.has_library(), false),
             Search | Browse | Filter | Sort => (has_path, false),
             Pairs => (true, self.config.stack_pairs),
+            Bursts => (self.library.is_some(), self.config.stack_bursts),
+            Stack => (stack.is_some(), stack.is_some_and(|p| self.folder_index.stacks.is_open(&p))),
             RemoveFromAlbum => (has_path && self.chosen().album.is_some(), false),
             Tags | AddToAlbum | CopyPath | OpenWith | Reveal | Properties | Rename | MoveTo | CopyTo | Export
             | Delete => (has_path, false),
             GalleryStrip => (true, self.config.gallery_visible),
-            Toolbar => (true, self.config.toolbar_visible),
+            Toolbar => (true, self.is_toolbar_shown()),
             Checkerboard => (true, self.config.checkerboard_transparency),
             AlwaysOnTop => (true, self.always_on_top),
             Settings => (true, false),
@@ -333,6 +343,7 @@ impl AppCore {
         let several_shown = self.folder_index.items.len() > 1;
         let duplicates = self.folder_index.duplicates.is_some();
         let undo = self.overview.as_ref().is_some_and(|ov| !ov.undo.is_empty());
+        let stack = self.focused_stack();
         let (applies, checked) = match item {
             Open | Reveal | Properties => (one, false),
             SelectAll => (several_shown, false),
@@ -352,9 +363,11 @@ impl AppCore {
             RemoveFromAlbum => (any && self.chosen().album.is_some(), false),
             Tags | AddToAlbum | CopyPath | Rename | MoveTo | CopyTo | Export | Delete => (any, false),
             Pairs => (true, self.config.stack_pairs),
+            Bursts => (self.library.is_some(), self.config.stack_bursts),
+            Stack => (stack.is_some(), stack.is_some_and(|p| self.folder_index.stacks.is_open(&p))),
             Search | Browse | Filter | Sort | Settings => (true, false),
             Fullscreen => (true, self.fullscreen),
-            Toolbar => (true, self.config.toolbar_visible),
+            Toolbar => (true, self.is_toolbar_shown()),
             AlwaysOnTop => (true, self.always_on_top),
             Fit | ActualSize | InfoHud | Slideshow | RawDemosaic | RotateLeft | RotateRight
             | FlipHorizontal | FlipVertical | NextImage | PreviousImage | CopyImage | OpenWith
@@ -427,6 +440,7 @@ impl AppCore {
             entry(config, ShowAll, false, filtered),
             entry(config, Sort, false, true),
             entry(config, Pairs, config.stack_pairs, true),
+            entry(config, Bursts, config.stack_bursts, true),
             entry(config, FindIdentical, false, several),
             entry(config, FindSimilar, false, several),
             MenuEntry::Separator,
@@ -434,7 +448,7 @@ impl AppCore {
             on_canvas(Slideshow, self.slideshow_active),
             entry(config, Fullscreen, self.fullscreen, true),
             entry(config, AlwaysOnTop, self.always_on_top, true),
-            entry(config, Toolbar, config.toolbar_visible, true),
+            entry(config, Toolbar, self.is_toolbar_shown(), true),
             MenuEntry::Separator,
             entry(config, Settings, false, true),
             action("Close Window", Action::CloseWindow),

@@ -8,6 +8,7 @@ use crate::core::overview::{base_len, fold_name};
 use crate::core::popup::{PopupOutcome, TaskMessage, TaskSender};
 use crate::core::thumb_cache::decode_cached_thumbnail;
 use crate::core::thumbnails::{decode_overview_thumbnail, DecodedThumbnail};
+use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
@@ -177,14 +178,16 @@ fn find_identical(
 
 /// What an image looks like: whether brightness rises or falls between neighbouring parts of it,
 /// left to right and top to bottom. Independent of size, compression and exposure.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct Fingerprint {
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Fingerprint {
+    #[serde(rename = "b")]
     bits: u128,
     /// Width divided by height.
+    #[serde(rename = "a")]
     aspect: f32,
 }
 
-fn fingerprint(thumb: &DecodedThumbnail) -> Option<Fingerprint> {
+pub(crate) fn fingerprint(thumb: &DecodedThumbnail) -> Option<Fingerprint> {
     const N: usize = 9;
     let (w, h) = (thumb.width as usize, thumb.height as usize);
     if w < N || h < N || thumb.bgra.len() < w * h * 4 {
@@ -219,8 +222,8 @@ fn fingerprint(thumb: &DecodedThumbnail) -> Option<Fingerprint> {
     Some(Fingerprint { bits, aspect: w as f32 / h as f32 })
 }
 
-fn look_alike(a: &Fingerprint, b: &Fingerprint) -> bool {
-    (a.bits ^ b.bits).count_ones() <= MAX_DIFFERENT_BITS
+pub(crate) fn look_alike(a: &Fingerprint, b: &Fingerprint, max_different_bits: u32) -> bool {
+    (a.bits ^ b.bits).count_ones() <= max_different_bits
         && (a.aspect / b.aspect - 1.0).abs() < 0.04
 }
 
@@ -260,7 +263,7 @@ fn find_similar(
             return Vec::new();
         }
         for j in 0..i {
-            if look_alike(&prints[i].1, &prints[j].1)
+            if look_alike(&prints[i].1, &prints[j].1, MAX_DIFFERENT_BITS)
                 && !same_picture(&files[prints[i].0].path, &files[prints[j].0].path)
             {
                 let (a, b) = (root(&mut group, i), root(&mut group, j));

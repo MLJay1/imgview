@@ -24,7 +24,7 @@ use crate::core::metadata::{
     MetaEdit, MetadataEvent, MetadataWorker, RecentSelfWrite, UndoStep, WriteOutcome,
 };
 use crate::core::overview::{
-    status_text, FileOp, FileOpKind, OverviewBar, OverviewFrame, OverviewGrid, OverviewState, RatingEdit,
+    status_text, FileOp, FileOpKind, OverviewBar, OverviewFrame, OverviewGrid, OverviewHit, OverviewState, RatingEdit,
     MAX_BLOCKING_RATING_READS, OVERVIEW_BAR_HEIGHT_DIP, OVERVIEW_CARD_WIDTHS,
 };
 use crate::core::paint::{filter_menu_panel, sort_menu_panel, Panel};
@@ -271,6 +271,8 @@ pub struct AppCore {
     pub recent_histograms: VecDeque<(CacheKey, HistogramData)>,
     pub fullscreen: bool,
     pub fullscreen_gallery_override: bool,
+    /// The toolbar was asked for while viewing an image in fullscreen.
+    pub fullscreen_toolbar_override: bool,
     pub always_on_top: bool,
     pub slideshow_active: bool,
     pub slideshow_paused: bool,
@@ -357,6 +359,7 @@ impl AppCore {
             recent_histograms: VecDeque::new(),
             fullscreen: false,
             fullscreen_gallery_override: false,
+            fullscreen_toolbar_override: false,
             always_on_top: false,
             slideshow_active: false,
             slideshow_paused: false,
@@ -382,8 +385,35 @@ impl AppCore {
         }
     }
 
+    /// In fullscreen, an image is shown without the toolbar until it is asked for. The grids keep
+    /// it: they are for working, not for looking at one image.
     pub fn is_toolbar_shown(&self) -> bool {
-        self.config.toolbar_visible && !self.fullscreen && self.compare.is_none()
+        let visible = if self.fullscreen && self.overview.is_none() {
+            self.fullscreen_toolbar_override
+        } else {
+            self.config.toolbar_visible
+        };
+        visible && self.compare.is_none()
+    }
+
+    /// The window has to be laid out again afterwards.
+    pub fn toggle_toolbar(&mut self) {
+        if self.fullscreen && self.overview.is_none() {
+            self.fullscreen_toolbar_override = !self.fullscreen_toolbar_override;
+        } else {
+            self.config.toolbar_visible = !self.config.toolbar_visible;
+            self.save_config();
+        }
+        if !self.is_toolbar_shown() {
+            self.close_menus();
+        }
+    }
+
+    /// Enters or leaves fullscreen, which starts with nothing but the image.
+    pub fn toggle_fullscreen(&mut self) {
+        self.fullscreen = !self.fullscreen;
+        self.fullscreen_gallery_override = false;
+        self.fullscreen_toolbar_override = false;
     }
 
     pub fn is_gallery_shown(&self) -> bool {
@@ -686,6 +716,7 @@ impl AppCore {
         panels.extend(self.rename_panel(client_w_dip));
         panels.extend(self.export_panel(client_w_dip));
         panels.extend(self.import_panel(client_w_dip));
+        panels.extend(self.preset_panel(client_w_dip, client_h_dip));
         if self.settings.open {
             panels.extend(self.settings_view(client_w_dip, client_h_dip).panels);
         }
@@ -727,7 +758,7 @@ impl AppCore {
             changed |= self.album_popup_hover(client_w_dip, x, y);
         }
         if self.import.is_some() {
-            changed |= self.import_hover(client_w_dip, x, y);
+            changed |= self.import_hover(client_w_dip, client_h_dip, x, y);
         }
         if self.export.is_some() {
             changed |= self.export_hover(client_w_dip, x, y);
@@ -804,6 +835,27 @@ impl AppCore {
         )
     }
 
+    /// What the mouse points at in the grid.
+    pub fn overview_hit(&self, client_w_dip: f32, client_h_dip: f32, x: f32, y: f32) -> Option<OverviewHit> {
+        let ov = self.overview.as_ref()?;
+        let grid = self.overview_grid(client_w_dip, client_h_dip);
+        let bar = self.overview_bar(client_w_dip, client_h_dip, ov.ui.selected_count());
+        let hit = ov.ui.hit_test(&grid, &bar, x, y)?;
+        if let OverviewHit::Card { index, .. } = hit
+            && let Some(path) = self.folder_index.items.get(index)
+            && let Some((badge, _)) = self.folder_index.stack_badge(&grid.card(index, ov.ui.scroll_y_dip), path)
+            && badge.contains(x, y)
+        {
+            return Some(OverviewHit::Stack(index));
+        }
+        Some(hit)
+    }
+
+    fn stacked_behind_selection(&self) -> usize {
+        let Some(ov) = self.overview.as_ref().filter(|ov| ov.ui.selected_count() > 0) else { return 0 };
+        self.folder_index.stacks.hidden_behind(|p| ov.ui.is_selected(p))
+    }
+
     pub fn overview_frame(&self, client_w_dip: f32, client_h_dip: f32) -> Option<OverviewFrame<'_>> {
         let ov = self.overview.as_ref()?;
         Some(OverviewFrame {
@@ -811,7 +863,7 @@ impl AppCore {
             grid: self.overview_grid(client_w_dip, client_h_dip),
             bar: self.overview_bar(client_w_dip, client_h_dip, ov.ui.selected_count()),
             status: status_text(
-                ov.ui.selected_count(),
+                (ov.ui.selected_count(), self.stacked_behind_selection()),
                 self.folder_index.items.len(),
                 self.folder_index.total(),
                 ov.ratings_left,
@@ -1579,6 +1631,23 @@ impl AppCore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fullscreen_keeps_the_toolbar_in_the_grids_and_shows_it_for_an_image_when_asked() {
+        let mut core = crate::core::bursts::tests::grid();
+        core.toggle_fullscreen();
+        assert!(core.is_toolbar_shown());
+        core.overview = None;
+        assert!(!core.is_toolbar_shown());
+        core.toggle_toolbar();
+        assert!(core.is_toolbar_shown() && core.config.toolbar_visible);
+        core.toggle_toolbar();
+        assert!(!core.is_toolbar_shown() && core.config.toolbar_visible);
+        core.toggle_toolbar();
+        core.toggle_fullscreen();
+        core.toggle_fullscreen();
+        assert!(!core.is_toolbar_shown(), "hidden again the next time");
+    }
 
     #[test]
     fn keybind_capture_clears_conflicting_binding_when_target_was_unbound() {

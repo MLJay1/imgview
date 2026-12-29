@@ -3,6 +3,7 @@ use crate::core::config::{AppConfig, DateHeadings, SortKey, SortOrder};
 use crate::core::dates::{self, Days, Section};
 use crate::core::decode::{is_jpeg_extension, is_raw_extension};
 use crate::core::duplicates::DuplicateView;
+use crate::core::bursts::Stacks;
 use crate::core::pairs::combine_pairs;
 use crate::core::metadata::{ImageRatingMeta, PICK_ACCEPTED, PICK_REJECTED};
 use crate::core::tags::{tag_leaf, ColorLabel};
@@ -388,6 +389,8 @@ pub struct FolderIndex {
     pub sections: Arc<[Section]>,
     /// Shown file -> its hidden partner (see `core::pairs`).
     pub pairs: HashMap<PathBuf, PathBuf>,
+    /// Bursts shown as one image; only in the library.
+    pub stacks: Stacks,
     /// Only show these, in groups.
     pub duplicates: Option<DuplicateView>,
     pub current_index: Option<usize>,
@@ -536,6 +539,7 @@ impl FolderIndex {
             });
         }
         self.show_duplicates_only();
+        self.stack_bursts(ratings, active_path);
         self.update_sections();
         let previous = self.current_index.unwrap_or(self.resume_index);
         self.current_index = active_path.and_then(|p| self.find_index(p));
@@ -597,6 +601,7 @@ impl FolderIndex {
         #[cfg(not(windows))]
         let is_removed = |p: &PathBuf| -> bool { removed.contains(p) };
 
+        self.stacks.drop_removed(&mut self.items, is_removed);
         let anchor = self.current_index.unwrap_or(self.resume_index);
         let kept_before = self
             .items
@@ -625,6 +630,7 @@ impl FolderIndex {
         self.all_items.clear();
         self.items.clear();
         self.pairs.clear();
+        self.stacks = Stacks::default();
         self.days.clear();
         self.sections = Arc::default();
         self.duplicates = None;
@@ -641,6 +647,13 @@ impl FolderIndex {
             // The hidden half of a pair was opened: it takes the place of the other one.
             self.pairs.remove(&shown);
             self.pairs.insert(path.to_path_buf(), shown);
+            self.items[slot] = path.to_path_buf();
+            self.current_index = Some(slot);
+        }
+        if self.current_index.is_none()
+            && let Some(shown) = self.stacks.bring_to_front(path)
+            && let Some(slot) = self.items.iter().position(|p| *p == shown)
+        {
             self.items[slot] = path.to_path_buf();
             self.current_index = Some(slot);
         }

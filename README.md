@@ -20,6 +20,7 @@ A fast, lightweight image viewer for **Windows** and **Linux** written in Rust. 
 - Albums (`J`) that collect photos from any folder without moving or copying them, and saved searches
 - Light table (`C`): two to four images side by side that zoom and move together, to pick the sharpest one
 - Combine RAW+JPEG pairs into one image (`Ctrl+J`), so that ratings and file operations apply to both files
+- Stack bursts in the library (`Ctrl+U`): one image for a series of photos that were taken right after each other and look alike
 - Batch rename (`F2`) by capture date, camera, or number with a preview; undo with `Ctrl+Z`
 - Find identical files (`Ctrl+D`) and similar images (`Ctrl+Shift+D`)
 - Import from a memory card (`Ctrl+I`) into dated folders, without the photos you already have
@@ -41,7 +42,9 @@ To set up the library, press `Ctrl+L` or start imgview with `--library`, then ad
 
 The sidebar says *where* the photos are, everything else is chosen above them. *Browse* in the toolbar lists all tags, dates, and camera data (model, lens, ISO, aperture, and focal length) with the number of photos. Choose as many as you like: several tags add up, and a date or lens narrows them down further. The focal length is the one written on the lens, not the 35 mm equivalent. In a folder overview, *Browse* only has the tags of that folder. The bar above the photos always shows the folder and what they are narrowed down to, including the stars, flags, labels, and file types from the filter menu. Click an entry there to take it back, or *Clear all*.
 
-To import photos from a **memory card**, press `Ctrl+I` or click *Import…* at the bottom of the sidebar. imgview finds cards by their `DCIM` folder; you can also choose any other folder. The photos are copied into subfolders named by the capture date, `2026/2026-05-01` unless you change the pattern, and RAW, JPEG, and XMP files of a picture stay together. Photos the library already has are left out, even if they were renamed or rated since; this is decided by what is in the files, not by their names. Every copy is read back and compared before it counts as imported, nothing in the library is replaced, and the card is only read, never changed. If something couldn't be imported, a list tells you what. **Videos aren't imported**: imgview tells you how many are on the card, so copy them yourself before you format it. Photos you have deleted from the library count as new. Phones that Windows shows without a drive letter can't be read.
+To import photos from a **memory card**, press `Ctrl+I` or click *Import…* at the bottom of the sidebar. imgview finds cards by their `DCIM` folder; you can also choose any other folder. The photos are copied into subfolders named by the capture date, `2026/2026-05-01` unless you change the pattern: the ▾ next to it has a list of common ones, and the one you used last is kept for the next import. RAW, JPEG, and XMP files of a picture stay together. Photos the library already has are left out, even if they were renamed or rated since; this is decided by what is in the files, not by their names. Every copy is read back and compared before it counts as imported, nothing in the library is replaced, and the card is only read, never changed. If something couldn't be imported, a list tells you what. **Videos aren't imported**: imgview tells you how many are on the card, so copy them yourself before you format it. Photos you have deleted from the library count as new. Phones that Windows shows without a drive letter can't be read.
+
+**Bursts** can be shown as one image: turn on *Stack Bursts* in the main menu (`Ctrl+U`). Photos are stacked if the same camera took them within a second of each other *and* they look alike; in doubt they stay apart. The mark on the stack shows how many photos it has. Click it or press `U` to see all of them, and again to close the stack, which then shows the one you rated best. Ratings, labels, and tags only go to the photo that is shown. Moving, copying, exporting, renaming, and deleting include the whole closed stack, and deleting asks first. A stack never contains photos that the current filter leaves out. Exposure brackets look like bursts and are stacked as well.
 
 Below the folders, the sidebar has your **albums** and **saved searches**. `J` puts the current image or the selection into an album, or takes it out again; type a new name to create one. An album is only a list: the photos stay in their folders, which don't have to be part of the library, and deleting an album keeps them. Renaming or moving photos in imgview keeps them in their albums. Photos that another program has moved, or that are on a drive that isn't connected, are counted as *not found* until they are back or you right-click the album to forget them. Pressing `Del` in an album asks whether to remove the photo from the album or to delete the file. The **+** next to *Saved searches* stores the current folder or album with everything it is narrowed down to; opening it later shows what matches then.
 
@@ -122,6 +125,7 @@ All shortcuts can be changed in Settings (`Ctrl+,`). Right-click for a menu; *Se
 | Compare side by side (the selection, or this and the next image) | `C` |
 | In the comparison: other image / next frame / close | `Left`, `Right` / `Tab` or click / `Esc` |
 | Combine RAW+JPEG pairs | `Ctrl+J` |
+| Stack bursts in the library / open or close a stack | `Ctrl+U` / `U` |
 | Find identical files / similar images | `Ctrl+D` / `Ctrl+Shift+D` |
 | Select all but the first of each group found | `Ctrl+Shift+A` |
 | Select in the overview | Click, `Ctrl`/`Shift`+click, `Space`, `Ctrl+A` for all shown images |
@@ -130,6 +134,7 @@ All shortcuts can be changed in Settings (`Ctrl+,`). Right-click for a menu; *Se
 | Import from a memory card | `Ctrl+I` |
 | Toggle EXIF & histogram HUD | `I` |
 | Fullscreen | `F11` (or double-click) |
+| Show or hide the toolbar (for a single image in fullscreen, it starts hidden) | `Ctrl+T` |
 | Move to Recycle Bin / Trash (asks first for several images, or if the drive has no Recycle Bin) | `Delete` |
 | Settings | `Ctrl+,` |
 

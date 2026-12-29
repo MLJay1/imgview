@@ -177,13 +177,12 @@ impl AppCore {
     /// Call after the albums have changed.
     pub(crate) fn albums_changed(&mut self) {
         self.refresh_album_rows();
-        let order = self.config.sort_order();
         let Some(library) = &mut self.library else { return };
         if let Some(name) = &library.selection.album {
             if self.albums.album(name).is_none() {
                 library.selection.album = None;
             }
-            library.query(order, &self.albums);
+            library.query(&self.config, &self.albums);
         }
     }
 
@@ -264,23 +263,31 @@ impl AppCore {
     }
 
     /// Call before a file operation starts. In an album "delete" may just mean "not in this
-    /// album". `true` if the user is asked now; the operation comes back if it was meant.
+    /// album", and a closed stack is more than what can be seen. `true` if the user is asked now;
+    /// the operation comes back if it was meant.
     pub fn asks_before_delete(&mut self, op: &FileOp) -> bool {
         let confirmed = std::mem::take(&mut self.delete_confirmed);
         let album = self.library.as_ref().and_then(|l| l.selection.album.clone());
-        let Some(album) = album.filter(|_| op.kind == FileOpKind::Recycle && !confirmed) else {
+        if op.kind != FileOpKind::Recycle || confirmed {
             return false;
-        };
+        }
+        let (only_shown, stacked) = self.without_stacked(op);
+        if album.is_none() && stacked == 0 {
+            return false;
+        }
         let bin = if cfg!(windows) { "Recycle Bin" } else { "Trash" };
-        let name = truncate_middle(&album, 24);
-        let answers = vec![
-            (
-                format!("Only remove from the album {name}"),
-                Answer::TakeOut { album, images: op.paths.clone() },
-            ),
-            (format!("Move to the {bin}"), Answer::Recycle(op.clone())),
-            ("Cancel".to_string(), Answer::Cancel),
-        ];
+        let mut answers = Vec::new();
+        if let Some(album) = album {
+            let label = format!("Only remove from the album {}", truncate_middle(&album, 24));
+            answers.push((label, Answer::TakeOut { album, images: op.paths.clone() }));
+        }
+        if stacked > 0 {
+            let label = format!("Only the {} shown, not the {stacked} in closed stacks", only_shown.image_count());
+            answers.push((label, Answer::Recycle(only_shown)));
+        }
+        let all = if stacked > 0 { format!("all {} ", op.image_count()) } else { String::new() };
+        answers.push((format!("Move {all}to the {bin}"), Answer::Recycle(op.clone())));
+        answers.push(("Cancel".to_string(), Answer::Cancel));
         let question = format!("Delete {}?", op.describe_files());
         self.show_album_popup(Kind::Ask { question, answers }, "");
         true
@@ -370,7 +377,6 @@ impl AppCore {
         self.search_bar.cursor = what.text.chars().count();
         self.search_bar.query.clone_from(&what.text);
         self.folder_index.search_query = what.text;
-        let order = self.config.sort_order();
         if let Some(library) = &mut self.library {
             library.selection = Selection {
                 folder: what.folder,
@@ -381,7 +387,7 @@ impl AppCore {
                 lenses: what.lenses,
                 ranges: what.ranges,
             };
-            library.query(order, &self.albums);
+            library.query(&self.config, &self.albums);
         }
         SidebarOutcome::RebuildFilter
     }

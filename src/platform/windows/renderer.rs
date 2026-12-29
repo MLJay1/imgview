@@ -1771,7 +1771,7 @@ impl D2DRenderer {
                 };
                 self.draw_card(
                     &card,
-                    folder.card_name(path),
+                    (folder.card_name(path), folder.stack_badge(&card, path)),
                     self.thumb_cache.get(path),
                     ratings.get(path).unwrap_or(&unread),
                     highlight,
@@ -1806,7 +1806,7 @@ impl D2DRenderer {
     unsafe fn draw_card(
         &self,
         card: &GalleryItemLayout,
-        name: String,
+        (name, badge): (String, Option<(DipRect, String)>),
         entry: Option<&CachedThumbEntry>,
         rating_meta: &ImageRatingMeta,
         highlight: CardHighlight,
@@ -1941,6 +1941,17 @@ impl D2DRenderer {
                 );
             }
 
+            if let Some((rect, label)) = badge
+                && let Some(tr) = &self.text_res
+            {
+                let pill = to_rounded(rect, 4.0);
+                ctx.FillRoundedRectangle(&pill, &self.dev.brushes.badge_bg_brush);
+                let t = &self.theme;
+                let edge = self.color_brush(if is_hovered { t.knob } else { t.badge_edge });
+                ctx.DrawRoundedRectangle(&pill, edge, 1.0, None);
+                draw_text(ctx, &label, &tr.small_center, rect, self.color_brush(t.knob), true);
+            }
+
             if show_name
                 && let Some(tr) = &self.text_res
             {
@@ -1980,6 +1991,7 @@ impl D2DRenderer {
                 let selected = state.is_selected(path);
                 let hover = match state.hovered {
                     Some(OverviewHit::Card { index: h, on_check }) if h == index => Some(on_check),
+                    Some(OverviewHit::Stack(h)) if h == index => Some(false),
                     _ => None,
                 };
                 let highlight = if selected {
@@ -1997,7 +2009,7 @@ impl D2DRenderer {
                     .or_else(|| self.thumb_cache.get(path));
                 self.draw_card(
                     &card,
-                    folder.card_name(path),
+                    (folder.card_name(path), folder.stack_badge(&card, path)),
                     entry,
                     ratings.get(path).unwrap_or(&unread),
                     highlight,
@@ -3386,7 +3398,7 @@ mod tests {
                         state: &state,
                         grid,
                         bar: OverviewBar::new(cw, ch, selected, total, size),
-                        status: status_text(selected, total, total, 0),
+                        status: status_text((selected, 0), total, total, 0),
                         empty_text: "",
                         show_names: filenames,
                     }),

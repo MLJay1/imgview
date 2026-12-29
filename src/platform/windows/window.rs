@@ -1699,6 +1699,13 @@ impl WindowState {
                 self.show_toast(message);
                 DeferredOp::SetTitle(self.format_current_title())
             }
+            Action::ToggleBursts => {
+                let message = self.core.toggle_bursts();
+                self.rebuild_gallery_filter_and_search();
+                self.show_toast(message);
+                DeferredOp::SetTitle(self.format_current_title())
+            }
+            Action::ToggleStack => self.toggle_stack(None),
             Action::MoveToFolder => self.pick_transfer_folder(false),
             Action::NextImage => {
                 let overflow = self.config.gallery_overflow;
@@ -1766,11 +1773,8 @@ impl WindowState {
                 DeferredOp::SetTitle(self.format_current_title())
             }
             Action::ToggleFullscreen => {
-                let enter = !self.fullscreen;
-                self.fullscreen = enter;
-                if enter {
-                    self.fullscreen_gallery_override = false;
-                }
+                self.core.toggle_fullscreen();
+                let enter = self.fullscreen;
                 self.refit_if_needed();
                 self.invalidate();
                 DeferredOp::SetFullscreen {
@@ -1857,11 +1861,7 @@ impl WindowState {
                 }
             }
             Action::ToggleToolbar => {
-                self.config.toolbar_visible = !self.config.toolbar_visible;
-                if !self.config.toolbar_visible {
-                    self.close_menus();
-                }
-                self.save_config();
+                self.core.toggle_toolbar();
                 self.refit_if_needed();
                 self.relayout_overview();
                 self.invalidate();
@@ -2571,6 +2571,8 @@ impl WindowState {
             | Action::EditTags
             | Action::AddToAlbum
             | Action::TogglePairs
+            | Action::ToggleBursts
+            | Action::ToggleStack
             | Action::RenameFiles
             | Action::Export
             | Action::ImportPhotos
@@ -2694,9 +2696,8 @@ impl WindowState {
     }
 
     fn overview_hit(&self, x_dip: f32, y_dip: f32) -> Option<OverviewHit> {
-        let ov = self.overview.as_ref()?;
-        let bar = self.overview_bar(ov.ui.selected_count());
-        ov.ui.hit_test(&self.overview_grid(), &bar, x_dip, y_dip)
+        let (client_w_dip, client_h_dip) = self.renderer.client_size_dip();
+        self.core.overview_hit(client_w_dip, client_h_dip, x_dip, y_dip)
     }
 
     fn overview_mouse_down(&mut self, x_dip: f32, y_dip: f32, wparam: WPARAM, double: bool) -> DeferredOp {
@@ -2738,6 +2739,8 @@ impl WindowState {
             Some(OverviewHit::Card { index, on_check }) => {
                 ov.ui.click(items, index, ctrl || on_check, shift);
             }
+            Some(OverviewHit::Stack(_)) if double => {}
+            Some(OverviewHit::Stack(index)) => return self.toggle_stack(Some(index)),
             Some(OverviewHit::Scrollbar) => {
                 ov.ui.grab_scrollbar(&grid, y_dip);
                 self.request_visible_thumbnails();
@@ -2750,6 +2753,15 @@ impl WindowState {
         }
         self.invalidate();
         DeferredOp::None
+    }
+
+    /// Opens or closes the stack of a card, or of the current photo.
+    fn toggle_stack(&mut self, index: Option<usize>) -> DeferredOp {
+        match self.core.toggle_stack(index) {
+            Ok(()) => self.rebuild_gallery_filter_and_search(),
+            Err(message) => self.show_toast(message),
+        }
+        DeferredOp::SetTitle(self.format_current_title())
     }
 
     fn press_overview_button(&mut self, button: OverviewButton) -> DeferredOp {
@@ -2784,7 +2796,7 @@ impl WindowState {
             return DeferredOp::ShowMenu { at: screen, right_align: false, entries };
         }
         let hit = self.overview_hit(x_dip, y_dip);
-        if let Some(OverviewHit::Card { index, .. }) = hit {
+        if let Some(OverviewHit::Card { index, .. } | OverviewHit::Stack(index)) = hit {
             let core = &mut self.core;
             if let Some(ov) = core.overview.as_mut()
                 && core

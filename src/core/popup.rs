@@ -89,7 +89,7 @@ impl AppCore {
         if self.export.is_some() {
             self.export_click(client_w_dip, x, y)
         } else if self.import.is_some() {
-            self.import_click(client_w_dip, x, y)
+            self.import_click(client_w_dip, client_h_dip, x, y)
         } else if self.album_popup.is_some() {
             self.album_popup_click(client_w_dip, x, y)
         } else if self.rename.is_some() {

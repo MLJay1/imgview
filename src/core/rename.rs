@@ -6,7 +6,7 @@
 
 use crate::core::app::AppCore;
 use crate::core::catalog::short_hash;
-use crate::core::dates::is_date;
+use crate::core::dates::{is_date, month_name};
 use crate::core::decode::{contain_decoder_panic, format_system_time_utc_approx, read_capture_info};
 use crate::core::overview::{base_len, fold_name, FileOp, FileOpKind};
 use crate::core::paint::{Ink, Panel, Shape, TextStyle};
@@ -150,6 +150,8 @@ pub(crate) enum Part {
     Text(String),
     /// Characters of the capture date.
     Date(std::ops::Range<usize>),
+    /// `May`
+    Month,
     /// Digits and first number.
     Seq(usize, usize),
     Orig,
@@ -183,6 +185,7 @@ pub(crate) fn parse_pattern(pattern: &str) -> Result<Vec<Part>, String> {
             "mm" => Part::Date(14..16),
             _ => match name.to_ascii_lowercase().as_str() {
                 "yyyy" => Part::Date(0..4),
+                "month" => Part::Month,
                 "dd" => Part::Date(8..10),
                 "hh" => Part::Date(11..13),
                 "ss" => Part::Date(17..19),
@@ -215,6 +218,10 @@ pub(crate) fn expand(parts: &[Part], picture: &Picture, index: usize) -> String 
         match part {
             Part::Text(text) => out.push_str(text),
             Part::Date(range) => out.push_str(picture.taken.get(range.clone()).unwrap_or("00")),
+            Part::Month => {
+                let month = picture.taken.get(5..7).and_then(|m| m.parse().ok()).and_then(month_name);
+                out.push_str(month.unwrap_or("Unknown"));
+            }
             Part::Seq(digits, start) => out.push_str(&format!("{:0digits$}", start + index)),
             Part::Orig => {
                 let name = first.file_name().unwrap_or_default().to_string_lossy();
@@ -720,6 +727,7 @@ impl AppCore {
             rekey(&mut view.groups, renamed);
         }
         index.pairs = index.pairs.iter().map(|(a, b)| (renamed(a), renamed(b))).collect();
+        index.stacks.rename(renamed);
         self.current_path = self.current_path.as_ref().map(renamed);
         if let Some(ov) = self.overview.as_mut() {
             ov.ui.rename(renamed);

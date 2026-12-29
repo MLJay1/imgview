@@ -353,9 +353,16 @@ impl OverviewBar {
     }
 }
 
-/// Left-hand text of the action bar.
-pub fn status_text(selected: usize, shown: usize, total: usize, ratings_left: usize) -> String {
-    let mut text = if selected > 0 {
+/// Left-hand text of the action bar. `stacked` images are hidden behind the selected ones.
+pub fn status_text(
+    (selected, stacked): (usize, usize),
+    shown: usize,
+    total: usize,
+    ratings_left: usize,
+) -> String {
+    let mut text = if stacked > 0 {
+        format!("{selected} of {shown} selected ({})", plural(selected + stacked))
+    } else if selected > 0 {
         format!("{selected} of {shown} selected")
     } else if shown == total {
         format!("{total} image{}", if total == 1 { "" } else { "s" })
@@ -371,6 +378,8 @@ pub fn status_text(selected: usize, shown: usize, total: usize, ratings_left: us
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverviewHit {
     Card { index: usize, on_check: bool },
+    /// Mark of a burst; opens or closes its stack.
+    Stack(usize),
     Button(OverviewButton),
     Scrollbar,
 }
@@ -500,6 +509,15 @@ impl OverviewState {
             self.selected.insert(p.clone());
             self.anchor = Some(p.clone());
             self.set_cursor(items, index);
+        }
+    }
+
+    /// Makes this the current image without losing a selection of several.
+    pub fn focus(&mut self, items: &[PathBuf], index: usize) {
+        if self.selected.len() > 1 {
+            self.set_cursor(items, index);
+        } else {
+            self.select_only(items, index);
         }
     }
 

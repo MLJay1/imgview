@@ -367,7 +367,7 @@ impl AppCore {
             return Err("Cancelling the export…");
         }
         let images = if self.edits_selection() {
-            self.overview_targets_ready()?
+            self.chosen_with_stacked()?
         } else {
             self.edited_path().map(|p| vec![p]).ok_or("No image open")?
         };

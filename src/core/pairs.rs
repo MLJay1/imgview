@@ -105,9 +105,9 @@ impl FolderIndex {
         self.pairs.get(path).map(PathBuf::as_path)
     }
 
-    /// Images in the folder, before filtering. A pair counts once.
+    /// Images in the folder, before filtering. Pairs and closed stacks count once.
     pub fn total(&self) -> usize {
-        self.all_items.len() - self.pairs.len()
+        self.all_items.len() - self.pairs.len() - self.stacks.hidden_count()
     }
 }
 
@@ -189,7 +189,7 @@ impl AppCore {
     /// Everything a file operation on the current image or the overview selection affects.
     pub fn file_op_targets(&mut self) -> Result<Vec<PathBuf>, &'static str> {
         let paths = match (&self.overview, &self.current_path) {
-            (Some(_), _) => self.overview_targets_ready()?,
+            (Some(_), _) => self.chosen_with_stacked()?,
             (None, Some(path)) => vec![path.clone()],
             (None, None) => return Err("No image open"),
         };

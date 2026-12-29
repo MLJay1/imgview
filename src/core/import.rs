@@ -29,6 +29,18 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_IMPORT_PATTERN: &str = "{YYYY}/{YYYY}-{MM}-{DD}";
+/// Ways to sort photos into folders that many people use.
+const PRESETS: [&str; 9] = [
+    DEFAULT_IMPORT_PATTERN,
+    "{YYYY}/{MM}/{DD}",
+    "{YYYY}/{MM}",
+    "{YYYY}/{MM} {Month}",
+    "{YYYY}/{YYYY}-{MM}-{DD}/{Camera}",
+    "{Camera}/{YYYY}/{YYYY}-{MM}-{DD}",
+    "{YYYY}-{MM}-{DD}",
+    "{YYYY}",
+    "",
+];
 const COPIERS: usize = 2;
 const READERS: usize = 4;
 const BLOCK: usize = 1 << 20;
@@ -39,6 +51,7 @@ const PROGRESS_EVERY: Duration = Duration::from_millis(500);
 const SPARE_SPACE: u64 = 64 << 20;
 const CARD_W: f32 = 580.0;
 const ROW_H: f32 = 28.0;
+const PRESET_H: f32 = 26.0;
 const MAX_ROWS: usize = 3;
 const MAX_ERRORS: usize = 8;
 
@@ -755,6 +768,8 @@ enum Hit {
     ChooseSource,
     Target(usize),
     ChooseTarget,
+    /// Opens and closes the list of patterns.
+    Presets,
     Start,
 }
 
@@ -793,6 +808,10 @@ pub struct ImportState {
     folders: Result<Vec<PathBuf>, String>,
     hovered: Option<Hit>,
     asking_for_source: bool,
+    /// Used for the last import.
+    last_pattern: String,
+    /// The highlighted entry of the list of patterns, while it is open.
+    preset: Option<usize>,
 }
 
 #[derive(Debug)]
@@ -828,6 +847,36 @@ impl ImportState {
             let pictures = self.scan().into_iter().flat_map(CardScan::new_pictures);
             pictures.map(|p| folder_for(&levels, &p.picture)).collect()
         });
+    }
+
+    /// The pattern used last comes first if it is an own one.
+    fn presets(&self) -> Vec<&str> {
+        let own = Some(self.last_pattern.as_str()).filter(|p| !PRESETS.contains(p));
+        own.into_iter().chain(PRESETS).collect()
+    }
+
+    /// Opens the list at the pattern in use.
+    fn open_presets(&mut self) {
+        let current = self.presets().iter().position(|p| *p == self.input.query);
+        self.preset = Some(current.unwrap_or(0));
+    }
+
+    fn choose_preset(&mut self, index: usize) {
+        if let Some(pattern) = self.presets().get(index).map(|p| p.to_string()) {
+            self.input.cursor = pattern.len();
+            self.input.query = pattern;
+            self.input.select_all = false;
+            self.plan();
+        }
+        self.preset = None;
+    }
+
+    /// The folder a pattern leads to, for the first new photo.
+    fn example(&self, pattern: &str) -> String {
+        let sample = Picture { taken: "2026/05/01 12:30:00".into(), camera: "Camera".into(), ..Default::default() };
+        let first = self.scan().and_then(|s| s.new_pictures().next()).map(|p| &p.picture);
+        let folder = parse_folders(pattern).and_then(|levels| folder_for(&levels, first.unwrap_or(&sample)));
+        folder.map_or_else(|e| e, |f| f.display().to_string())
     }
 
     fn problem(&self) -> Option<String> {
@@ -884,9 +933,22 @@ fn compute_layout(state: &ImportState, client_w_dip: f32, show_toolbar: bool) ->
     let lines = [0.0, 26.0, 46.0, 66.0].map(|y| DipRect::new(x + 14.0, input.bottom + 4.0 + y, w - 28.0, 18.0));
     let start = DipRect::new(x + 12.0, lines[3].bottom + 8.0, w - 24.0, 30.0);
     hits.push((start, Hit::Start));
+    let button = DipRect::new(input.right - 30.0, input.top + 2.0, 28.0, input.height() - 4.0);
+    hits.push((button, Hit::Presets));
     let footer = DipRect::new(x + 14.0, start.bottom + 12.0, w - 28.0, 18.0);
     let card = DipRect::new(x, top, w, footer.bottom + 6.0 - top);
     Layout { card, title, columns, hits, pattern_caption, input, lines, footer }
+}
+
+/// The open list of patterns below the input; higher up if the window is too small.
+fn preset_rows(state: &ImportState, client_w_dip: f32, client_h_dip: f32, show_toolbar: bool) -> (DipRect, Vec<DipRect>) {
+    let input = compute_layout(state, client_w_dip, show_toolbar).input;
+    let count = if state.preset.is_some() { state.presets().len() } else { 0 };
+    let h = count as f32 * PRESET_H + 8.0;
+    let top = (input.bottom + 3.0).min(client_h_dip - h - 8.0).max(8.0);
+    let card = DipRect::new(input.left, top, input.width(), h);
+    let row = |i: usize| DipRect::new(card.left + 4.0, top + 4.0 + i as f32 * PRESET_H, card.width() - 8.0, PRESET_H);
+    (card, (0..count).map(row).collect())
 }
 
 fn report_layout(lines: usize, client_w_dip: f32, show_toolbar: bool) -> DipRect {
@@ -930,6 +992,8 @@ impl AppCore {
             folders: Ok(Vec::new()),
             hovered: None,
             asking_for_source: false,
+            last_pattern: self.config.import_pattern.clone(),
+            preset: None,
         };
         state.plan();
         self.import = Some(Box::new(ImportPopup::Choose(state)));
@@ -1008,13 +1072,30 @@ impl AppCore {
 
     pub(crate) fn import_key(&mut self, key: &TextKey) -> PopupOutcome {
         match key {
+            TextKey::Escape | TextKey::Enter | TextKey::Up | TextKey::Down
+                if let Some(state) = self.import_state()
+                    && let Some(index) = state.preset =>
+            {
+                match key {
+                    TextKey::Enter => state.choose_preset(index),
+                    TextKey::Up => state.preset = Some(index.saturating_sub(1)),
+                    TextKey::Down => state.preset = Some((index + 1).min(state.presets().len() - 1)),
+                    _ => state.preset = None,
+                }
+            }
             TextKey::Escape => self.import = None,
+            TextKey::Down => {
+                if let Some(state) = self.import_state() {
+                    state.open_presets();
+                }
+            }
             TextKey::Enter if self.import_state().is_none() => self.import = None,
             TextKey::Enter => return self.start_import(),
             _ => {
                 if let Some(state) = self.import_state()
                     && state.input.edit(key)
                 {
+                    state.preset = None;
                     state.plan();
                 }
             }
@@ -1028,12 +1109,36 @@ impl AppCore {
         layout.hits.iter().find(|(rect, _)| rect.contains(x, y)).map(|(_, hit)| *hit)
     }
 
-    pub(crate) fn import_hover(&mut self, client_w_dip: f32, x: f32, y: f32) -> bool {
+    /// The pattern in the open list below the mouse.
+    fn preset_at(&self, w: f32, h: f32, x: f32, y: f32) -> Option<usize> {
+        let ImportPopup::Choose(state) = self.import.as_deref()? else { return None };
+        let (_, rows) = preset_rows(state, w, h, self.is_toolbar_shown());
+        rows.iter().position(|row| row.contains(x, y))
+    }
+
+    pub(crate) fn import_hover(&mut self, client_w_dip: f32, client_h_dip: f32, x: f32, y: f32) -> bool {
+        let preset = self.preset_at(client_w_dip, client_h_dip, x, y);
+        if let Some(state) = self.import_state()
+            && state.preset.is_some()
+        {
+            state.hovered = None;
+            return preset.is_some() && std::mem::replace(&mut state.preset, preset) != preset;
+        }
         let hit = self.import_hit(client_w_dip, x, y);
         self.import_state().is_some_and(|s| std::mem::replace(&mut s.hovered, hit) != hit)
     }
 
-    pub(crate) fn import_click(&mut self, client_w_dip: f32, x: f32, y: f32) -> PopupOutcome {
+    pub(crate) fn import_click(&mut self, client_w_dip: f32, client_h_dip: f32, x: f32, y: f32) -> PopupOutcome {
+        let preset = self.preset_at(client_w_dip, client_h_dip, x, y);
+        if let Some(state) = self.import_state()
+            && state.preset.take().is_some()
+        {
+            // A click somewhere else only closes the list.
+            if let Some(index) = preset {
+                state.choose_preset(index);
+            }
+            return PopupOutcome::Redraw;
+        }
         let hit = self.import_hit(client_w_dip, x, y);
         let toolbar = self.is_toolbar_shown();
         let card = match self.import.as_deref() {
@@ -1061,6 +1166,9 @@ impl AppCore {
             Some(Hit::ChooseTarget) => {
                 state.asking_for_source = false;
                 return PopupOutcome::AskFolder("Import photos to…", state.target.clone().or(start_at));
+            }
+            Some(Hit::Presets) => {
+                state.open_presets();
             }
             Some(Hit::Start) => return self.start_import(),
             None => {}
@@ -1155,6 +1263,9 @@ impl AppCore {
         for (rect, text) in layout.columns.into_iter().zip(["FROM", "TO"]) {
             p.text(rect, text, TextStyle::Small, Ink::Muted);
         }
+        let i = layout.input;
+        let border = if state.folders.is_ok() { Ink::AccentBorder } else { Ink::Red };
+        p.boxed(i, 6.0, Some(Ink::Pill), Some((border, 1.2)));
         let sources = state.sources();
         for &(rect, hit) in &layout.hits {
             let chars = ((rect.width() - 20.0) / 6.6).max(5.0) as usize;
@@ -1169,6 +1280,13 @@ impl AppCore {
                 }
                 Hit::ChooseSource => ("Choose folder…".to_string(), false),
                 Hit::ChooseTarget => ("Other folder…".to_string(), false),
+                Hit::Presets => {
+                    if state.hovered == Some(hit) || state.preset.is_some() {
+                        p.boxed(rect, 5.0, Some(Ink::Hover), None);
+                    }
+                    p.text(rect, "▾", TextStyle::BodyCenter, Ink::Text);
+                    continue;
+                }
                 Hit::Start => {
                     let new = state.scan().map_or(0, |s| s.new_pictures().count());
                     let label = if new > 0 { format!("Import {}", count(new, "photo")) } else { "Import".into() };
@@ -1184,11 +1302,8 @@ impl AppCore {
             p.text(text, truncate_middle(&label, chars), TextStyle::Small, ink);
         }
         p.caption(layout.pattern_caption, "SUBFOLDERS");
-        let i = layout.input;
-        let border = if state.folders.is_ok() { Ink::AccentBorder } else { Ink::Red };
-        p.boxed(i, 6.0, Some(Ink::Pill), Some((border, 1.2)));
         p.shapes.push(Shape::Input {
-            rect: DipRect::new(i.left + 9.0, i.top, i.width() - 18.0, i.height()),
+            rect: DipRect::new(i.left + 9.0, i.top, i.width() - 44.0, i.height()),
             text: state.input.query.clone(),
             placeholder: "All photos directly in the folder",
             cursor: state.input.cursor,
@@ -1235,7 +1350,28 @@ impl AppCore {
                 }
             }
         }
-        p.footer(layout.footer, "{YYYY} {MM} {DD} {Camera} {Folder}  •  Enter import  •  Esc close");
+        p.footer(layout.footer, "{YYYY} {MM} {Month} {DD} {Camera} {Folder}  •  ↓ list  •  Enter import  •  Esc close");
+        Some(p)
+    }
+
+    /// The list of patterns, while it is open.
+    pub(crate) fn preset_panel(&self, client_w_dip: f32, client_h_dip: f32) -> Option<Panel> {
+        let ImportPopup::Choose(state) = self.import.as_deref()? else { return None };
+        let highlighted = state.preset?;
+        let (card, rows) = preset_rows(state, client_w_dip, client_h_dip, self.is_toolbar_shown());
+        let mut p = Panel::new(card);
+        let chars = (card.width() * 0.5 / 6.6) as usize;
+        for (i, (row, pattern)) in rows.into_iter().zip(state.presets()).enumerate() {
+            if i == highlighted {
+                p.boxed(row, 5.0, Some(Ink::Accent), None);
+            }
+            let label = if pattern.is_empty() { "No subfolders" } else { pattern };
+            let half = row.width() * 0.5;
+            let left = DipRect::new(row.left + 8.0, row.top, half - 8.0, PRESET_H);
+            let right = DipRect::new(row.left + half + 8.0, row.top, half - 16.0, PRESET_H);
+            p.text(left, truncate_middle(label, chars), TextStyle::Small, Ink::Text);
+            p.text(right, truncate_middle(&state.example(pattern), chars), TextStyle::Small, Ink::Muted);
+        }
         Some(p)
     }
 }
@@ -1352,7 +1488,9 @@ mod tests {
         let day = dir.lib().join("2026/2026-05-01");
         fs::create_dir_all(&day).unwrap();
         fs::write(day.join("A.JPG"), noise(77, 3 * BLOCK / 2)).unwrap();
-        fs::write(day.join("c.jpg"), b"another photo").unwrap();
+        // Windows doesn't tell upper from lower case.
+        let other = if cfg!(windows) { "c.jpg" } else { "C.jpg" };
+        fs::write(day.join(other), b"another photo").unwrap();
         let (card, before) = (dir.files("card"), dir.files("lib"));
 
         let pictures: [&[&str]; 3] = [&["A.CR3", "A.JPG", "A.xmp"], &["B.JPG"], &["C.CR3"]];
@@ -1362,7 +1500,7 @@ mod tests {
         assert_eq!(first.summary(), (vec!["Imported 3 photos".to_string()], true));
         let after = dir.files("lib");
         assert!(before.iter().all(|file| after.contains(file)));
-        let names = ["A (1).CR3", "A (1).JPG", "A (1).xmp", "A.JPG", "B.JPG", "C (1).CR3", "c.jpg"];
+        let names = ["A (1).CR3", "A (1).JPG", "A (1).xmp", "A.JPG", "B.JPG", "C (1).CR3", other];
         assert_eq!(dir.names("lib"), names.map(|n| format!("2026/2026-05-01/{n}")));
         assert_eq!(fs::read(day.join("A (1).CR3")).unwrap(), fs::read(dir.card("A.CR3")).unwrap());
         let age = fs::metadata(day.join("A (1).CR3")).unwrap().modified().unwrap().elapsed().unwrap();
@@ -1458,6 +1596,8 @@ mod tests {
         assert_eq!(folder(DEFAULT_IMPORT_PATTERN).unwrap(), "2026/2026-05-01");
         assert_eq!(folder(r" {Camera}\{MM}/ ").unwrap(), "R7/05");
         assert_eq!(folder("").unwrap(), "");
+        assert_eq!(folder("{YYYY}/{MM} {Month}").unwrap(), "2026/05 May");
+        assert!(PRESETS.iter().all(|p| folder(p).is_ok()));
         for wrong in ["{Seq}", "{Orig}/{YYYY}", "../{YYYY}", "a:b", "{Nope}", "CON"] {
             assert!(folder(wrong).is_err(), "{wrong}");
         }
@@ -1504,6 +1644,34 @@ mod tests {
         assert!(has("Import 1 photo") && has("has them already: 1") && has("EOS"), "{panel:?}");
         assert!(has("Not imported: 1 video, 1 other file"), "{panel:?}");
 
+        // The list of patterns starts with the own one, and a click next to it only closes it.
+        let input = core.import_state().map(|s| compute_layout(s, 1000.0, true).input).unwrap();
+        let click = |core: &mut AppCore, x: f32, y: f32| core.import_click(1000.0, 800.0, x, y);
+        click(&mut core, input.right - 10.0, input.top + 10.0);
+        let list = core.preset_panel(1000.0, 800.0).unwrap();
+        let row = |text: &str| {
+            let found = list.shapes.iter().find_map(|s| match s {
+                Shape::Text { rect, text: t, .. } if t == text => Some(*rect),
+                _ => None,
+            });
+            found.unwrap_or_else(|| panic!("no {text}: {list:?}"))
+        };
+        assert!(row("{Folder}").top < row("{YYYY}/{MM}").top);
+        click(&mut core, 5.0, 5.0);
+        assert!(core.import.is_some() && core.preset_panel(1000.0, 800.0).is_none());
+        for (pattern, keys) in [("{YYYY}/{MM}", 0), ("{Folder}", 1)] {
+            core.import_key(&TextKey::Down);
+            if keys == 0 {
+                click(&mut core, row(pattern).left, row(pattern).top + 3.0);
+            } else {
+                assert_eq!(core.import_state().unwrap().preset, Some(3), "starts at the one in use");
+                core.import_key(&TextKey::Down);
+                (0..4).for_each(|_| drop(core.import_key(&TextKey::Up)));
+                core.import_key(&TextKey::Enter);
+            }
+            assert_eq!(core.import_state().unwrap().input.query, pattern);
+        }
+
         let state = core.import_state().unwrap();
         state.target = Some(dir.0.join("card/DCIM"));
         assert!(!state.can_start(), "not onto the card itself");
@@ -1520,6 +1688,14 @@ mod tests {
         assert_eq!(dir.names("lib"), ["100/b.jpg", "100/b.xmp", "holiday.jpg"]);
         assert_eq!(core.config.library_folders, [dir.lib()]);
         assert_eq!(core.config.import_folder, Some(dir.lib()));
+        assert_eq!(core.config.import_pattern, "{Folder}");
+
+        // The next import starts with the same folders.
+        core.config.import_pattern = "{YYYY}".into();
+        core.tasks = None;
+        core.open_import();
+        let state = core.import_state().unwrap();
+        assert_eq!((state.input.query.as_str(), state.target.clone()), ("{YYYY}", Some(dir.lib())));
 
         // Problems get a popup.
         assert_eq!(core.finish_import(job, Some("The drive is full".into())), None);

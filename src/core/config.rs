@@ -198,6 +198,8 @@ pub enum Action {
     Export,
     AddToAlbum,
     ImportPhotos,
+    ToggleBursts,
+    ToggleStack,
 }
 
 impl Action {
@@ -267,6 +269,8 @@ impl Action {
             Self::SelectExtraCopies => "Select Extra Copies",
             Self::AddToAlbum => "Add to Album",
             Self::ImportPhotos => "Import from Memory Card",
+            Self::ToggleBursts => "Stack Bursts (Library)",
+            Self::ToggleStack => "Open / Close Burst Stack",
         }
     }
 }
@@ -281,7 +285,7 @@ impl Action {
         match self {
             NextImage | PrevImage | FirstImage | LastImage | StepBackBatch | StepForwardBatch
             | ToggleSearch | ToggleBrowse | ToggleFilterMenu | ClearFilters | ToggleSortMenu | ReverseSort
-            | TogglePairs | FindIdentical | FindSimilar | SelectExtraCopies => Self::GROUPS[0],
+            | TogglePairs | ToggleBursts | ToggleStack | FindIdentical | FindSimilar | SelectExtraCopies => Self::GROUPS[0],
             ZoomFit | Zoom100 | ZoomIn | ZoomOut | RotateCcw | RotateCw | FlipHorizontal
             | FlipVertical | ToggleRawDemosaic | ToggleCheckerboard | ToggleInfoHud
             | ToggleSlideshow | TogglePlayPause => Self::GROUPS[1],
@@ -721,6 +725,8 @@ pub struct AppConfig {
     pub date_headings: DateHeadings,
     /// Show a RAW file and the JPEG next to it as one image.
     pub stack_pairs: bool,
+    /// Show the photos of a burst as one image in the library.
+    pub stack_bursts: bool,
     /// Used last for renaming.
     pub rename_pattern: String,
     /// Used last for exporting.
@@ -790,6 +796,7 @@ impl Default for AppConfig {
             sort_descending: false,
             date_headings: DateHeadings::Day,
             stack_pairs: false,
+            stack_bursts: false,
             rename_pattern: crate::core::rename::DEFAULT_RENAME_PATTERN.to_string(),
             export: ExportOptions::default(),
             import_folder: None,
@@ -944,6 +951,8 @@ pub fn default_keybinds() -> BTreeMap<Action, KeyChord> {
     map.insert(Action::Compare, KeyChord::new("C"));
     map.insert(Action::Export, KeyChord::ctrl("E"));
     map.insert(Action::ImportPhotos, KeyChord::ctrl("I"));
+    map.insert(Action::ToggleBursts, KeyChord::ctrl("U"));
+    map.insert(Action::ToggleStack, KeyChord::new("U"));
     map.insert(Action::FindIdentical, KeyChord::ctrl("D"));
     map.insert(Action::FindSimilar, KeyChord::ctrl_shift("D"));
     map.insert(Action::SelectExtraCopies, KeyChord::ctrl_shift("A"));

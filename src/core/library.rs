@@ -8,7 +8,7 @@ use crate::core::catalog::{
     cache_dir, is_as_shown, CatalogEvent, CatalogWorker, Facet, FacetNode, KnownPhoto, LibraryView,
     Selection,
 };
-use crate::core::config::{Action, RemoveButton};
+use crate::core::config::{Action, AppConfig, RemoveButton};
 use crate::core::dates::date_text;
 use crate::core::library_folders::{Added, LibraryFolders};
 use crate::core::menu::{MenuCommand, MenuEntry};
@@ -214,12 +214,13 @@ impl LibraryCore {
         rows
     }
 
-    pub(crate) fn query(&mut self, order: crate::core::config::SortOrder, albums: &AlbumStore) {
+    pub(crate) fn query(&mut self, config: &AppConfig, albums: &AlbumStore) {
         self.query_id = next_id();
         let album = self.selection.album.as_ref().map(|name| {
             Arc::new(AlbumImages::new(albums.album(name).map_or(&[], |a| a.images.as_slice())))
         });
-        self.worker.show(self.query_id, self.selection.clone(), album, order);
+        let (order, bursts) = (config.sort_order(), config.stack_bursts);
+        self.worker.show(self.query_id, self.selection.clone(), album, order, bursts);
     }
 
     pub(crate) fn known_photos(&self) -> Receiver<Vec<KnownPhoto>> {
@@ -370,7 +371,7 @@ impl AppCore {
             last_scan: Instant::now(),
         };
         self.albums.reload();
-        library.query(self.config.sort_order(), &self.albums);
+        library.query(&self.config, &self.albums);
         self.library = Some(Box::new(library));
     }
 
@@ -446,6 +447,7 @@ impl AppCore {
         }
         let index = &mut self.folder_index;
         index.days = view.days;
+        index.stacks.bursts = view.bursts;
         if self.overview.is_none() && index.by_rating.is_some() && index.all_items == view.items {
             // Only ratings have changed. The next image must not be another one because of that;
             // the grid is sorted again when it is opened.
@@ -459,10 +461,9 @@ impl AppCore {
 
     /// Shows the library in the current sort order. `false` if it isn't open.
     pub fn resort_library(&mut self) -> bool {
-        let order = self.config.sort_order();
         match &mut self.library {
             Some(library) => {
-                library.query(order, &self.albums);
+                library.query(&self.config, &self.albums);
                 true
             }
             None => false,
@@ -528,13 +529,13 @@ impl AppCore {
 
     /// Call after `config.library_folders` changed.
     pub fn sync_library_folders(&mut self) {
-        let (folders, order) = (self.config.library(), self.config.sort_order());
+        let folders = self.config.library();
         if let Some(library) = &mut self.library {
             library.worker.set_folders(folders.clone());
             let chosen = &mut library.selection.folder;
             if chosen.as_ref().is_some_and(|f| !folders.leads_to(f)) {
                 *chosen = None;
-                library.query(order, &self.albums);
+                library.query(&self.config, &self.albums);
             }
         }
     }
@@ -690,14 +691,13 @@ impl AppCore {
         let (folders, chosen) = self.folder_undo.take()?;
         self.forget_selected_images();
         self.change_library(folders);
-        let order = self.config.sort_order();
         if let Some(library) = &mut self.library
             && library.selection.folder.is_none()
             && library.selection.album.is_none()
             && chosen.is_some()
         {
             library.selection.folder = chosen;
-            library.query(order, &self.albums);
+            library.query(&self.config, &self.albums);
         }
         Some(PopupOutcome::Toast("The folder is back in the library".into()))
     }
@@ -849,23 +849,21 @@ impl AppCore {
             return false;
         }
         self.forget_selected_images();
-        let order = self.config.sort_order();
         if let Some(library) = &mut self.library {
             library.selection.toggle(facet);
-            library.query(order, &self.albums);
+            library.query(&self.config, &self.albums);
         }
         true
     }
 
     /// Shows everything in the chosen folder. `false` if that was the case already.
     pub(crate) fn clear_library_choices(&mut self) -> bool {
-        let order = self.config.sort_order();
         let Some(library) = self.library.as_mut().filter(|l| l.selection.is_narrowed()) else {
             return false;
         };
         let Selection { folder, album, .. } = std::mem::take(&mut library.selection);
         library.selection = Selection { folder, album, ..Default::default() };
-        library.query(order, &self.albums);
+        library.query(&self.config, &self.albums);
         true
     }
 

@@ -44,7 +44,7 @@ pub fn file_date(nanos: u128) -> String {
     format_system_time_utc_approx(time).unwrap_or_default()
 }
 
-fn month_name(month: u32) -> Option<&'static str> {
+pub(crate) fn month_name(month: u32) -> Option<&'static str> {
     const MONTHS: [&str; 12] = [
         "January", "February", "March", "April", "May", "June", "July", "August", "September",
         "October", "November", "December",
