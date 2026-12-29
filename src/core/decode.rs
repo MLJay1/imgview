@@ -1,4 +1,5 @@
 use crate::core::canvas::ViewTransform;
+use crate::core::shot::Shot;
 use image::{AnimationDecoder, ImageDecoder};
 use jxl_oxide::{AuxBoxData, EnumColourEncoding, JxlImage, RenderingIntent};
 use qcms::{DataType, Intent, Profile, Transform};
@@ -277,6 +278,10 @@ struct ExifSummary {
     date_taken: Option<String>,
     exif_color_space: Option<String>,
     details: ExifDetails,
+    /// As in `Shot`.
+    iso: u32,
+    aperture: u32,
+    focal_length: u32,
 }
 
 fn combine_camera_name(make: Option<&str>, model: Option<&str>) -> Option<String> {
@@ -349,8 +354,7 @@ fn extract_exif_fields(exif: &exif::Exif) -> ExifSummary {
     let mut summary = ExifSummary {
         orientation: 1,
         date_taken: None,
-        exif_color_space: None,
-        details: ExifDetails::default(),
+        ..Default::default()
     };
 
     if let Some(field) = exif.get_field(exif::Tag::Orientation, exif::In::PRIMARY)
@@ -398,14 +402,18 @@ fn extract_exif_fields(exif: &exif::Exif) -> ExifSummary {
         && let Some(r) = v.first()
         && r.denom != 0
     {
-        summary.details.focal_length = format_focal_mm(f64::from(r.num) / f64::from(r.denom));
+        let mm = f64::from(r.num) / f64::from(r.denom);
+        summary.details.focal_length = format_focal_mm(mm);
+        summary.focal_length = mm.round() as u32;
     }
     if let Some(field) = exif.get_field(exif::Tag::FNumber, exif::In::PRIMARY)
         && let exif::Value::Rational(ref v) = field.value
         && let Some(r) = v.first()
         && r.denom != 0
     {
-        summary.details.aperture = format_aperture(f64::from(r.num) / f64::from(r.denom));
+        let fnum = f64::from(r.num) / f64::from(r.denom);
+        summary.details.aperture = format_aperture(fnum);
+        summary.aperture = (fnum * 10.0).round() as u32;
     }
     if let Some(field) = exif.get_field(exif::Tag::ExposureTime, exif::In::PRIMARY)
         && let exif::Value::Rational(ref v) = field.value
@@ -418,6 +426,7 @@ fn extract_exif_fields(exif: &exif::Exif) -> ExifSummary {
         && iso > 0
     {
         summary.details.iso = Some(format!("ISO {iso}"));
+        summary.iso = iso;
     }
     if let Some(field) = exif.get_field(exif::Tag::ExposureBiasValue, exif::In::PRIMARY)
         && let exif::Value::SRational(ref v) = field.value
@@ -494,9 +503,9 @@ fn read_exif_blocks(path: &Path, embedded: Option<&[u8]>) -> Vec<exif::Exif> {
     block.into_iter().collect()
 }
 
-/// Capture date (`2026/05/01 12:30:00`) and camera, read from the header of the file only.
+/// Capture date (`2026/05/01 12:30:00`) and camera data, read from the header of the file only.
 /// `embedded` is the EXIF block if the caller has it already.
-pub fn read_capture_info(path: &Path, embedded: Option<&[u8]>) -> (Option<String>, Option<String>) {
+pub fn read_capture_info(path: &Path, embedded: Option<&[u8]>) -> (Option<String>, Shot) {
     let is_cr3 = embedded.is_none() && is_cr3_extension(path);
     let summary = if is_cr3 {
         crate::core::cr3::parse_cr3_header(path, false)
@@ -505,7 +514,16 @@ pub fn read_capture_info(path: &Path, embedded: Option<&[u8]>) -> (Option<String
     } else {
         read_exif_blocks(path, embedded).first().map(extract_exif_fields).unwrap_or_default()
     };
-    (summary.date_taken, summary.details.camera)
+    // Cameras write "----" for a lens they don't know.
+    let lens = summary.details.lens.filter(|l| l.contains(char::is_alphanumeric));
+    let shot = Shot {
+        camera: summary.details.camera.unwrap_or_default(),
+        lens: lens.unwrap_or_default(),
+        iso: summary.iso,
+        aperture: summary.aperture,
+        focal_length: summary.focal_length,
+    };
+    (summary.date_taken, shot)
 }
 
 /// All EXIF fields of an image. `embedded` is the EXIF block if the caller has it already.
@@ -1225,7 +1243,11 @@ fn develop_raw_fallback(raw_image: &RawImage) -> Result<(u32, u32, Vec<u8>), Str
 }
 
 fn merge_exif_summaries(primary: ExifSummary, secondary: ExifSummary) -> ExifSummary {
+    let known = |first: u32, second: u32| if first > 0 { first } else { second };
     ExifSummary {
+        iso: known(secondary.iso, primary.iso),
+        aperture: known(secondary.aperture, primary.aperture),
+        focal_length: known(secondary.focal_length, primary.focal_length),
         orientation: if primary.orientation > 1 {
             primary.orientation
         } else {
@@ -3659,6 +3681,40 @@ mod tests {
         assert!(prvw.meta.exif_details.iso.is_some(), "CMT2 ISO expected");
         assert!(prvw.meta.exif_details.focal_length.is_some(), "CMT2 focal length expected");
         assert!(prvw.meta.date_label.is_some(), "CR3 date expected");
+    }
+
+    #[test]
+    fn capture_info_has_lens_and_settings() {
+        use exif::{Field, In, Rational, Tag, Value};
+        let field = |tag, value| Field { tag, ifd_num: In::PRIMARY, value };
+        let ratio = |num, denom| Value::Rational(vec![Rational { num, denom }]);
+        let read = |lens: &str| {
+            let fields = [
+                field(Tag::Model, Value::Ascii(vec![b"X100V".to_vec()])),
+                field(Tag::LensModel, Value::Ascii(vec![lens.into()])),
+                field(Tag::PhotographicSensitivity, Value::Short(vec![640])),
+                field(Tag::FNumber, ratio(28, 10)),
+                field(Tag::FocalLength, ratio(231, 10)),
+            ];
+            let mut writer = exif::experimental::Writer::new();
+            fields.iter().for_each(|f| writer.push_field(f));
+            let mut tiff = Cursor::new(Vec::new());
+            writer.write(&mut tiff, true).unwrap();
+            read_capture_info(Path::new("a.jpg"), Some(tiff.get_ref())).1
+        };
+        let shot = read("23mm F2");
+        assert_eq!((shot.camera.as_str(), shot.lens.as_str()), ("X100V", "23mm F2"));
+        assert_eq!((shot.iso, shot.aperture, shot.focal_length), (640, 28, 23));
+        assert_eq!(read("----").lens, "", "not a lens");
+
+        for name in ["1L3A0076.CR3", "DSC00910.ARW", "DSC05828.JPG"] {
+            let path = Path::new("test_assets").join(name);
+            let Ok((_, embedded)) = crate::core::metadata::read_metadata_and_exif(&path) else { continue };
+            let shot = read_capture_info(&path, embedded.as_deref()).1;
+            println!("{name}: {shot:?}");
+            assert!(!shot.camera.is_empty() && !shot.lens.is_empty(), "{name}: {shot:?}");
+            assert!(shot.iso > 0 && shot.aperture > 0 && shot.focal_length > 0, "{name}: {shot:?}");
+        }
     }
 
     #[test]

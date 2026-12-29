@@ -159,7 +159,7 @@ pub(crate) fn section_of(facet: &Facet) -> usize {
         Facet::Folder(_) => 0,
         Facet::Tag(_) => 1,
         Facet::Date(_) => 2,
-        Facet::Camera(_) => 3,
+        Facet::Camera(_) | Facet::Lens(_) | Facet::Range(_) => 3,
         Facet::Album(_) => 4,
     }
 }
@@ -615,7 +615,9 @@ impl AppCore {
         }
         parts.extend(selection.album.clone());
         parts.extend(selection.dates.iter().map(|date| date_text(date)));
-        parts.extend(selection.cameras.iter().chain(&selection.tags).cloned());
+        parts.extend(selection.cameras.iter().chain(&selection.lenses).cloned());
+        parts.extend(selection.ranges.iter().map(|range| range.label()));
+        parts.extend(selection.tags.iter().cloned());
         Some(parts.join("  —  "))
     }
 
@@ -945,6 +947,7 @@ mod tests {
     use crate::core::metadata::{ImageRatingMeta, RecentSelfWrite};
     use crate::core::overview::OverviewState;
     use crate::core::popup::PopupOutcome;
+    use crate::core::shot::{Setting, Shot, ShotRange};
     use crate::core::tags::TagSet;
     use crate::core::ui::TextKey;
     use std::sync::mpsc::{channel, Receiver};
@@ -1122,6 +1125,26 @@ mod tests {
         w.settle();
         assert_eq!((w.shown().len(), bar_texts(&w.core)), (3, vec!["All photos".to_string()]));
         assert!(!w.core.is_list_narrowed());
+        // Camera data is below headings that can be folded.
+        let texts = |core: &AppCore| -> Vec<String> {
+            let shapes = core.browse_panel(W, H).shapes.into_iter();
+            shapes.filter_map(|s| if let Shape::Text { text, .. } = s { Some(text) } else { None }).collect()
+        };
+        assert!(!texts(&w.core).contains(&"Lens".to_string()));
+        w.core.library.as_mut().unwrap().nodes.push(FacetNode {
+            facet: Facet::Lens("35 mm".into()),
+            label: "35 mm".into(),
+            depth: 0,
+            has_children: false,
+            count: 1,
+            offline: false,
+        });
+        assert!(texts(&w.core).contains(&"35 mm".to_string()));
+        click_text(&mut w.core, true, "Lens");
+        assert!(!texts(&w.core).contains(&"35 mm".to_string()));
+        click_text(&mut w.core, true, "Lens");
+        click_text(&mut w.core, true, "35 mm");
+        assert_eq!(w.core.chosen().lenses, ["35 mm"]);
         w.core.popup_click(W, H, 5.0, H - 100.0);
         assert!(!w.core.is_popup_open());
     }
@@ -1367,6 +1390,11 @@ mod tests {
         w.core.folder_index.filter.jpeg_files = true;
         w.core.folder_index.search_query = "b.".into();
         w.core.resort_shown();
+        let low = Shot { iso: 100, ..Default::default() };
+        let chosen = &mut w.core.library.as_mut().unwrap().selection;
+        chosen.lenses = vec!["35 mm".into()];
+        chosen.ranges = vec![ShotRange::of(Setting::Iso, &low).unwrap()];
+        assert_eq!(bar_texts(&w.core)[..3], ["one", "35 mm", "ISO up to 200"]);
         let what = w.core.current_search();
         assert_eq!(w.core.ask_to_save_search(), SidebarOutcome::Redraw);
         answer(&mut w.core, "My b");
@@ -1379,8 +1407,11 @@ mod tests {
         assert_ne!(w.core.current_search(), what);
         assert_eq!(w.click("My b"), SidebarOutcome::RebuildFilter);
         w.settle();
-        assert_eq!(w.shown(), ["one/b.jpg"]);
+        assert!(w.shown().is_empty(), "taken with neither");
         assert_eq!(w.core.current_search(), what);
+        w.core.clear_library_choices();
+        w.settle();
+        assert_eq!(w.shown(), ["one/b.jpg"]);
         assert!(w.core.search_bar.open && w.core.search_bar.query == "b.");
 
         // The name is taken, so the popup stays.

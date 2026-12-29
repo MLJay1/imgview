@@ -1,5 +1,5 @@
-//! What narrows down the images of a grid: the Browse panel for choosing tags, dates and cameras,
-//! and the bar above the images that says which folder and which choices they come from.
+//! What narrows down the images of a grid: the Browse panel for choosing tags, dates and camera
+//! data, and the bar above the images that says which folder and which choices they come from.
 
 use crate::core::app::AppCore;
 use crate::core::catalog::{tag_nodes, Facet, FacetNode, Selection};
@@ -10,6 +10,7 @@ use crate::core::metadata::MetadataWorker;
 use crate::core::overview::PAD;
 use crate::core::paint::{Ink, Panel, TextStyle};
 use crate::core::popup::PopupOutcome;
+use crate::core::shot::Setting;
 use crate::core::tags::tag_leaf;
 use crate::core::ui::{
     dropdown_origin, truncate_middle, DipRect, TextKey, ToolbarIcon, TOOLBAR_HEIGHT_DIP,
@@ -30,7 +31,27 @@ const HEAD_H: f32 = 56.0;
 const FOOT_H: f32 = 34.0;
 /// Caption of each column, and what it says if there is nothing in it.
 const COLUMNS: [(&str, &str); 3] =
-    [("TAGS", "No tags yet"), ("DATES", "No dates"), ("CAMERAS", "No cameras")];
+    [("TAGS", "No tags yet"), ("DATES", "No dates"), ("CAMERA", "No camera data")];
+
+/// What the entries of the last column are listed under.
+fn heading_of(facet: &Facet) -> Option<&'static str> {
+    Some(match facet {
+        Facet::Camera(_) => "Model",
+        Facet::Lens(_) => "Lens",
+        Facet::Range(range) => match range.setting {
+            Setting::Iso => "ISO",
+            Setting::Aperture => "Aperture",
+            Setting::FocalLength => "Focal length",
+        },
+        Facet::Folder(_) | Facet::Tag(_) | Facet::Date(_) | Facet::Album(_) => return None,
+    })
+}
+
+#[derive(Debug, Clone, Copy)]
+enum BrowseRow<'a> {
+    Heading(&'static str),
+    Node(&'a FacetNode),
+}
 
 #[derive(Debug, Default)]
 pub struct BrowseState {
@@ -38,6 +59,8 @@ pub struct BrowseState {
     /// Tags of the folder; the library has its own list.
     nodes: Vec<FacetNode>,
     expanded: HashSet<Facet>,
+    /// Headings whose entries are hidden.
+    folded: HashSet<&'static str>,
     /// First visible row of every column.
     first_rows: [usize; 3],
     /// Column the mouse is over.
@@ -59,6 +82,7 @@ enum BrowseHit {
     Clear,
     Node(Facet),
     Expander(Facet),
+    Heading(&'static str),
 }
 
 /// Something the bar shows as narrowing down the images.
@@ -160,7 +184,7 @@ impl AppCore {
         self.library.as_ref().map_or(&self.browse.nodes, |l| &l.nodes)
     }
 
-    /// Tags, dates and cameras in use.
+    /// Tags, dates and camera data in use.
     pub(crate) fn chosen(&self) -> Selection {
         let mut chosen =
             self.library.as_ref().map(|l| l.selection.clone()).unwrap_or_default();
@@ -178,10 +202,22 @@ impl AppCore {
         if self.library.is_some() { COLUMNS.len() } else { 1 }
     }
 
-    /// Entries of a column whose parents are all expanded.
-    fn browse_rows(&self, column: usize) -> Vec<&FacetNode> {
+    /// Entries of a column whose parents are all expanded, below their headings.
+    fn browse_rows(&self, column: usize) -> Vec<BrowseRow<'_>> {
         let own = self.browse_nodes().iter().filter(|n| section_of(&n.facet) == column + 1);
-        visible_nodes(own, &self.browse.expanded)
+        let mut rows = Vec::new();
+        let mut last = None;
+        for node in visible_nodes(own, &self.browse.expanded) {
+            let heading = heading_of(&node.facet);
+            if heading != last {
+                rows.extend(heading.map(BrowseRow::Heading));
+                last = heading;
+            }
+            if heading.is_none_or(|h| !self.browse.folded.contains(h)) {
+                rows.push(BrowseRow::Node(node));
+            }
+        }
+        rows
     }
 
     fn browse_layout(&self, client_w_dip: f32, client_h_dip: f32) -> Layout {
@@ -220,7 +256,10 @@ impl AppCore {
         let column = layout.lists.iter().position(|list| list.contains(x, y))?;
         let slot = ((y - layout.lists[column].top) / ROW_H) as usize;
         let rows = self.browse_rows(column);
-        let node = *rows.get(self.browse.first_rows[column] + slot)?;
+        let node = match *rows.get(self.browse.first_rows[column] + slot)? {
+            BrowseRow::Heading(heading) => return Some(BrowseHit::Heading(heading)),
+            BrowseRow::Node(node) => node,
+        };
         let on_arrow = x < check_left(layout.row(column, slot), node.depth) - 2.0;
         Some(if node.has_children && on_arrow {
             BrowseHit::Expander(node.facet.clone())
@@ -271,6 +310,13 @@ impl AppCore {
                 self.browse_scroll(w, h, 0);
                 PopupOutcome::Redraw
             }
+            Some(BrowseHit::Heading(heading)) => {
+                if !self.browse.folded.remove(heading) {
+                    self.browse.folded.insert(heading);
+                }
+                self.browse_scroll(w, h, 0);
+                PopupOutcome::Redraw
+            }
             None => {
                 if !self.browse_layout(w, h).card.contains(x, y) {
                     self.browse.close();
@@ -280,7 +326,7 @@ impl AppCore {
         }
     }
 
-    /// Adds a tag, date or camera to what is shown, or takes it back.
+    /// Adds a tag, date, camera and so on to what is shown, or takes it back.
     fn choose(&mut self, facet: &Facet) -> PopupOutcome {
         if self.choose_in_library(facet) {
             return PopupOutcome::Redraw;
@@ -316,10 +362,14 @@ impl AppCore {
                 p.text(layout.row(column, 0), nothing, TextStyle::Small, Ink::Dim);
             }
             let first = self.browse.first_rows[column].min(rows.len().saturating_sub(layout.rows));
-            for (slot, node) in rows.iter().skip(first).take(layout.rows).enumerate() {
+            for (slot, row) in rows.iter().skip(first).take(layout.rows).enumerate() {
                 let r = layout.row(column, slot);
-                let on = chosen.contains(&node.facet);
-                self.browse_entry(&mut p, r, node, on);
+                match row {
+                    BrowseRow::Heading(heading) => self.browse_heading(&mut p, r, heading),
+                    BrowseRow::Node(node) => {
+                        self.browse_entry(&mut p, r, node, chosen.contains(&node.facet));
+                    }
+                }
             }
             if rows.len() > layout.rows {
                 let share = layout.rows as f32 / rows.len() as f32;
@@ -330,12 +380,24 @@ impl AppCore {
             }
         }
         let hint = if self.library.is_some() {
-            "Several in one column add up; every column narrows down further"
+            "Several of one kind add up; every other kind narrows down further"
         } else {
-            "For dates and cameras, open the library"
+            "For dates and camera data, open the library"
         };
         p.footer(layout.footer, hint);
         p
+    }
+
+    fn browse_heading(&self, p: &mut Panel, r: DipRect, heading: &'static str) {
+        let is_hovered = self.browse.hovered == Some(BrowseHit::Heading(heading));
+        if is_hovered {
+            p.boxed(DipRect::new(r.left, r.top + 1.0, r.width(), ROW_H - 2.0), 5.0, Some(Ink::Hover), None);
+        }
+        let arrow = if self.browse.folded.contains(heading) { "▸" } else { "▾" };
+        let ink = if is_hovered { Ink::Text } else { Ink::Muted };
+        p.text(DipRect::new(r.left + 2.0, r.top, 14.0, ROW_H), arrow, TextStyle::SmallCenter, ink);
+        let text = DipRect::new(check_left(r, 0), r.top, r.width() - 18.0, ROW_H);
+        p.text(text, heading, TextStyle::Small, Ink::Text);
     }
 
     fn browse_entry(&self, p: &mut Panel, r: DipRect, node: &FacetNode, on: bool) {
@@ -391,10 +453,12 @@ impl AppCore {
     }
 
     fn choices(&self) -> Vec<(String, Choice)> {
-        let Selection { folder: _, album: _, tags, dates, cameras } = self.chosen();
+        let Selection { folder: _, album: _, tags, dates, cameras, lenses, ranges } = self.chosen();
         let mut out: Vec<(String, Choice)> = Vec::new();
         out.extend(dates.into_iter().map(|d| (date_text(&d), Choice::Facet(Facet::Date(d)))));
         out.extend(cameras.into_iter().map(|c| (c.clone(), Choice::Facet(Facet::Camera(c)))));
+        out.extend(lenses.into_iter().map(|l| (l.clone(), Choice::Facet(Facet::Lens(l)))));
+        out.extend(ranges.into_iter().map(|r| (r.label(), Choice::Facet(Facet::Range(r)))));
         let tag = |t: String| (tag_leaf(&t).to_string(), Choice::Facet(Facet::Tag(t)));
         out.extend(tags.into_iter().map(tag));
         out.extend(self.folder_index.filter.options().map(|option| {
@@ -555,7 +619,11 @@ mod tests {
         core.folder_index.set_items(PathBuf::from("."), paths, None);
         core.toggle_browse(&worker);
         let labels = |core: &AppCore| -> Vec<(String, usize)> {
-            core.browse_rows(0).iter().map(|n| (n.label.clone(), n.count)).collect()
+            let nodes = core.browse_rows(0).into_iter().filter_map(|row| match row {
+                BrowseRow::Node(node) => Some((node.label.clone(), node.count)),
+                BrowseRow::Heading(_) => None,
+            });
+            nodes.collect()
         };
         assert_eq!(labels(&core), [("Owl".into(), 1), ("Places".into(), 2)]);
         let layout = core.browse_layout(900.0, 600.0);

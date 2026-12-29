@@ -8,6 +8,7 @@ use crate::core::dates::{date_label, day_number, file_date, is_date, Days};
 use crate::core::decode::{contain_decoder_panic, is_supported_extension, read_capture_info};
 use crate::core::folder::natural_cmp_fallback;
 use crate::core::metadata::{read_metadata_and_exif, ImageRatingMeta};
+use crate::core::shot::{Setting, Shot, ShotRange};
 use crate::core::tags::{ColorLabel, TagSet};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
@@ -24,7 +25,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Raise when the stored form or the meaning of a field changes; older files are then rebuilt.
-const INDEX_VERSION: u32 = 1;
+const INDEX_VERSION: u32 = 2;
 const READ_THREADS: usize = 4;
 const READ_CHUNK: usize = 32;
 /// The list on screen is refreshed this often while new files are being read.
@@ -77,8 +78,8 @@ struct Photo {
     /// `2026/05/01 12:30:00`; file date if the image has none.
     #[serde(rename = "d")]
     taken: String,
-    #[serde(rename = "c", default, skip_serializing_if = "String::is_empty")]
-    camera: String,
+    #[serde(rename = "c", default)]
+    shot: Shot,
     #[serde(rename = "m", with = "stored_meta", default)]
     /// `None`: the file could not be read, or is stored online only.
     meta: Option<ImageRatingMeta>,
@@ -303,15 +304,15 @@ fn is_skipped_dir(name: &str) -> bool {
 /// Reads what the index keeps of one image. Blocking.
 fn read_photo(dir: &Path, item: &DirItem, stamps: [Stamp; 3]) -> Photo {
     let path = dir.join(&item.name);
-    let (meta, taken, camera) = if item.online_only {
-        (None, None, None)
+    let (meta, taken, shot) = if item.online_only {
+        (None, None, Shot::default())
     } else {
-        contain_decoder_panic((None, None, None), || match read_metadata_and_exif(&path) {
+        contain_decoder_panic((None, None, Shot::default()), || match read_metadata_and_exif(&path) {
             Ok((meta, exif)) => {
-                let (taken, camera) = read_capture_info(&path, exif.as_deref());
-                (Some(meta), taken, camera)
+                let (taken, shot) = read_capture_info(&path, exif.as_deref());
+                (Some(meta), taken, shot)
             }
-            Err(_) => (None, None, None),
+            Err(_) => (None, None, Shot::default()),
         })
     };
     let modified = || file_date(u128::try_from(item.stamp.1).unwrap_or(0));
@@ -319,7 +320,7 @@ fn read_photo(dir: &Path, item: &DirItem, stamps: [Stamp; 3]) -> Photo {
         name: item.name.clone(),
         stamps,
         taken: taken.filter(|d| is_date(d)).unwrap_or_else(modified),
-        camera: camera.unwrap_or_default(),
+        shot,
         meta,
     }
 }
@@ -336,6 +337,8 @@ pub enum Facet {
     /// `2026`, `2026/05` or `2026/05/01`.
     Date(String),
     Camera(String),
+    Lens(String),
+    Range(ShotRange),
     Album(String),
 }
 
@@ -356,8 +359,17 @@ pub fn toggle_nested(chosen: &mut Vec<String>, name: &str) {
     }
 }
 
+fn toggle_in<T: PartialEq + Clone>(chosen: &mut Vec<T>, value: &T) {
+    match chosen.iter().position(|c| c == value) {
+        Some(i) => {
+            chosen.remove(i);
+        }
+        None => chosen.push(value.clone()),
+    }
+}
+
 /// What the library shows: a folder, an album or everything. One of the chosen tags has to apply,
-/// and one of the dates, and one of the cameras.
+/// and one of the dates, one of the cameras, and so on.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Selection {
     pub folder: Option<PathBuf>,
@@ -366,12 +378,17 @@ pub struct Selection {
     pub tags: Vec<String>,
     pub dates: Vec<String>,
     pub cameras: Vec<String>,
+    pub lenses: Vec<String>,
+    /// One of the ranges of each setting has to apply.
+    pub ranges: Vec<ShotRange>,
 }
 
 impl Selection {
     /// Whether anything but the folder or album is chosen.
     pub fn is_narrowed(&self) -> bool {
-        !(self.tags.is_empty() && self.dates.is_empty() && self.cameras.is_empty())
+        let Self { folder: _, album: _, tags, dates, cameras, lenses, ranges } = self;
+        let names = [tags, dates, cameras, lenses];
+        !ranges.is_empty() || names.iter().any(|chosen| !chosen.is_empty())
     }
 
     pub fn contains(&self, facet: &Facet) -> bool {
@@ -380,6 +397,8 @@ impl Selection {
             Facet::Tag(t) => self.tags.iter().any(|c| c.to_lowercase() == t.to_lowercase()),
             Facet::Date(d) => self.dates.contains(d),
             Facet::Camera(c) => self.cameras.contains(c),
+            Facet::Lens(l) => self.lenses.contains(l),
+            Facet::Range(r) => self.ranges.contains(r),
             Facet::Album(a) => self.album.as_ref() == Some(a),
         }
     }
@@ -392,8 +411,9 @@ impl Selection {
             Facet::Album(a) => (self.folder, self.album) = (None, Some(a.clone())),
             Facet::Tag(t) => toggle_nested(&mut self.tags, t),
             Facet::Date(d) => toggle_nested(&mut self.dates, d),
-            Facet::Camera(c) if self.contains(facet) => self.cameras.retain(|x| x != c),
-            Facet::Camera(c) => self.cameras.push(c.clone()),
+            Facet::Camera(c) => toggle_in(&mut self.cameras, c),
+            Facet::Lens(l) => toggle_in(&mut self.lenses, l),
+            Facet::Range(r) => toggle_in(&mut self.ranges, r),
         }
     }
 }
@@ -1046,7 +1066,8 @@ fn build_view<'a>(
     let mut view = LibraryView::default();
     let mut hits: Vec<(&Path, &Photo)> = Vec::new();
     let (mut tags, mut dates) = (Counts::default(), Counts::default());
-    let mut cameras: HashMap<&str, usize> = HashMap::new();
+    let (mut cameras, mut lenses) = (HashMap::<&str, usize>::new(), HashMap::<&str, usize>::new());
+    let mut ranges: BTreeMap<ShotRange, usize> = BTreeMap::new();
     let in_date = |photo: &Photo| {
         let is_in = |d: &String| {
             let rest = photo.taken.strip_prefix(d.as_str());
@@ -1060,12 +1081,26 @@ fn build_view<'a>(
         let in_folder = selection.folder.as_ref().is_none_or(|f| dir.starts_with(f));
         let mut in_others = 0;
         for photo in photos {
-            let date = in_date(photo);
-            let camera = selection.cameras.is_empty() || selection.cameras.contains(&photo.camera);
+            let shot = &photo.shot;
+            let in_range = |setting: Setting| {
+                let mut chosen = selection.ranges.iter().filter(|r| r.setting == setting).peekable();
+                chosen.peek().is_none() || chosen.any(|r| r.contains(shot))
+            };
             let photo_tags = photo.meta.as_ref().map(|m| &m.tags);
             let is_tagged = |t: &String| photo_tags.is_some_and(|tags| tags.is_under(t));
-            let tag = selection.tags.is_empty() || selection.tags.iter().any(is_tagged);
-            in_others += usize::from(date && camera && tag);
+            let fits = [
+                selection.tags.is_empty() || selection.tags.iter().any(is_tagged),
+                in_date(photo),
+                selection.cameras.is_empty() || selection.cameras.contains(&shot.camera),
+                selection.lenses.is_empty() || selection.lenses.contains(&shot.lens),
+                in_range(Setting::ALL[0]),
+                in_range(Setting::ALL[1]),
+                in_range(Setting::ALL[2]),
+            ];
+            let misses = fits.iter().filter(|fit| !**fit).count();
+            // Whether it fits all choices but those of one kind.
+            let fits_others = |kind: usize| misses == usize::from(!fits[kind]);
+            in_others += usize::from(misses == 0);
             let shown = match of_album {
                 None => in_folder,
                 Some(images) => {
@@ -1079,16 +1114,24 @@ fn build_view<'a>(
             if !shown {
                 continue;
             }
-            if date && camera && let Some(list) = photo_tags.filter(|t| !t.is_empty()) {
+            if fits_others(0) && let Some(list) = photo_tags.filter(|t| !t.is_empty()) {
                 tags.add(list.iter().map(String::as_str), 1);
             }
-            if camera && tag && let Some(day) = photo.taken.get(..10) {
+            if fits_others(1) && let Some(day) = photo.taken.get(..10) {
                 dates.add([day].into_iter(), 1);
             }
-            if date && tag && !photo.camera.is_empty() {
-                *cameras.entry(&photo.camera).or_default() += 1;
+            if fits_others(2) && !shot.camera.is_empty() {
+                *cameras.entry(&shot.camera).or_default() += 1;
             }
-            if date && camera && tag {
+            if fits_others(3) && !shot.lens.is_empty() {
+                *lenses.entry(&shot.lens).or_default() += 1;
+            }
+            for (i, setting) in Setting::ALL.into_iter().enumerate() {
+                if fits_others(4 + i) && let Some(range) = ShotRange::of(setting, shot) {
+                    *ranges.entry(range).or_default() += 1;
+                }
+            }
+            if misses == 0 {
                 hits.push((dir, photo));
             }
         }
@@ -1134,9 +1177,6 @@ fn build_view<'a>(
         view.missing = all.filter(|image| !found.contains(image.as_path())).cloned().collect();
         view.missing.sort();
     }
-    for camera in &selection.cameras {
-        cameras.entry(camera).or_default();
-    }
     let tag = |t: &str| Facet::Tag(t.to_string());
     view.nodes.extend(tags.into_choices(&selection.tags, false, tag, selection));
     let date = |d: &str| Facet::Date(d.to_string());
@@ -1147,16 +1187,32 @@ fn build_view<'a>(
         }
     }
     view.nodes.extend(days);
-    let mut cameras: Vec<(&str, usize)> = cameras.into_iter().collect();
-    cameras.sort_by(|a, b| natural_cmp_fallback(a.0, b.0));
-    view.nodes.extend(cameras.into_iter().map(|(camera, count)| FacetNode {
-        facet: Facet::Camera(camera.to_string()),
-        label: camera.to_string(),
+    let node = |facet: Facet, label: String, count: usize| FacetNode {
+        facet,
+        label,
         depth: 0,
         has_children: false,
         count,
         offline: false,
-    }));
+    };
+    // As with tags and dates, what is chosen stays visible.
+    let names = [
+        (cameras, &selection.cameras, Facet::Camera as fn(String) -> Facet),
+        (lenses, &selection.lenses, Facet::Lens),
+    ];
+    for (mut counts, chosen, facet) in names {
+        for name in chosen {
+            counts.entry(name).or_default();
+        }
+        let mut names: Vec<(&str, usize)> = counts.into_iter().collect();
+        names.sort_by(|a, b| natural_cmp_fallback(a.0, b.0));
+        let nodes = names.into_iter().map(|(n, count)| node(facet(n.to_string()), n.to_string(), count));
+        view.nodes.extend(nodes);
+    }
+    for range in &selection.ranges {
+        ranges.entry(*range).or_default();
+    }
+    view.nodes.extend(ranges.into_iter().map(|(r, count)| node(Facet::Range(r), r.label(), count)));
 
     // Folders in natural order; the photos within them already are.
     let mut rank: Vec<&Path> = hits.iter().map(|(dir, _)| *dir).collect();
@@ -1447,11 +1503,17 @@ mod tests {
 
     #[test]
     fn dates_and_sizes_sort_and_group() {
-        let photo = |name: &str, taken: &str, camera: &str, size| Photo {
+        let photo = |name: &str, taken: &str, camera: &str, size: u64| Photo {
             name: name.into(),
             stamps: [Stamp(size, 0, 0), Stamp::default(), Stamp::default()],
             taken: taken.into(),
-            camera: camera.into(),
+            shot: Shot {
+                camera: camera.into(),
+                lens: format!("{} mm", size * 20),
+                iso: 100 * size as u32,
+                aperture: 28,
+                focal_length: 20 * size as u32,
+            },
             meta: Some(ImageRatingMeta::default()),
         };
         let root = PathBuf::from("root");
@@ -1500,6 +1562,26 @@ mod tests {
         selection.toggle(&Facet::Camera("X100V".into()));
         assert_eq!(Lib::names(&view(&selection, SortKey::Size)), ["b"]);
         assert_eq!(node(&view(&selection, SortKey::Size), "May").count, 1);
+
+        // ISO 300, 200 and 100, focal length 60, 40 and 20 mm for a, b and c.
+        let named = |view: &LibraryView, label: &str| node(view, label).facet.clone();
+        let mut selection = Selection::default();
+        selection.toggle(&named(&all, "ISO up to 200"));
+        assert!(selection.is_narrowed());
+        let low = view(&selection, SortKey::Name);
+        assert_eq!(Lib::names(&low), ["b", "c"]);
+        let count = |view: &LibraryView, label: &str| node(view, label).count;
+        assert_eq!((count(&low, "ISO 201 – 800"), count(&low, "f/1.9 – f/2.8")), (1, 2));
+        assert_eq!((count(&low, "36 – 70 mm"), low.total), (1, 2));
+        assert!(!low.nodes.iter().any(|n| n.label == "60 mm"), "no such lens at a low ISO");
+        selection.toggle(&named(&all, "36 – 70 mm"));
+        assert_eq!(Lib::names(&view(&selection, SortKey::Name)), ["b"], "settings narrow down");
+        selection.toggle(&named(&all, "ISO 201 – 800"));
+        assert_eq!(Lib::names(&view(&selection, SortKey::Name)), ["a", "b"], "ranges add up");
+        selection.toggle(&named(&all, "20 mm"));
+        let none = view(&selection, SortKey::Name);
+        assert!(none.items.is_empty());
+        assert_eq!((count(&none, "20 mm"), count(&none, "40 mm")), (0, 1), "can be taken back");
     }
 
     #[test]

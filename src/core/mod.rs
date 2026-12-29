@@ -25,6 +25,7 @@ pub mod popup;
 pub mod psd;
 pub mod rename;
 pub mod settings;
+pub mod shot;
 pub mod tag_picker;
 pub mod tags;
 pub mod theme;

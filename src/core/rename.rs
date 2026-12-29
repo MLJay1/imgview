@@ -80,12 +80,12 @@ impl RenameSource {
         for picture in &mut pictures {
             for file in &picture.files {
                 let embedded = crate::core::metadata::read_metadata_and_exif(file).ok().and_then(|m| m.1);
-                let (taken, camera) = read_capture_info(file, embedded.as_deref());
+                let (taken, shot) = read_capture_info(file, embedded.as_deref());
                 if picture.taken.is_empty() {
                     picture.taken = taken.unwrap_or_default();
                 }
                 if picture.camera.is_empty() {
-                    picture.camera = camera.unwrap_or_default();
+                    picture.camera = shot.camera;
                 }
                 if !picture.taken.is_empty() {
                     break;

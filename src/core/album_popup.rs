@@ -318,13 +318,15 @@ impl AppCore {
 
     /// What the library shows right now, to be saved.
     pub(crate) fn current_search(&self) -> SearchFor {
-        let Selection { folder, album, tags, dates, cameras } = self.chosen();
+        let Selection { folder, album, tags, dates, cameras, lenses, ranges } = self.chosen();
         SearchFor {
             folder,
             album,
             tags,
             dates,
             cameras,
+            lenses,
+            ranges,
             options: self.folder_index.filter.options().collect(),
             text: self.folder_index.search_query.trim().to_string(),
         }
@@ -376,6 +378,8 @@ impl AppCore {
                 tags: what.tags,
                 dates: what.dates,
                 cameras: what.cameras,
+                lenses: what.lenses,
+                ranges: what.ranges,
             };
             library.query(order, &self.albums);
         }

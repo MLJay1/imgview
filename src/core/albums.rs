@@ -4,6 +4,7 @@
 
 use crate::core::config::{replace_file, AppConfig};
 use crate::core::folder::{natural_cmp_fallback, FilterOption};
+use crate::core::shot::ShotRange;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -30,6 +31,8 @@ pub struct SearchFor {
     pub tags: Vec<String>,
     pub dates: Vec<String>,
     pub cameras: Vec<String>,
+    pub lenses: Vec<String>,
+    pub ranges: Vec<ShotRange>,
     pub options: Vec<FilterOption>,
     pub text: String,
 }
