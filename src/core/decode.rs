@@ -450,6 +450,73 @@ fn parse_exif_from_raw_tiff(tiff_bytes: &[u8]) -> ExifSummary {
     }
 }
 
+/// The EXIF blocks of an image, read from the header of the file only. Canon CR3 files have several.
+/// `embedded` is the block if the caller has it already.
+fn read_exif_blocks(path: &Path, embedded: Option<&[u8]>) -> Vec<exif::Exif> {
+    let from_tiff = |bytes: &[u8]| {
+        exif::Reader::new()
+            .continue_on_error(true)
+            .read_raw(bytes.to_vec())
+            .or_else(|e| e.distill_partial_result(|_| {}))
+            .ok()
+    };
+    let read_head = |offset: u64, len: u64| -> Option<Vec<u8>> {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut file = fs::File::open(path).ok()?;
+        file.seek(SeekFrom::Start(offset)).ok()?;
+        let mut head = Vec::new();
+        file.take(len).read_to_end(&mut head).ok()?;
+        Some(head)
+    };
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
+    let block = match ext.as_str() {
+        _ if embedded.is_some() => from_tiff(embedded.unwrap_or_default()),
+        "jpg" | "jpeg" | "png" | "webp" | "jxl" => None,
+        "cr3" => {
+            return crate::core::cr3::parse_cr3_header(path, false)
+                .map(|idx| [idx.cmt1, idx.cmt2].into_iter().flatten().filter_map(|b| from_tiff(&b)).collect())
+                .unwrap_or_default();
+        }
+        // Fujifilm: the EXIF block is in the embedded JPEG, whose position is stored at byte 84.
+        "raf" => read_head(84, 4)
+            .and_then(|b| b.try_into().ok())
+            .and_then(|b| read_head(u64::from(u32::from_be_bytes(b)), 256 * 1024))
+            .and_then(|jpeg| exif::Reader::new().read_from_container(&mut Cursor::new(jpeg)).ok()),
+        "heic" | "heif" | "hif" | "avif" => fs::File::open(path).ok().and_then(|f| {
+            exif::Reader::new().read_from_container(&mut std::io::BufReader::new(f)).ok()
+        }),
+        // Files based on TIFF keep the interesting part at the start, before the image data.
+        _ if is_raw_extension(path) || matches!(ext.as_str(), "tif" | "tiff") => {
+            read_head(0, 512 * 1024).and_then(|head| from_tiff(&head))
+        }
+        _ => None,
+    };
+    block.into_iter().collect()
+}
+
+/// Capture date (`2026/05/01 12:30:00`) and camera, read from the header of the file only.
+/// `embedded` is the EXIF block if the caller has it already.
+pub fn read_capture_info(path: &Path, embedded: Option<&[u8]>) -> (Option<String>, Option<String>) {
+    let is_cr3 = embedded.is_none() && is_cr3_extension(path);
+    let summary = if is_cr3 {
+        crate::core::cr3::parse_cr3_header(path, false)
+            .map(|idx| parse_cr3_exif_summary(&idx, path).0)
+            .unwrap_or_default()
+    } else {
+        read_exif_blocks(path, embedded).first().map(extract_exif_fields).unwrap_or_default()
+    };
+    (summary.date_taken, summary.details.camera)
+}
+
+/// All EXIF fields of an image. `embedded` is the EXIF block if the caller has it already.
+pub fn read_exif_fields(path: &Path, embedded: Option<&[u8]>) -> Vec<exif::Field> {
+    read_exif_blocks(path, embedded)
+        .iter()
+        .flat_map(|block| block.fields())
+        .map(|f| exif::Field { tag: f.tag, ifd_num: f.ifd_num, value: f.value.clone() })
+        .collect()
+}
+
 fn normalize_exif_date(raw: &str) -> String {
     let trimmed = raw.trim().trim_matches('"');
     let mut parts = trimmed.splitn(2, ' ');
@@ -2473,7 +2540,7 @@ fn format_file_mtime(path: &Path) -> Option<String> {
     format_system_time_utc_approx(modified)
 }
 
-fn format_system_time_utc_approx(t: SystemTime) -> Option<String> {
+pub fn format_system_time_utc_approx(t: SystemTime) -> Option<String> {
     let secs = t.duration_since(UNIX_EPOCH).ok()?.as_secs();
     let days = (secs / 86_400) as i64;
     let rem = secs % 86_400;

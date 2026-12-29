@@ -1,0 +1,1366 @@
+//! The index behind the library: what the photo folders added by the user contain. It is a cache;
+//! ratings, labels and tags live in the images and their sidecars, and the index can be deleted at
+//! any time. Everything here runs on one background thread that exists while the library is open.
+
+use crate::core::config::{SortKey, SortOrder};
+use crate::core::dates::{date_label, day_number, file_date, is_date, Days};
+use crate::core::decode::{contain_decoder_panic, is_supported_extension, read_capture_info};
+use crate::core::folder::natural_cmp_fallback;
+use crate::core::metadata::{read_metadata_and_exif, ImageRatingMeta};
+use crate::core::tags::{ColorLabel, TagSet};
+use serde::{Deserialize, Serialize};
+use std::cmp::Ordering;
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::ffi::OsStr;
+use std::fs;
+use std::hash::{Hash, Hasher};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as Atomic};
+use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+/// Raise when the stored form or the meaning of a field changes; older files are then rebuilt.
+const INDEX_VERSION: u32 = 1;
+const READ_THREADS: usize = 4;
+const READ_CHUNK: usize = 32;
+/// The list on screen is refreshed this often while new files are being read.
+const VIEW_INTERVAL: Duration = Duration::from_millis(1000);
+const SAVE_INTERVAL: Duration = Duration::from_secs(30);
+
+// ============================================================================
+// Stored index
+// ============================================================================
+
+/// What a file system says about a file without opening it. The change time is updated by every
+/// write, even if the program restores the modification time afterwards, as we do.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+struct Stamp(u64, i64, i64);
+
+/// Short enough to keep one for every image shown.
+pub fn short_hash(value: impl Hash) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    value.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Whether none of `paths` was replaced by another file since the library read it, for example by
+/// a program that renames photos. `stamps` is that of the view. Files that are unknown or gone
+/// don't count. Reads each folder once.
+pub fn is_as_shown<'a>(paths: impl Iterator<Item = &'a PathBuf>, stamps: &HashMap<u64, u64>) -> bool {
+    let mut expected: HashMap<&Path, HashMap<&OsStr, u64>> = HashMap::new();
+    for path in paths {
+        if let (Some(dir), Some(name), Some(stamp)) =
+            (path.parent(), path.file_name(), stamps.get(&short_hash(path)))
+        {
+            expected.entry(dir).or_default().insert(name, *stamp);
+        }
+    }
+    expected.into_iter().all(|(dir, files)| {
+        // If the folder can't be read, nothing can be moved or deleted there either.
+        list_dir(dir).unwrap_or_default().iter().all(|item| {
+            files.get(OsStr::new(&item.name)).is_none_or(|stamp| *stamp == short_hash(item.stamp))
+        })
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Photo {
+    #[serde(rename = "n")]
+    name: String,
+    /// Of the image and both possible sidecars (`IMG.xmp`, `IMG.CR3.xmp`).
+    #[serde(rename = "s")]
+    stamps: [Stamp; 3],
+    /// `2026/05/01 12:30:00`; file date if the image has none.
+    #[serde(rename = "d")]
+    taken: String,
+    #[serde(rename = "c", default, skip_serializing_if = "String::is_empty")]
+    camera: String,
+    #[serde(rename = "m", with = "stored_meta", default)]
+    /// `None`: the file could not be read, or is stored online only.
+    meta: Option<ImageRatingMeta>,
+}
+
+mod stored_meta {
+    use super::*;
+    use serde::{Deserializer, Serializer};
+
+    #[derive(Serialize, Deserialize)]
+    struct Stored(u8, u8, String, Vec<String>);
+
+    pub fn serialize<S: Serializer>(meta: &Option<ImageRatingMeta>, s: S) -> Result<S::Ok, S::Error> {
+        meta.as_ref()
+            .map(|m| {
+                let label = if m.color.is_none() { "" } else { m.color.name() };
+                Stored(m.rating, m.pick_label, label.to_string(), m.tags.as_slice().to_vec())
+            })
+            .serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<ImageRatingMeta>, D::Error> {
+        let stored = Option::<Stored>::deserialize(d)?;
+        Ok(stored.map(|Stored(rating, pick_label, label, tags)| ImageRatingMeta {
+            rating,
+            pick_label,
+            color: ColorLabel::from_text(&label),
+            tags: TagSet::new(tags),
+        }))
+    }
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Index {
+    version: u32,
+    /// Photos by folder, in natural name order.
+    folders: BTreeMap<PathBuf, Vec<Photo>>,
+}
+
+/// Where the index is stored: with the caches, not with the settings.
+pub fn cache_dir() -> Option<PathBuf> {
+    let from_env = |name| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let base = if cfg!(windows) {
+        from_env("LOCALAPPDATA")
+    } else {
+        from_env("XDG_CACHE_HOME").or_else(|| Some(from_env("HOME")?.join(".cache")))
+    };
+    base.map(|dir| dir.join("imgview"))
+}
+
+impl Index {
+    fn load(path: &Path) -> Self {
+        fs::read(path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Self>(&bytes).ok())
+            .filter(|index| index.version == INDEX_VERSION)
+            .unwrap_or_else(|| Self { version: INDEX_VERSION, ..Default::default() })
+    }
+
+    /// Never leaves a half-written file, even if two windows save at the same time.
+    fn save(&self, path: &Path) -> io::Result<()> {
+        let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        fs::create_dir_all(dir)?;
+        let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+        let result = serde_json::to_vec(self)
+            .map_err(io::Error::from)
+            .and_then(|bytes| fs::write(&tmp, bytes))
+            .and_then(|()| fs::rename(&tmp, path));
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        result
+    }
+}
+
+// ============================================================================
+// Reading folders
+// ============================================================================
+
+struct DirItem {
+    name: String,
+    is_dir: bool,
+    /// The content is not on this computer; reading it would download it.
+    online_only: bool,
+    stamp: Stamp,
+}
+
+/// Names that can't be represented as text are left out, and so are links to other folders,
+/// which could form a circle.
+#[cfg(not(windows))]
+fn list_dir(dir: &Path) -> io::Result<Vec<DirItem>> {
+    use std::os::unix::fs::MetadataExt;
+    let mut out = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let Ok(name) = entry.file_name().into_string() else { continue };
+        let Ok(kind) = entry.file_type() else { continue };
+        // Links to files are followed.
+        let Ok(m) = fs::metadata(entry.path()) else { continue };
+        if kind.is_symlink() && m.is_dir() {
+            continue;
+        }
+        let nanos = |s: i64, ns: i64| s.wrapping_mul(1_000_000_000).wrapping_add(ns);
+        out.push(DirItem {
+            name,
+            is_dir: m.is_dir(),
+            online_only: false,
+            stamp: Stamp(m.len(), nanos(m.mtime(), m.mtime_nsec()), nanos(m.ctime(), m.ctime_nsec())),
+        });
+    }
+    Ok(out)
+}
+
+/// `std::fs::read_dir` doesn't report the change time, and asking for it file by file is slow.
+#[cfg(windows)]
+fn list_dir(dir: &Path) -> io::Result<Vec<DirItem>> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{CloseHandle, ERROR_NO_MORE_FILES};
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FileIdBothDirectoryInfo, GetFileInformationByHandleEx,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_BOTH_DIR_INFO,
+        FILE_LIST_DIRECTORY, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    /// Set in the tags of links; cloud folders have tags without it.
+    const NAME_SURROGATE: u32 = 0x2000_0000;
+    /// 100 ns steps from 1601 to 1970.
+    const UNIX_EPOCH_TICKS: i64 = 116_444_736_000_000_000;
+
+    let absolute = std::path::absolute(dir)?;
+    let mut wide: Vec<u16> = absolute.as_os_str().encode_wide().collect();
+    // Allows paths longer than 260 characters.
+    if wide.starts_with(&[92, 92]) {
+        if wide.get(2) != Some(&63) {
+            wide.splice(..2, r"\\?\UNC\".encode_utf16());
+        }
+    } else {
+        wide.splice(..0, r"\\?\".encode_utf16());
+    }
+    wide.push(0);
+    // SAFETY: `wide` is NUL-terminated and outlives the call.
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            FILE_LIST_DIRECTORY.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            None,
+        )
+    }?;
+    let mut out = Vec::new();
+    // `u64` for the alignment that the entries need.
+    let mut buf = vec![0u64; 8 * 1024];
+    let size = buf.len() * 8;
+    let result = loop {
+        // SAFETY: the buffer is writable and `size` bytes long.
+        let read = unsafe {
+            GetFileInformationByHandleEx(
+                handle,
+                FileIdBothDirectoryInfo,
+                buf.as_mut_ptr().cast(),
+                size as u32,
+            )
+        };
+        if let Err(e) = read {
+            break if e.code() == ERROR_NO_MORE_FILES.to_hresult() { Ok(()) } else { Err(e) };
+        }
+        let mut offset = 0;
+        loop {
+            // SAFETY: the system fills the buffer with a chain of entries that lie within it, each
+            // followed by its name.
+            let (next, name, info) = unsafe {
+                let info = buf.as_ptr().cast::<u8>().add(offset).cast::<FILE_ID_BOTH_DIR_INFO>();
+                let len = (*info).FileNameLength as usize / 2;
+                let name = std::slice::from_raw_parts((&raw const (*info).FileName).cast::<u16>(), len);
+                ((*info).NextEntryOffset as usize, String::from_utf16(name), &*info)
+            };
+            let has = |flag: u32| info.FileAttributes & flag != 0;
+            let is_link =
+                has(FILE_ATTRIBUTE_REPARSE_POINT.0) && info.EaSize & NAME_SURROGATE != 0;
+            let is_dir = has(FILE_ATTRIBUTE_DIRECTORY.0);
+            if let Ok(name) = name
+                && name != "."
+                && name != ".."
+                && !(is_dir && is_link)
+            {
+                let nanos = |ticks: i64| (ticks - UNIX_EPOCH_TICKS).saturating_mul(100);
+                out.push(DirItem {
+                    name,
+                    is_dir,
+                    online_only: has(
+                        FILE_ATTRIBUTE_OFFLINE.0 | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0,
+                    ),
+                    stamp: Stamp(
+                        info.EndOfFile as u64,
+                        nanos(info.LastWriteTime),
+                        nanos(info.ChangeTime),
+                    ),
+                });
+            }
+            if next == 0 {
+                break;
+            }
+            offset += next;
+        }
+    };
+    // SAFETY: the handle is ours and not used afterwards.
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    result?;
+    Ok(out)
+}
+
+fn is_skipped_dir(name: &str) -> bool {
+    name.starts_with('.') || name.starts_with('$') || name == "System Volume Information"
+}
+
+/// Reads what the index keeps of one image. Blocking.
+fn read_photo(dir: &Path, item: &DirItem, stamps: [Stamp; 3]) -> Photo {
+    let path = dir.join(&item.name);
+    let (meta, taken, camera) = if item.online_only {
+        (None, None, None)
+    } else {
+        contain_decoder_panic((None, None, None), || match read_metadata_and_exif(&path) {
+            Ok((meta, exif)) => {
+                let (taken, camera) = read_capture_info(&path, exif.as_deref());
+                (Some(meta), taken, camera)
+            }
+            Err(_) => (None, None, None),
+        })
+    };
+    let modified = || file_date(u128::try_from(item.stamp.1).unwrap_or(0));
+    Photo {
+        name: item.name.clone(),
+        stamps,
+        taken: taken.filter(|d| is_date(d)).unwrap_or_else(modified),
+        camera: camera.unwrap_or_default(),
+        meta,
+    }
+}
+
+// ============================================================================
+// Views
+// ============================================================================
+
+/// One entry of the sidebar or of the Browse panel.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Facet {
+    Folder(PathBuf),
+    Tag(String),
+    /// `2026`, `2026/05` or `2026/05/01`.
+    Date(String),
+    Camera(String),
+}
+
+/// Adds or removes a `/`-separated name. It replaces the names above and below it: after
+/// `2025`, choosing `2025/08` narrows down to that month.
+pub fn toggle_nested(chosen: &mut Vec<String>, name: &str) {
+    let is_below = |a: &str, b: &str| {
+        a.strip_prefix(b).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    };
+    let key = name.to_lowercase();
+    let was_chosen = chosen.iter().any(|c| c.to_lowercase() == key);
+    chosen.retain(|c| {
+        let c = c.to_lowercase();
+        !is_below(&c, &key) && !is_below(&key, &c)
+    });
+    if !was_chosen {
+        chosen.push(name.to_string());
+    }
+}
+
+/// What the library shows. One of the chosen tags has to apply, and one of the dates, and one of
+/// the cameras.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Selection {
+    pub folder: Option<PathBuf>,
+    pub tags: Vec<String>,
+    pub dates: Vec<String>,
+    pub cameras: Vec<String>,
+}
+
+impl Selection {
+    /// Whether anything but the folder is chosen.
+    pub fn is_narrowed(&self) -> bool {
+        !(self.tags.is_empty() && self.dates.is_empty() && self.cameras.is_empty())
+    }
+
+    pub fn contains(&self, facet: &Facet) -> bool {
+        match facet {
+            Facet::Folder(p) => self.folder.as_ref() == Some(p),
+            Facet::Tag(t) => self.tags.iter().any(|c| c.to_lowercase() == t.to_lowercase()),
+            Facet::Date(d) => self.dates.contains(d),
+            Facet::Camera(c) => self.cameras.contains(c),
+        }
+    }
+
+    pub fn toggle(&mut self, facet: &Facet) {
+        match facet {
+            Facet::Folder(_) if self.contains(facet) => self.folder = None,
+            Facet::Folder(p) => self.folder = Some(p.clone()),
+            Facet::Tag(t) => toggle_nested(&mut self.tags, t),
+            Facet::Date(d) => toggle_nested(&mut self.dates, d),
+            Facet::Camera(c) if self.contains(facet) => self.cameras.retain(|x| x != c),
+            Facet::Camera(c) => self.cameras.push(c.clone()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FacetNode {
+    pub facet: Facet,
+    pub label: String,
+    pub depth: u8,
+    pub has_children: bool,
+    /// Images it would show together with the other choices.
+    pub count: usize,
+    /// A library folder that can't be reached, such as an unplugged drive.
+    pub offline: bool,
+}
+
+/// Images and choices for one selection.
+#[derive(Debug, Default)]
+pub struct LibraryView {
+    pub query_id: u64,
+    pub items: Vec<PathBuf>,
+    pub metas: HashMap<PathBuf, ImageRatingMeta>,
+    /// Shown, but not known what they contain.
+    pub unreadable: HashSet<PathBuf>,
+    /// What the files looked like when they were read; see `is_as_shown`.
+    pub stamps: HashMap<u64, u64>,
+    /// Shown as remembered from last time; their folders haven't been looked at yet.
+    pub unverified: HashSet<PathBuf>,
+    /// If sorted by date.
+    pub days: Days,
+    pub nodes: Vec<FacetNode>,
+    /// Images in all folders that fit the other choices.
+    pub total: usize,
+}
+
+#[derive(Debug)]
+pub enum CatalogEvent {
+    View(Box<LibraryView>),
+    /// Files read so far in this pass; `None` when it is finished.
+    Progress(Option<usize>),
+    /// Images rewritten by another program since the index last saw them.
+    Changed(Vec<PathBuf>),
+}
+
+enum Command {
+    SetRoots(Vec<PathBuf>),
+    Show { query_id: u64, selection: Selection, order: SortOrder },
+    Rescan,
+    /// These images are gone.
+    Forget(HashSet<PathBuf>),
+    /// We have just written to this image ourselves.
+    Refresh(PathBuf),
+}
+
+/// Handle of the background thread, which ends when this is dropped.
+pub struct CatalogWorker {
+    commands: Sender<Command>,
+    pause_until: Arc<AtomicU64>,
+    stop: Arc<AtomicBool>,
+}
+
+fn clock_ms() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+impl CatalogWorker {
+    pub fn start(
+        index_file: Option<PathBuf>,
+        roots: Vec<PathBuf>,
+        on_event: impl Fn(CatalogEvent) + Send + 'static,
+    ) -> Self {
+        let (commands, inbox) = channel();
+        let pause_until = Arc::new(AtomicU64::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (pause, stopped) = (Arc::clone(&pause_until), Arc::clone(&stop));
+        let _ = std::thread::Builder::new().name("imgview-library".into()).spawn(move || {
+            let index = index_file.as_deref().map(Index::load).unwrap_or_default();
+            Worker {
+                index,
+                index_file,
+                roots,
+                inbox,
+                on_event: Box::new(on_event),
+                pause_until: pause,
+                stop: stopped,
+                query: None,
+                verified: HashSet::new(),
+                offline: HashSet::new(),
+                queue: VecDeque::new(),
+                refresh: HashSet::new(),
+                own_writes: HashSet::new(),
+                pass_again: false,
+                progress: None,
+                view_due: false,
+                last_view: Instant::now(),
+                unsaved: false,
+                last_save: Instant::now(),
+            }
+            .run();
+        });
+        Self { commands, pause_until, stop }
+    }
+
+    pub fn set_roots(&self, roots: Vec<PathBuf>) {
+        let _ = self.commands.send(Command::SetRoots(roots));
+    }
+
+    pub fn show(&self, query_id: u64, selection: Selection, order: SortOrder) {
+        let _ = self.commands.send(Command::Show { query_id, selection, order });
+    }
+
+    pub fn rescan(&self) {
+        let _ = self.commands.send(Command::Rescan);
+    }
+
+    pub fn refresh(&self, path: PathBuf) {
+        let _ = self.commands.send(Command::Refresh(path));
+    }
+
+    pub fn forget(&self, paths: HashSet<PathBuf>) {
+        let _ = self.commands.send(Command::Forget(paths));
+    }
+
+    /// Leaves the disk to the viewer for a moment.
+    pub fn pause_briefly(&self) {
+        self.pause_until.store(clock_ms() + 600, Atomic::Relaxed);
+    }
+}
+
+impl Drop for CatalogWorker {
+    fn drop(&mut self) {
+        self.stop.store(true, Atomic::Release);
+    }
+}
+
+struct Worker {
+    index: Index,
+    index_file: Option<PathBuf>,
+    roots: Vec<PathBuf>,
+    inbox: Receiver<Command>,
+    on_event: Box<dyn Fn(CatalogEvent) + Send>,
+    pause_until: Arc<AtomicU64>,
+    stop: Arc<AtomicBool>,
+    query: Option<(u64, Selection, SortOrder)>,
+    /// Folders compared with the disk since the library was opened.
+    verified: HashSet<PathBuf>,
+    offline: HashSet<PathBuf>,
+    /// Folders still to visit in this pass.
+    queue: VecDeque<PathBuf>,
+    /// Folders in which we have written to files ourselves, and those files.
+    refresh: HashSet<PathBuf>,
+    own_writes: HashSet<PathBuf>,
+    pass_again: bool,
+    progress: Option<usize>,
+    view_due: bool,
+    last_view: Instant,
+    unsaved: bool,
+    last_save: Instant,
+}
+
+impl Worker {
+    fn run(mut self) {
+        #[cfg(windows)]
+        // SAFETY: only changes the priority of this thread.
+        unsafe {
+            use windows::Win32::System::Threading::{
+                GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+            };
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        }
+        self.start_pass();
+        while self.take_commands(true) {
+            if let Some(dir) = self.refresh.iter().next().cloned() {
+                self.refresh.remove(&dir);
+                self.visit(&dir, false);
+                // Those the index already knew about must not hide a later change by others.
+                if !self.refresh.contains(&dir) {
+                    self.own_writes.retain(|path| path.parent() != Some(&dir));
+                }
+            } else if let Some(dir) = self.queue.pop_front() {
+                self.visit(&dir, true);
+                if self.queue.is_empty() {
+                    self.finish_pass();
+                }
+            }
+            let idle = self.queue.is_empty() && self.refresh.is_empty();
+            if self.view_due && (idle || self.last_view.elapsed() >= VIEW_INTERVAL) {
+                self.send_view();
+            }
+            if self.unsaved && (idle || self.last_save.elapsed() >= SAVE_INTERVAL) {
+                self.save();
+            }
+        }
+        self.save();
+        // After the work, where it delays nothing.
+        if self.index_file.is_some() && !cfg!(test) {
+            crate::core::thumb_cache::trim_thumbnail_cache();
+        }
+    }
+
+    /// Handles what the window asked for. `false` to end. Between two folders it sleeps if there is
+    /// nothing else to do.
+    fn take_commands(&mut self, between_folders: bool) -> bool {
+        loop {
+            if self.stop.load(Atomic::Acquire) {
+                return false;
+            }
+            let idle = self.queue.is_empty() && self.refresh.is_empty();
+            let command = if between_folders && idle {
+                match self.inbox.recv() {
+                    Ok(command) => command,
+                    Err(_) => return false,
+                }
+            } else {
+                match self.inbox.try_recv() {
+                    Ok(command) => command,
+                    Err(TryRecvError::Disconnected) => return false,
+                    Err(TryRecvError::Empty) => {
+                        if self.pause_until.load(Atomic::Relaxed) > clock_ms() {
+                            std::thread::sleep(Duration::from_millis(50));
+                            continue;
+                        }
+                        return true;
+                    }
+                }
+            };
+            match command {
+                Command::SetRoots(roots) => {
+                    self.roots = roots;
+                    self.start_pass();
+                    self.send_view();
+                }
+                Command::Show { query_id, selection, order } => {
+                    self.query = Some((query_id, selection, order));
+                    self.send_view();
+                }
+                Command::Rescan => {
+                    if self.queue.is_empty() {
+                        self.start_pass();
+                    } else {
+                        // Folders visited already may have changed since.
+                        self.pass_again = true;
+                    }
+                }
+                Command::Forget(paths) => {
+                    for path in &paths {
+                        let Some(dir) = path.parent() else { continue };
+                        if let Some(photos) = self.index.folders.get_mut(dir) {
+                            photos.retain(|p| !paths.contains(&dir.join(&p.name)));
+                            if photos.is_empty() {
+                                self.index.folders.remove(dir);
+                            }
+                            self.unsaved = true;
+                        }
+                    }
+                    self.send_view();
+                }
+                Command::Refresh(path) => {
+                    if let Some(dir) = path.parent().filter(|d| self.index.folders.contains_key(*d)) {
+                        self.refresh.insert(dir.to_path_buf());
+                        self.own_writes.insert(path);
+                    }
+                }
+            }
+        }
+    }
+
+    fn start_pass(&mut self) {
+        self.queue = top_level(&self.roots).into_iter().collect();
+        self.progress = Some(0);
+        if self.queue.is_empty() {
+            self.finish_pass();
+        } else {
+            (self.on_event)(CatalogEvent::Progress(self.progress));
+        }
+    }
+
+    fn finish_pass(&mut self) {
+        // Folders outside the library are forgotten, but not those of an unplugged drive.
+        let roots = std::mem::take(&mut self.roots);
+        let before = self.index.folders.len();
+        self.index.folders.retain(|dir, _| roots.iter().any(|root| dir.starts_with(root)));
+        self.unsaved |= self.index.folders.len() != before;
+        self.roots = roots;
+        if std::mem::take(&mut self.pass_again) {
+            self.start_pass();
+            return;
+        }
+        self.progress = None;
+        // Counts of folders that turned out to be empty, and which files are up to date now.
+        self.view_due = true;
+        (self.on_event)(CatalogEvent::Progress(None));
+    }
+
+    fn save(&mut self) {
+        if std::mem::take(&mut self.unsaved)
+            && let Some(path) = &self.index_file
+        {
+            let _ = self.index.save(path);
+        }
+        self.last_save = Instant::now();
+    }
+
+    /// Brings the index up to date with one folder.
+    fn visit(&mut self, dir: &Path, with_subfolders: bool) {
+        let items = match list_dir(dir) {
+            Ok(items) => items,
+            Err(e) => {
+                if self.roots.iter().any(|r| r == dir) {
+                    self.view_due |= self.offline.insert(dir.to_path_buf());
+                } else if e.kind() == io::ErrorKind::NotFound {
+                    self.forget_below(dir, |_| false);
+                }
+                return;
+            }
+        };
+        self.view_due |= self.offline.remove(dir);
+        if with_subfolders {
+            let subdirs: HashSet<PathBuf> = items
+                .iter()
+                .filter(|i| i.is_dir && !is_skipped_dir(&i.name))
+                .map(|i| dir.join(&i.name))
+                .collect();
+            self.forget_below(dir, |child| subdirs.contains(child));
+            self.queue.extend(subdirs);
+        }
+
+        let fold = |name: &str| if cfg!(windows) { name.to_lowercase() } else { name.to_string() };
+        let sidecars: HashMap<String, Stamp> = items
+            .iter()
+            .filter(|i| !i.is_dir && i.name.to_ascii_lowercase().ends_with(".xmp"))
+            .map(|i| (fold(&i.name), i.stamp))
+            .collect();
+        let stamps_of = |item: &DirItem| {
+            let sidecar = |name: &str| {
+                sidecars.get(&fold(&format!("{name}.xmp"))).copied().unwrap_or_default()
+            };
+            let stem = item.name.rsplit_once('.').map_or(item.name.as_str(), |(stem, _)| stem);
+            [item.stamp, sidecar(stem), sidecar(&item.name)]
+        };
+        let known: HashMap<String, Photo> = self
+            .index
+            .folders
+            .remove(dir)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| (p.name.clone(), p))
+            .collect();
+        let known_count = known.len();
+        let images: Vec<&DirItem> = items
+            .iter()
+            .filter(|i| !i.is_dir && is_supported_extension(Path::new(&i.name)))
+            .collect();
+        let mut photos = Vec::with_capacity(images.len());
+        let mut to_read: Vec<(&DirItem, [Stamp; 3], bool)> = Vec::new();
+        let mut kept = HashMap::new();
+        for item in images {
+            let stamps = stamps_of(item);
+            match known.get(&item.name) {
+                Some(photo) if photo.stamps == stamps => photos.push(photo.clone()),
+                old => {
+                    // Still listed as it was if the library closes before its turn.
+                    if let Some(old) = old {
+                        kept.insert(item.name.clone(), old.clone());
+                    }
+                    to_read.push((item, stamps, old.is_some()));
+                }
+            }
+        }
+        let mut changed = Vec::new();
+        self.unsaved |= !to_read.is_empty() || photos.len() + kept.len() != known_count;
+        self.view_due |= photos.len() + kept.len() != known_count;
+        for chunk in to_read.chunks(READ_CHUNK) {
+            let share = chunk.len().div_ceil(READ_THREADS);
+            let read: Vec<Photo> = std::thread::scope(|scope| {
+                let jobs: Vec<_> = chunk
+                    .chunks(share)
+                    .map(|part| {
+                        scope.spawn(move || {
+                            part.iter().map(|(item, s, _)| read_photo(dir, item, *s)).collect::<Vec<_>>()
+                        })
+                    })
+                    .collect();
+                jobs.into_iter().flat_map(|job| job.join().unwrap_or_default()).collect()
+            });
+            for photo in &read {
+                kept.remove(&photo.name);
+            }
+            changed.extend(
+                chunk
+                    .iter()
+                    .filter(|c| c.2)
+                    .map(|(item, ..)| dir.join(&item.name))
+                    .filter(|path| !self.own_writes.remove(path)),
+            );
+            photos.extend(read);
+            self.view_due = true;
+            if with_subfolders && let Some(done) = self.progress.as_mut() {
+                *done += chunk.len();
+                (self.on_event)(CatalogEvent::Progress(self.progress));
+            }
+            // A folder may hold thousands of new images, so don't wait for its end.
+            self.store(dir, photos.iter().cloned().chain(kept.values().cloned()).collect());
+            if self.last_view.elapsed() >= VIEW_INTERVAL {
+                self.send_view();
+            }
+            if !self.take_commands(false) {
+                return;
+            }
+        }
+        self.store(dir, photos);
+        self.view_due |= self.verified.insert(dir.to_path_buf());
+        if !changed.is_empty() {
+            (self.on_event)(CatalogEvent::Changed(changed));
+        }
+    }
+
+    fn store(&mut self, dir: &Path, mut photos: Vec<Photo>) {
+        if photos.is_empty() {
+            self.index.folders.remove(dir);
+            return;
+        }
+        photos.sort_by(|a, b| natural_cmp_fallback(&a.name, &b.name));
+        self.index.folders.insert(dir.to_path_buf(), photos);
+    }
+
+    /// Forgets the folders below `dir`, except for those within a child that `keep` accepts.
+    fn forget_below(&mut self, dir: &Path, keep: impl Fn(&Path) -> bool) {
+        let gone: Vec<PathBuf> = self
+            .index
+            .folders
+            .range(dir.to_path_buf()..)
+            .map(|(path, _)| path)
+            .take_while(|path| path.starts_with(dir))
+            .filter(|path| {
+                let child = path.strip_prefix(dir).ok().and_then(|rest| rest.iter().next());
+                match child {
+                    Some(name) => !keep(&dir.join(name)),
+                    None => false,
+                }
+            })
+            .cloned()
+            .collect();
+        for path in &gone {
+            self.index.folders.remove(path);
+        }
+        self.unsaved |= !gone.is_empty();
+        self.view_due |= !gone.is_empty();
+    }
+
+    fn send_view(&mut self) {
+        self.view_due = false;
+        self.last_view = Instant::now();
+        let Some((query_id, selection, order)) = &self.query else { return };
+        let mut view = build_view(&self.index, &self.roots, &self.offline, selection, *order);
+        view.query_id = *query_id;
+        view.unverified = view
+            .items
+            .iter()
+            .filter(|p| p.parent().is_some_and(|dir| !self.verified.contains(dir)))
+            .cloned()
+            .collect();
+        (self.on_event)(CatalogEvent::View(Box::new(view)));
+    }
+}
+
+/// Folders that are not inside another one of the list.
+fn top_level(roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut sorted: Vec<&PathBuf> = roots.iter().collect();
+    sorted.sort();
+    for root in sorted {
+        if !out.iter().any(|kept| root.starts_with(kept)) {
+            out.push(root.clone());
+        }
+    }
+    out
+}
+
+/// Number of images for every `/`-separated name and the names above it.
+#[derive(Default)]
+struct Counts {
+    entries: HashMap<String, (String, usize)>,
+    /// Folders may differ in case only.
+    exact_case: bool,
+}
+
+impl Counts {
+    /// Counts one image (or several with the same `names`) once per name.
+    fn add<'a>(&mut self, names: impl Iterator<Item = &'a str>, images: usize) {
+        let mut seen: HashSet<String> = HashSet::new();
+        for name in names {
+            for end in name.match_indices('/').map(|(i, _)| i).chain([name.len()]) {
+                let key = &name[..end];
+                let key = if self.exact_case { key.to_string() } else { key.to_lowercase() };
+                if seen.insert(key.clone()) {
+                    self.entries.entry(key).or_insert_with(|| (name[..end].to_string(), 0)).1 += images;
+                }
+            }
+        }
+    }
+
+    /// Also has the names in `chosen`: a choice that no longer fits anything stays visible, so that
+    /// it can be taken back.
+    fn into_choices(
+        mut self,
+        chosen: &[String],
+        newest_first: bool,
+        facet: impl Fn(&str) -> Facet,
+        selection: &Selection,
+    ) -> Vec<FacetNode> {
+        for name in chosen {
+            self.add([name.as_str()].into_iter(), 0);
+        }
+        self.into_nodes(newest_first, facet, |f| selection.contains(f))
+    }
+
+    /// Parents before their children, siblings in natural order.
+    fn into_nodes(
+        self,
+        newest_first: bool,
+        facet: impl Fn(&str) -> Facet,
+        keep: impl Fn(&Facet) -> bool,
+    ) -> Vec<FacetNode> {
+        let mut entries: Vec<(String, usize)> = self.entries.into_values().collect();
+        entries.sort_by(|(a, _), (b, _)| {
+            let (mut a, mut b) = (a.split('/'), b.split('/'));
+            loop {
+                match (a.next(), b.next()) {
+                    (None, None) => return Ordering::Equal,
+                    (None, Some(_)) => return Ordering::Less,
+                    (Some(_), None) => return Ordering::Greater,
+                    (Some(a), Some(b)) => match natural_cmp_fallback(a, b) {
+                        Ordering::Equal => {}
+                        order if newest_first => return order.reverse(),
+                        order => return order,
+                    },
+                }
+            }
+        });
+        let mut nodes: Vec<FacetNode> = entries
+            .into_iter()
+            .map(|(name, count)| FacetNode {
+                facet: facet(&name),
+                label: name.rsplit('/').next().unwrap_or_default().to_string(),
+                depth: name.matches('/').count().min(200) as u8,
+                has_children: false,
+                count,
+                offline: false,
+            })
+            .filter(|node| node.count > 0 || keep(&node.facet))
+            .collect();
+        for i in 1..nodes.len() {
+            nodes[i - 1].has_children = nodes[i].depth > nodes[i - 1].depth;
+        }
+        nodes
+    }
+}
+
+/// Tags of the given images as a tree, for a folder that isn't part of the library.
+pub fn tag_nodes<'a>(images: impl Iterator<Item = &'a TagSet>, chosen: &[String]) -> Vec<FacetNode> {
+    let mut tags = Counts::default();
+    for image in images.filter(|t| !t.is_empty()) {
+        tags.add(image.iter().map(String::as_str), 1);
+    }
+    let kept = Selection { tags: chosen.to_vec(), ..Default::default() };
+    tags.into_choices(chosen, false, |t| Facet::Tag(t.to_string()), &kept)
+}
+
+/// Everything that fits the selection. The number next to an entry takes the choices of the other
+/// kinds into account, so it always is what choosing only that one would show.
+fn build_view(
+    index: &Index,
+    roots: &[PathBuf],
+    offline: &HashSet<PathBuf>,
+    selection: &Selection,
+    order: SortOrder,
+) -> LibraryView {
+    let mut view = LibraryView::default();
+    let mut hits: Vec<(&Path, &Photo)> = Vec::new();
+    let (mut tags, mut dates) = (Counts::default(), Counts::default());
+    let mut cameras: HashMap<&str, usize> = HashMap::new();
+    let in_date = |photo: &Photo| {
+        let is_in = |d: &String| {
+            let rest = photo.taken.strip_prefix(d.as_str());
+            rest.is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_digit()))
+        };
+        selection.dates.is_empty() || selection.dates.iter().any(is_in)
+    };
+    let roots = top_level(roots);
+    for root in &roots {
+        let is_offline = offline.contains(root);
+        let mut folders = Counts { exact_case: !cfg!(windows), ..Default::default() };
+        folders.entries.insert(String::new(), (String::new(), 0));
+        let below = index
+            .folders
+            .range(root.clone()..)
+            .take_while(|(dir, _)| dir.starts_with(root))
+            .filter(|_| !is_offline);
+        for (dir, photos) in below {
+            let in_folder = selection.folder.as_ref().is_none_or(|f| dir.starts_with(f));
+            let mut in_others = 0;
+            for photo in photos {
+                let date = in_date(photo);
+                let camera =
+                    selection.cameras.is_empty() || selection.cameras.contains(&photo.camera);
+                let photo_tags = photo.meta.as_ref().map(|m| &m.tags);
+                let is_tagged = |t: &String| photo_tags.is_some_and(|tags| tags.is_under(t));
+                let tag = selection.tags.is_empty() || selection.tags.iter().any(is_tagged);
+                in_others += usize::from(date && camera && tag);
+                if !in_folder {
+                    continue;
+                }
+                if date && camera && let Some(list) = photo_tags.filter(|t| !t.is_empty()) {
+                    tags.add(list.iter().map(String::as_str), 1);
+                }
+                if camera && tag && let Some(day) = photo.taken.get(..10) {
+                    dates.add([day].into_iter(), 1);
+                }
+                if date && tag && !photo.camera.is_empty() {
+                    *cameras.entry(&photo.camera).or_default() += 1;
+                }
+                if date && camera && tag {
+                    hits.push((dir, photo));
+                }
+            }
+            view.total += in_others;
+            if let Ok(rest) = dir.strip_prefix(root) {
+                // The first entry stands for the root, so that it counts everything below it.
+                let name: String =
+                    rest.iter().flat_map(|part| ["/".into(), part.to_string_lossy()]).collect();
+                folders.add([name.as_str()].into_iter(), in_others);
+            }
+        }
+        let to_path = |name: &str| Facet::Folder(root.join(name.trim_start_matches('/')));
+        let to_root = |facet: &Facet| *facet == Facet::Folder(root.clone()) || selection.contains(facet);
+        let mut nodes = folders.into_nodes(false, to_path, to_root);
+        if let Some(first) = nodes.first_mut() {
+            first.facet = Facet::Folder(root.clone());
+            first.label = root
+                .file_name()
+                .map_or_else(|| root.display().to_string(), |n| n.to_string_lossy().into_owned());
+            first.offline = is_offline;
+        }
+        view.nodes.extend(nodes);
+    }
+    for camera in &selection.cameras {
+        cameras.entry(camera).or_default();
+    }
+    let tag = |t: &str| Facet::Tag(t.to_string());
+    view.nodes.extend(tags.into_choices(&selection.tags, false, tag, selection));
+    let date = |d: &str| Facet::Date(d.to_string());
+    let mut days = dates.into_choices(&selection.dates, true, date, selection);
+    for node in &mut days {
+        if let Facet::Date(date) = &node.facet {
+            node.label = date_label(date);
+        }
+    }
+    view.nodes.extend(days);
+    let mut cameras: Vec<(&str, usize)> = cameras.into_iter().collect();
+    cameras.sort_by(|a, b| natural_cmp_fallback(a.0, b.0));
+    view.nodes.extend(cameras.into_iter().map(|(camera, count)| FacetNode {
+        facet: Facet::Camera(camera.to_string()),
+        label: camera.to_string(),
+        depth: 0,
+        has_children: false,
+        count,
+        offline: false,
+    }));
+
+    // Folders in natural order; the photos within them already are.
+    let mut rank: Vec<&Path> = hits.iter().map(|(dir, _)| *dir).collect();
+    rank.dedup();
+    rank.sort_by(|a, b| natural_cmp_fallback(&a.to_string_lossy(), &b.to_string_lossy()));
+    let rank: HashMap<&Path, usize> = rank.into_iter().enumerate().map(|(i, dir)| (dir, i)).collect();
+    hits.sort_by_key(|(dir, _)| rank[dir]);
+    match order.key {
+        // The window sorts by rating: it also knows those that haven't been saved yet.
+        SortKey::Name | SortKey::Rating => {}
+        SortKey::DateTaken => hits.sort_by(|a, b| a.1.taken.cmp(&b.1.taken)),
+        SortKey::DateModified => hits.sort_by_key(|(_, photo)| photo.stamps[0].1),
+        SortKey::Size => hits.sort_by_key(|(_, photo)| photo.stamps[0].0),
+    }
+    if order.descending && order.key != SortKey::Rating {
+        hits.reverse();
+    }
+    for (dir, photo) in hits {
+        let path = dir.join(&photo.name);
+        match order.key {
+            SortKey::DateTaken => {
+                view.days.insert(short_hash(&path), day_number(&photo.taken));
+            }
+            SortKey::DateModified => {
+                let modified = u128::try_from(photo.stamps[0].1).unwrap_or(0);
+                view.days.insert(short_hash(&path), day_number(&file_date(modified)));
+            }
+            SortKey::Name | SortKey::Size | SortKey::Rating => {}
+        }
+        view.stamps.insert(short_hash(&path), short_hash(photo.stamps[0]));
+        match &photo.meta {
+            Some(meta) => {
+                view.metas.insert(path.clone(), meta.clone());
+            }
+            None => {
+                view.unreadable.insert(path.clone());
+            }
+        }
+        view.items.push(path);
+    }
+    view
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::metadata::{write_image_metadata, MetaEdit};
+
+    struct Lib {
+        dir: PathBuf,
+        worker: CatalogWorker,
+        events: Receiver<CatalogEvent>,
+        query_id: u64,
+    }
+
+    impl Lib {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("imgview_lib_{name}_{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            for (path, rgb) in [
+                ("photos/2026/a10.jpg", 10),
+                ("photos/2026/a9.jpg", 20),
+                ("photos/2026/trip/b.png", 30),
+                ("photos/old/c.jpg", 40),
+                ("photos/.thumbs/hidden.jpg", 50),
+            ] {
+                let path = dir.join(path);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                image::RgbImage::from_pixel(8, 8, image::Rgb([rgb; 3])).save(path).unwrap();
+            }
+            fs::write(dir.join("photos/notes.txt"), "no image").unwrap();
+            let (worker, events) = Self::open(&dir);
+            Self { dir, worker, events, query_id: 0 }
+        }
+
+        fn open(dir: &Path) -> (CatalogWorker, Receiver<CatalogEvent>) {
+            let (send, events) = channel();
+            let index = dir.join("cache/index.json");
+            let worker =
+                CatalogWorker::start(Some(index), vec![dir.join("photos")], move |e| {
+                    let _ = send.send(e);
+                });
+            (worker, events)
+        }
+
+        /// The view once everything has been checked, and the changes reported until then.
+        fn show(&mut self, selection: &Selection, key: SortKey) -> (LibraryView, Vec<PathBuf>) {
+            self.query_id += 1;
+            self.worker.show(self.query_id, selection.clone(), SortOrder { key, descending: false });
+            self.worker.rescan();
+            let (mut last, mut changed, mut finished) = (None, Vec::new(), false);
+            loop {
+                let wait = Duration::from_millis(if finished { 150 } else { 20_000 });
+                match self.events.recv_timeout(wait) {
+                    Ok(CatalogEvent::View(view)) if view.query_id == self.query_id => last = Some(*view),
+                    Ok(CatalogEvent::Progress(p)) => finished = p.is_none(),
+                    Ok(CatalogEvent::Changed(paths)) => changed.extend(paths),
+                    Ok(_) => {}
+                    Err(_) => return (last.expect("a view"), changed),
+                }
+            }
+        }
+
+        fn names(view: &LibraryView) -> Vec<String> {
+            view.items.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect()
+        }
+    }
+
+    impl Drop for Lib {
+        fn drop(&mut self) {
+            self.worker.stop.store(true, Atomic::Release);
+            self.worker.rescan();
+            std::thread::sleep(Duration::from_millis(50));
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn edit(path: &Path, f: impl FnOnce(&mut ImageRatingMeta)) {
+        let mut meta = ImageRatingMeta::default();
+        f(&mut meta);
+        write_image_metadata(path, &MetaEdit::between(&ImageRatingMeta::default(), &meta), false, true)
+            .unwrap();
+    }
+
+    fn node<'a>(view: &'a LibraryView, label: &str) -> &'a FacetNode {
+        view.nodes.iter().find(|n| n.label == label).unwrap_or_else(|| panic!("{label}: {:?}", view.nodes))
+    }
+
+    #[test]
+    fn library_lists_subfolders_and_narrows_down_by_tag_and_folder() {
+        let mut lib = Lib::new("browse");
+        let photos = lib.dir.join("photos");
+        edit(&photos.join("2026/a9.jpg"), |m| m.tags = TagSet::new(["Animals/Owl".into()]));
+        edit(&photos.join("old/c.jpg"), |m| {
+            m.tags = TagSet::new(["animals/Fox".into()]);
+            m.rating = 4;
+        });
+        let (view, _) = lib.show(&Selection::default(), SortKey::Name);
+        assert_eq!(Lib::names(&view), ["a9.jpg", "a10.jpg", "b.png", "c.jpg"]);
+        assert!(view.unverified.is_empty() && view.unreadable.is_empty());
+        assert_eq!(view.metas[&photos.join("old/c.jpg")].rating, 4);
+        assert_eq!((node(&view, "photos").count, node(&view, "2026").count), (4, 3));
+        assert_eq!((node(&view, "trip").depth, node(&view, "trip").count), (2, 1));
+        assert!(node(&view, "2026").has_children && !node(&view, "trip").has_children);
+
+        let mut selection = Selection::default();
+        selection.toggle(&Facet::Tag("Animals".into()));
+        let (view, _) = lib.show(&selection, SortKey::Name);
+        assert_eq!(Lib::names(&view), ["a9.jpg", "c.jpg"]);
+        // Counts of the other kinds follow the choice.
+        assert_eq!(view.total, 2);
+        assert_eq!((node(&view, "photos").count, node(&view, "2026").count), (2, 1));
+        selection.toggle(&Facet::Folder(photos.join("old")));
+        let (view, _) = lib.show(&selection, SortKey::Name);
+        assert_eq!(Lib::names(&view), ["c.jpg"]);
+        assert_eq!(view.total, 2, "what 'All photos' would show");
+        assert!(!view.nodes.iter().any(|n| n.label == "Owl"));
+    }
+
+    #[test]
+    fn index_survives_a_restart_and_notices_changes_that_keep_size_and_date() {
+        let mut lib = Lib::new("restart");
+        let photos = lib.dir.join("photos");
+        let path = photos.join("2026/a9.jpg");
+        edit(&path, |m| m.rating = 3);
+        lib.show(&Selection::default(), SortKey::Name);
+        lib.worker.stop.store(true, Atomic::Release);
+        lib.worker.rescan();
+        std::thread::sleep(Duration::from_millis(200));
+
+        // While the library is closed: a new rating with the old date, a new file, a deleted one.
+        let before = fs::metadata(&path).unwrap();
+        edit(&path, |m| m.rating = 5);
+        let after = fs::metadata(&path).unwrap();
+        assert_eq!((before.len(), before.modified().unwrap()), (after.len(), after.modified().unwrap()));
+        fs::copy(&path, photos.join("old/new.jpg")).unwrap();
+        fs::remove_dir_all(photos.join("2026/trip")).unwrap();
+
+        let index = Index::load(&lib.dir.join("cache/index.json"));
+        assert_eq!(index.folders.values().map(Vec::len).sum::<usize>(), 4, "saved on closing");
+        (lib.worker, lib.events) = Lib::open(&lib.dir);
+        let (view, changed) = lib.show(&Selection::default(), SortKey::Name);
+        assert_eq!(Lib::names(&view), ["a9.jpg", "a10.jpg", "c.jpg", "new.jpg"]);
+        assert_eq!(view.metas[&path].rating, 5);
+        assert_eq!(changed, [path]);
+    }
+
+    #[test]
+    fn our_own_writes_are_picked_up_without_reporting_them() {
+        let mut lib = Lib::new("own");
+        let path = lib.dir.join("photos/old/c.jpg");
+        lib.show(&Selection::default(), SortKey::Name);
+        edit(&path, |m| m.color = ColorLabel::Green);
+        lib.worker.refresh(path.clone());
+        let (view, changed) = lib.show(&Selection::default(), SortKey::Name);
+        assert_eq!(view.metas[&path].color, ColorLabel::Green);
+        assert!(changed.is_empty(), "{changed:?}");
+        lib.worker.forget(HashSet::from([path.clone()]));
+        fs::remove_file(&path).unwrap();
+        let (view, _) = lib.show(&Selection::default(), SortKey::Name);
+        assert_eq!(view.items.len(), 3);
+    }
+
+    #[test]
+    fn a_file_replaced_behind_our_back_is_not_as_shown() {
+        let mut lib = Lib::new("swap");
+        let photos = lib.dir.join("photos").join("2026");
+        let (a, b) = (photos.join("a9.jpg"), photos.join("a10.jpg"));
+        let (view, _) = lib.show(&Selection::default(), SortKey::Name);
+        assert_eq!(view.stamps.len(), 4);
+        assert!(is_as_shown(view.items.iter(), &view.stamps));
+        // Another program swaps the names of two photos of the same size and date.
+        let same_date = fs::metadata(&a).unwrap().modified().unwrap();
+        fs::File::options().write(true).open(&b).unwrap().set_modified(same_date).unwrap();
+        let (view, _) = lib.show(&Selection::default(), SortKey::Name);
+        assert!(is_as_shown(view.items.iter(), &view.stamps));
+        let away = photos.join("away.jpg");
+        for (from, to) in [(&a, &away), (&b, &a), (&away, &b)] {
+            fs::rename(from, to).unwrap();
+        }
+        assert!(!is_as_shown([&a].into_iter(), &view.stamps));
+        assert!(!is_as_shown(view.items.iter(), &view.stamps));
+        let others = view.items.iter().filter(|p| **p != a && **p != b);
+        assert!(is_as_shown(others, &view.stamps));
+        let (view, changed) = lib.show(&Selection::default(), SortKey::Name);
+        assert_eq!(changed.len(), 2);
+        assert!(is_as_shown(view.items.iter(), &view.stamps));
+        // Unknown or gone: nothing to protect.
+        fs::remove_file(&a).unwrap();
+        assert!(is_as_shown([&a, &away].into_iter(), &view.stamps));
+    }
+
+    #[test]
+    fn an_unplugged_folder_is_hidden_but_not_forgotten() {
+        let mut lib = Lib::new("offline");
+        let (photos, away) = (lib.dir.join("photos"), lib.dir.join("away"));
+        lib.show(&Selection::default(), SortKey::Name);
+        fs::rename(&photos, &away).unwrap();
+        let (view, _) = lib.show(&Selection::default(), SortKey::Name);
+        assert!(view.items.is_empty() && node(&view, "photos").offline);
+        fs::rename(&away, &photos).unwrap();
+        let (view, changed) = lib.show(&Selection::default(), SortKey::Name);
+        assert_eq!((view.items.len(), changed.len()), (4, 0));
+    }
+
+    #[test]
+    fn dates_and_sizes_sort_and_group() {
+        let photo = |name: &str, taken: &str, camera: &str, size| Photo {
+            name: name.into(),
+            stamps: [Stamp(size, 0, 0), Stamp::default(), Stamp::default()],
+            taken: taken.into(),
+            camera: camera.into(),
+            meta: Some(ImageRatingMeta::default()),
+        };
+        let root = PathBuf::from("root");
+        let index = Index {
+            version: INDEX_VERSION,
+            folders: BTreeMap::from([(
+                root.clone(),
+                vec![
+                    photo("a", "2026/05/02 10:00:00", "X100V", 3),
+                    photo("b", "2025/12/31 23:59:59", "X100V", 2),
+                    photo("c", "2026/05/01 08:00:00", "", 1),
+                ],
+            )]),
+        };
+        let view = |selection: &Selection, key| {
+            let order = SortOrder { key, descending: false };
+            build_view(&index, std::slice::from_ref(&root), &HashSet::new(), selection, order)
+        };
+        let all = view(&Selection::default(), SortKey::DateTaken);
+        assert_eq!(Lib::names(&all), ["b", "c", "a"]);
+        let dates: Vec<_> = all
+            .nodes
+            .iter()
+            .filter(|n| matches!(n.facet, Facet::Date(_)))
+            .map(|n| (n.label.as_str(), n.count))
+            .collect();
+        assert_eq!(
+            dates,
+            [("2026", 2), ("May", 2), ("2", 1), ("1", 1), ("2025", 1), ("December", 1), ("31", 1)]
+        );
+        let mut selection = Selection::default();
+        selection.toggle(&Facet::Date("2026".into()));
+        let year = view(&selection, SortKey::Size);
+        assert_eq!(Lib::names(&year), ["c", "a"]);
+        assert_eq!(node(&year, "X100V").count, 1);
+        assert_eq!(node(&year, "2025").count, 1, "other years stay selectable");
+        assert!(year.days.is_empty() && all.days[&short_hash(root.join("b"))] == 20251231);
+        // Several of one kind add up; a month replaces the year it is in.
+        selection.toggle(&Facet::Date("2025/12".into()));
+        assert_eq!(Lib::names(&view(&selection, SortKey::Size)), ["c", "b", "a"]);
+        selection.toggle(&Facet::Date("2025".into()));
+        selection.toggle(&Facet::Date("2026/05/01".into()));
+        assert_eq!(selection.dates, ["2025", "2026/05/01"]);
+        assert_eq!(Lib::names(&view(&selection, SortKey::Size)), ["c", "b"]);
+        selection.toggle(&Facet::Camera("X100V".into()));
+        assert_eq!(Lib::names(&view(&selection, SortKey::Size)), ["b"]);
+        assert_eq!(node(&view(&selection, SortKey::Size), "May").count, 1);
+    }
+
+    #[test]
+    fn overlapping_folders_are_counted_once() {
+        let roots = ["/p/a/b", "/p/a", "/p/ab"].map(PathBuf::from);
+        assert_eq!(top_level(&roots), ["/p/a", "/p/ab"].map(PathBuf::from));
+    }
+}

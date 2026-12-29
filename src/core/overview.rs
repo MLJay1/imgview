@@ -3,13 +3,18 @@
 //! created until the overview is opened.
 
 use crate::core::config::Action;
+use crate::core::dates::Section;
 use crate::core::decode::{is_raw_extension, is_supported_extension};
 use crate::core::folder::GalleryFilter;
 use crate::core::metadata::{ImageRatingMeta, PICK_ACCEPTED, PICK_NONE, PICK_REJECTED};
+use crate::core::tags::ColorLabel;
+use crate::core::export::ExportJob;
+use crate::core::rename::RenameJob;
 use crate::core::ui::{DipRect, GalleryItemLayout};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 pub const OVERVIEW_BAR_HEIGHT_DIP: f32 = 44.0;
 /// Smallest card width per size step; cards then stretch to fill the row.
@@ -17,15 +22,29 @@ pub const OVERVIEW_CARD_WIDTHS: [f32; 5] = [112.0, 152.0, 200.0, 264.0, 344.0];
 /// Reading this many ratings from disk at once is unnoticeable; more would freeze the window.
 pub const MAX_BLOCKING_RATING_READS: usize = 64;
 
-const PAD: f32 = 12.0;
+pub const PAD: f32 = 12.0;
 const GAP: f32 = 8.0;
 const SCROLLBAR_W: f32 = 12.0;
 const LABEL_H: f32 = 18.0;
+/// Height of a date heading, and the additional space above all but the first.
+const HEADING_H: f32 = 32.0;
+const SECTION_GAP: f32 = 6.0;
 /// Room below the last row so the floating search bar never covers it for good.
 const SEARCH_CLEARANCE: f32 = 46.0;
 
-/// Position of every card for one window size. Cheap to rebuild, so it is never stored.
+/// Cards below one heading; without headings there is just one group.
 #[derive(Debug, Clone, Copy, PartialEq)]
+struct Group {
+    section: Option<Section>,
+    start: usize,
+    end: usize,
+    /// Top of the heading and of the first card, from the start of the content.
+    top: f32,
+    cards_top: f32,
+}
+
+/// Position of every card for one window size. Cheap to rebuild whenever it is needed.
+#[derive(Debug, Clone, PartialEq)]
 pub struct OverviewGrid {
     pub area: DipRect,
     pub count: usize,
@@ -33,10 +52,13 @@ pub struct OverviewGrid {
     pub card_w: f32,
     pub card_h: f32,
     bottom_pad: f32,
+    /// At least one.
+    groups: Vec<Group>,
 }
 
 impl OverviewGrid {
     pub fn new(
+        left_dip: f32,
         client_w_dip: f32,
         client_h_dip: f32,
         toolbar_h_dip: f32,
@@ -45,9 +67,10 @@ impl OverviewGrid {
         search_open: bool,
     ) -> Self {
         let height = (client_h_dip - toolbar_h_dip - OVERVIEW_BAR_HEIGHT_DIP).max(1.0);
-        let area = DipRect::new(0.0, toolbar_h_dip, client_w_dip.max(1.0), height);
+        let width = client_w_dip - left_dip;
+        let area = DipRect::new(left_dip, toolbar_h_dip, width.max(1.0), height);
         let min_w = OVERVIEW_CARD_WIDTHS[usize::from(size_step).min(OVERVIEW_CARD_WIDTHS.len() - 1)];
-        let usable = (client_w_dip - PAD * 2.0 - SCROLLBAR_W).max(40.0);
+        let usable = (width - PAD * 2.0 - SCROLLBAR_W).max(40.0);
         let cols = (((usable + GAP) / (min_w + GAP)).floor() as usize).max(1);
         let card_w = ((usable - (cols - 1) as f32 * GAP) / cols as f32).floor();
         let card_h = (5.0 + (card_w - 12.0) * 0.76 + LABEL_H + 5.0).round();
@@ -58,7 +81,70 @@ impl OverviewGrid {
             card_w,
             card_h,
             bottom_pad: if search_open { SEARCH_CLEARANCE } else { 0.0 },
+            groups: vec![Group { section: None, start: 0, end: count, top: PAD, cards_top: PAD }],
         }
+    }
+
+    /// Puts a heading above each of these; the first one has to start at 0.
+    pub fn with_sections(mut self, sections: &[Section]) -> Self {
+        if sections.is_empty() || self.count == 0 {
+            return self;
+        }
+        self.groups.clear();
+        let mut top = PAD;
+        for (i, section) in sections.iter().enumerate().filter(|(_, s)| s.start < self.count) {
+            let end = sections.get(i + 1).map_or(self.count, |next| next.start.min(self.count));
+            let (start, cards_top) = (section.start, top + HEADING_H);
+            self.groups.push(Group { section: Some(*section), start, end, top, cards_top });
+            let rows = (end - start).div_ceil(self.cols);
+            top = cards_top + rows as f32 * self.row_stride() + SECTION_GAP;
+        }
+        self
+    }
+
+    fn group_index(&self, index: usize) -> usize {
+        self.groups.partition_point(|g| g.start <= index).saturating_sub(1)
+    }
+
+    /// Top of the card, from the start of the content.
+    fn card_top(&self, index: usize) -> f32 {
+        let group = &self.groups[self.group_index(index)];
+        group.cards_top + ((index - group.start) / self.cols) as f32 * self.row_stride()
+    }
+
+    /// The headings that are on screen.
+    pub fn headings(&self, scroll_y: f32) -> Vec<(DipRect, Section)> {
+        let w = self.area.width() - PAD * 2.0 - SCROLLBAR_W;
+        self.groups
+            .iter()
+            .filter(|g| g.cards_top > scroll_y && g.top < scroll_y + self.area.height())
+            .filter_map(|g| {
+                let y = self.area.top + g.top - scroll_y;
+                Some((DipRect::new(self.area.left + PAD + 2.0, y, w, HEADING_H - 4.0), g.section?))
+            })
+            .collect()
+    }
+
+    /// The card below this one, or the same if it is in the last row.
+    fn below(&self, index: usize) -> usize {
+        let at = self.group_index(index);
+        let group = &self.groups[at];
+        let place = index - group.start;
+        if place / self.cols < (group.end - 1 - group.start) / self.cols {
+            return (index + self.cols).min(group.end - 1);
+        }
+        self.groups.get(at + 1).map_or(index, |g| (g.start + place % self.cols).min(g.end - 1))
+    }
+
+    fn above(&self, index: usize) -> usize {
+        let at = self.group_index(index);
+        let place = index - self.groups[at].start;
+        if place >= self.cols {
+            return index - self.cols;
+        }
+        let Some(group) = at.checked_sub(1).map(|i| &self.groups[i]) else { return index };
+        let last_row = (group.end - 1 - group.start) / self.cols * self.cols;
+        (group.start + last_row + place).min(group.end - 1)
     }
 
     pub fn row_stride(&self) -> f32 {
@@ -66,8 +152,9 @@ impl OverviewGrid {
     }
 
     fn content_h(&self) -> f32 {
-        let rows = self.count.div_ceil(self.cols);
-        PAD * 2.0 + rows as f32 * self.row_stride() - GAP + self.bottom_pad
+        let last = &self.groups[self.groups.len() - 1];
+        let rows = (last.end - last.start).div_ceil(self.cols);
+        last.cards_top + PAD + rows as f32 * self.row_stride() - GAP + self.bottom_pad
     }
 
     pub fn max_scroll(&self) -> f32 {
@@ -79,8 +166,9 @@ impl OverviewGrid {
     }
 
     pub fn card(&self, index: usize, scroll_y: f32) -> GalleryItemLayout {
-        let x = PAD + (index % self.cols) as f32 * (self.card_w + GAP);
-        let y = self.area.top + PAD + (index / self.cols) as f32 * self.row_stride() - scroll_y;
+        let column = (index - self.groups[self.group_index(index)].start) % self.cols;
+        let x = self.area.left + PAD + column as f32 * (self.card_w + GAP);
+        let y = self.area.top + self.card_top(index) - scroll_y;
         let thumb_h = self.card_h - LABEL_H - 10.0;
         GalleryItemLayout {
             index,
@@ -92,11 +180,17 @@ impl OverviewGrid {
 
     /// Indices of all cards at least partly on screen.
     pub fn visible_range(&self, scroll_y: f32) -> Range<usize> {
-        let stride = self.row_stride();
-        let first_row = ((scroll_y - PAD) / stride).floor().max(0.0) as usize;
-        let end_row = ((scroll_y + self.area.height() - PAD) / stride).ceil().max(0.0) as usize;
-        let end = (end_row * self.cols).min(self.count);
-        (first_row * self.cols).min(end)..end
+        let (stride, bottom) = (self.row_stride(), scroll_y + self.area.height());
+        // The last group whose cards begin above `y`, and how far it is from there to `y`.
+        let group_at = |y: f32| {
+            let at = self.groups.partition_point(|g| g.cards_top <= y).saturating_sub(1);
+            (&self.groups[at], (y - self.groups[at].cards_top).max(0.0))
+        };
+        let (group, below) = group_at(bottom);
+        let end = (group.start + (below / stride).ceil() as usize * self.cols).min(group.end);
+        let (group, above) = group_at(scroll_y);
+        let start = (group.start + (above / stride).floor() as usize * self.cols).min(group.end);
+        start.min(end)..end
     }
 
     pub fn index_at(&self, x: f32, y: f32, scroll_y: f32) -> Option<usize> {
@@ -109,8 +203,11 @@ impl OverviewGrid {
 
     /// The scroll position closest to `scroll_y` that shows the whole card.
     pub fn scroll_to_reveal(&self, index: usize, scroll_y: f32) -> f32 {
-        let top = (index / self.cols) as f32 * self.row_stride();
-        let bottom = top + PAD * 2.0 + self.card_h + self.bottom_pad - self.area.height();
+        let card_top = self.card_top(index);
+        let group = &self.groups[self.group_index(index)];
+        // Together with the heading right above it.
+        let top = if card_top <= group.cards_top { group.top } else { card_top } - PAD;
+        let bottom = card_top + PAD + self.card_h + self.bottom_pad - self.area.height();
         scroll_y.max(bottom).min(top).clamp(0.0, self.max_scroll())
     }
 
@@ -295,6 +392,10 @@ pub struct OverviewFrame<'a> {
     pub grid: OverviewGrid,
     pub bar: OverviewBar,
     pub status: String,
+    /// Shown if there are no images.
+    pub empty_text: &'static str,
+    /// File names below the images.
+    pub show_names: bool,
 }
 
 /// Selection, keyboard cursor and scroll position of the open overview.
@@ -311,8 +412,10 @@ pub struct OverviewState {
     /// Filter and search under which "select all" was used while ratings were still loading:
     /// images that turn up later under the same filter belong to the selection too.
     select_all_for: Option<(GalleryFilter, String)>,
-    /// Columns and row height of the last layout, to keep the same images in view when they change.
-    laid_out: Option<(usize, f32)>,
+    /// The last layout, to keep the same images in view when the size of the cards changes.
+    laid_out: Option<OverviewGrid>,
+    /// Opened while the images were still being looked for.
+    awaits_items: bool,
 }
 
 impl OverviewState {
@@ -321,12 +424,23 @@ impl OverviewState {
         let mut state = Self::default();
         if let Some(i) = current.filter(|&i| i < items.len()) {
             state.set_cursor(items, i);
-            let row = (i / grid.cols) as f32 * grid.row_stride();
-            let centered = row - (grid.area.height() - grid.row_stride()) * 0.5;
+            let centered = grid.card_top(i) - PAD - (grid.area.height() - grid.row_stride()) * 0.5;
             state.scroll_y_dip = centered.clamp(0.0, grid.max_scroll());
         }
-        state.laid_out = Some((grid.cols, grid.row_stride()));
+        state.laid_out = Some(grid.clone());
+        state.awaits_items = items.is_empty();
         state
+    }
+
+    /// Goes to the viewed image if there was nothing to show yet when the overview opened.
+    pub fn go_to_awaited(&mut self, items: &[PathBuf], current: Option<usize>, grid: &OverviewGrid) {
+        if self.awaits_items && !items.is_empty() {
+            self.awaits_items = false;
+            if self.cursor.is_none() && self.scroll_y_dip <= 0.0 {
+                let opened = Self::open_at(items, current, grid);
+                (self.cursor, self.scroll_y_dip) = (opened.cursor, opened.scroll_y_dip);
+            }
+        }
     }
 
     pub fn is_selected(&self, path: &Path) -> bool {
@@ -350,6 +464,18 @@ impl OverviewState {
         self.cursor = items.get(index).map(|p| (index, p.clone()));
     }
 
+    pub fn select(&mut self, paths: HashSet<PathBuf>) {
+        self.selected = paths;
+        self.select_all_for = None;
+    }
+
+    /// Files got other names.
+    pub fn rename(&mut self, renamed: impl Fn(&PathBuf) -> PathBuf) {
+        self.selected = self.selected.iter().map(&renamed).collect();
+        self.anchor = self.anchor.as_ref().map(&renamed);
+        self.cursor = self.cursor.as_ref().map(|(i, p)| (*i, renamed(p)));
+    }
+
     pub fn clear_selection(&mut self) {
         self.selected.clear();
         self.select_all_for = None;
@@ -359,12 +485,12 @@ impl OverviewState {
     pub fn select_all(
         &mut self,
         items: &[PathBuf],
-        filter: GalleryFilter,
+        filter: &GalleryFilter,
         search: &str,
         ratings_pending: bool,
     ) {
         self.selected = items.iter().cloned().collect();
-        self.select_all_for = ratings_pending.then(|| (filter, search.to_string()));
+        self.select_all_for = ratings_pending.then(|| (filter.clone(), search.to_string()));
     }
 
     pub fn select_only(&mut self, items: &[PathBuf], index: usize) {
@@ -429,8 +555,9 @@ impl OverviewState {
         let Some(last) = items.len().checked_sub(1) else {
             return;
         };
-        let cols = grid.cols;
-        let page = cols * grid.rows_per_page();
+        let page = |cur: usize, step: &dyn Fn(usize) -> usize| {
+            (0..grid.rows_per_page()).fold(cur, |at, _| step(at).min(last))
+        };
         let target = match self.cursor().map(|c| c.min(last)) {
             None => match step {
                 CursorMove::Last => last,
@@ -439,11 +566,11 @@ impl OverviewState {
             Some(cur) => match step {
                 CursorMove::Left => cur.saturating_sub(1),
                 CursorMove::Right => (cur + 1).min(last),
-                CursorMove::Up => cur.checked_sub(cols).unwrap_or(cur),
-                CursorMove::Down if cur / cols == last / cols => cur,
-                CursorMove::Down => (cur + cols).min(last),
-                CursorMove::PageUp => cur.checked_sub(page).unwrap_or(cur % cols),
-                CursorMove::PageDown => (cur + page).min(last),
+                CursorMove::Up => grid.above(cur),
+                CursorMove::Down => grid.below(cur).min(last),
+                CursorMove::PageUp => page(cur, &|i| grid.above(i)),
+                CursorMove::PageDown if grid.below(cur) == cur => last,
+                CursorMove::PageDown => page(cur, &|i| grid.below(i)),
                 CursorMove::First => 0,
                 CursorMove::Last => last,
             },
@@ -466,14 +593,14 @@ impl OverviewState {
     pub fn sync_items(
         &mut self,
         items: &[PathBuf],
-        filter: GalleryFilter,
+        filter: &GalleryFilter,
         search: &str,
         ratings_pending: bool,
     ) {
         let same_filter = self
             .select_all_for
             .as_ref()
-            .is_some_and(|(f, s)| *f == filter && s == search);
+            .is_some_and(|(f, s)| f == filter && s == search);
         if same_filter {
             self.selected = items.iter().cloned().collect();
         } else if !self.selected.is_empty() {
@@ -499,14 +626,14 @@ impl OverviewState {
 
     /// Call after the window or card size changed: keeps the first visible row in view.
     pub fn relayout(&mut self, grid: &OverviewGrid) {
-        let now = (grid.cols, grid.row_stride());
-        if let Some((cols, stride)) = self.laid_out.replace(now)
-            && (cols, stride) != now
+        if let Some(old) = self.laid_out.replace(grid.clone())
+            && (old.cols, old.row_stride()) != (grid.cols, grid.row_stride())
+            && grid.count > 0
         {
-            let row = (self.scroll_y_dip / stride).floor();
-            let first = row as usize * cols;
-            let part = self.scroll_y_dip / stride - row;
-            self.scroll_y_dip = ((first / grid.cols) as f32 + part) * grid.row_stride();
+            let first = old.visible_range(self.scroll_y_dip).start.min(grid.count - 1);
+            let hidden = self.scroll_y_dip - (old.card_top(first) - PAD);
+            let part = (hidden / old.row_stride()).clamp(0.0, 1.0);
+            self.scroll_y_dip = grid.card_top(first) - PAD + part * grid.row_stride();
         }
         self.scroll_y_dip = self.scroll_y_dip.clamp(0.0, grid.max_scroll());
     }
@@ -546,11 +673,14 @@ impl OverviewState {
     }
 }
 
-/// A star or flag key applied to a whole selection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// An edit of the metadata of one image or a whole selection.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RatingEdit {
     Stars(u8),
     Flag(u8),
+    Color(ColorLabel),
+    AddTags(Vec<String>),
+    RemoveTag(String),
 }
 
 impl RatingEdit {
@@ -564,6 +694,11 @@ impl RatingEdit {
             Action::Rate5 => Self::Stars(5),
             Action::ToggleAccept => Self::Flag(PICK_ACCEPTED),
             Action::ToggleReject => Self::Flag(PICK_REJECTED),
+            Action::LabelRed => Self::Color(ColorLabel::Red),
+            Action::LabelYellow => Self::Color(ColorLabel::Yellow),
+            Action::LabelGreen => Self::Color(ColorLabel::Green),
+            Action::LabelBlue => Self::Color(ColorLabel::Blue),
+            Action::LabelPurple => Self::Color(ColorLabel::Purple),
             _ => return None,
         })
     }
@@ -571,30 +706,39 @@ impl RatingEdit {
     /// Like the single-image keys, repeating an edit takes it back, but only once every selected
     /// image has it: a mixed selection is first made uniform.
     pub fn resolve(self, current: &[ImageRatingMeta]) -> Self {
-        let uniform = !current.is_empty() && current.iter().all(|&m| self.apply(m) == m);
+        let uniform = !current.is_empty() && current.iter().all(|m| self.apply(m) == *m);
         match self {
             Self::Stars(_) if uniform => Self::Stars(0),
             Self::Flag(_) if uniform => Self::Flag(PICK_NONE),
+            Self::Color(_) if uniform => Self::Color(ColorLabel::None),
             other => other,
         }
     }
 
-    pub fn apply(self, mut meta: ImageRatingMeta) -> ImageRatingMeta {
+    pub fn apply(&self, meta: &ImageRatingMeta) -> ImageRatingMeta {
+        let mut meta = meta.clone();
         match self {
-            Self::Stars(n) => meta.rating = n,
-            Self::Flag(f) => meta.pick_label = f,
+            Self::Stars(n) => meta.rating = *n,
+            Self::Flag(f) => meta.pick_label = *f,
+            Self::Color(label) => meta.color = label.clone(),
+            Self::AddTags(tags) => meta.tags = meta.tags.edited(tags, &[]),
+            Self::RemoveTag(tag) => meta.tags = meta.tags.edited(&[], std::slice::from_ref(tag)),
         }
         meta
     }
 
-    pub fn describe(self, count: usize) -> String {
+    pub fn describe(&self, count: usize) -> String {
         let images = plural(count);
         match self {
             Self::Stars(0) => format!("Cleared the rating of {images}"),
-            Self::Stars(n) => format!("Rated {images} {}", "★".repeat(usize::from(n))),
+            Self::Stars(n) => format!("Rated {images} {}", "★".repeat(usize::from(*n))),
             Self::Flag(PICK_ACCEPTED) => format!("Accepted {images}"),
             Self::Flag(PICK_REJECTED) => format!("Rejected {images}"),
             Self::Flag(_) => format!("Unflagged {images}"),
+            Self::Color(ColorLabel::None) => format!("Cleared the label of {images}"),
+            Self::Color(label) => format!("Labelled {images} {}", label.name()),
+            Self::AddTags(tags) => format!("Tagged {images}: {}", tags.join(", ")),
+            Self::RemoveTag(tag) => format!("Removed tag {tag} from {images}"),
         }
     }
 }
@@ -608,6 +752,10 @@ pub enum FileOpKind {
     Move(PathBuf),
     Copy(PathBuf),
     Recycle,
+    /// `paths` get other names in the same folder.
+    Rename(Arc<RenameJob>),
+    /// Copies in another format or size are saved.
+    Export(Arc<ExportJob>),
 }
 
 /// A batch file operation on images the user selected.
@@ -615,16 +763,49 @@ pub enum FileOpKind {
 pub struct FileOp {
     pub kind: FileOpKind,
     pub paths: Vec<PathBuf>,
+    /// How many RAW+JPEG pairs `paths` contains that are shown as one image.
+    pub pairs: usize,
 }
 
 impl FileOp {
+    /// The work itself, unless it is left to the system.
+    pub fn job(&self) -> Option<Box<dyn Fn() -> Result<(), String> + Sync + '_>> {
+        match &self.kind {
+            FileOpKind::Rename(job) => Some(Box::new(|| job.run())),
+            FileOpKind::Export(job) => Some(Box::new(|| job.run())),
+            FileOpKind::Move(_) | FileOpKind::Copy(_) | FileOpKind::Recycle => None,
+        }
+    }
+
+    pub fn image_count(&self) -> usize {
+        self.paths.len() - self.pairs
+    }
+
+    /// "3 images", or "3 images (6 files)" if some are pairs.
+    pub fn describe_files(&self) -> String {
+        let images = plural(self.image_count());
+        if self.pairs == 0 { images } else { format!("{images} ({} files)", self.paths.len()) }
+    }
+
+    /// Title of the dialog that asks for the destination.
+    pub fn picker_title(&self) -> String {
+        let verb = match self.kind {
+            FileOpKind::Copy(_) => "Copy",
+            FileOpKind::Export(_) => "Export",
+            _ => "Move",
+        };
+        format!("{verb} {} to…", self.describe_files())
+    }
+
     /// Result message. `done` counts images, not sidecars.
     pub fn describe(&self, done: usize) -> String {
         let total = self.paths.len();
         let what = if let ([one], 1) = (&self.paths[..], done) {
             one.file_name().unwrap_or_default().to_string_lossy().into_owned()
         } else if done == total {
-            plural(total)
+            self.describe_files()
+        } else if self.pairs > 0 {
+            format!("{done} of {total} files")
         } else {
             format!("{done} of {}", plural(total))
         };
@@ -635,6 +816,8 @@ impl FileOp {
         match &self.kind {
             FileOpKind::Move(d) => format!("Moved {what} to {}", folder(d)),
             FileOpKind::Copy(d) => format!("Copied {what} to {}", folder(d)),
+            FileOpKind::Rename(_) => format!("Renamed {what}"),
+            FileOpKind::Export(_) => format!("Exported {what}"),
             #[cfg(windows)]
             FileOpKind::Recycle => format!("Moved {what} to Recycle Bin"),
             #[cfg(not(windows))]
@@ -644,10 +827,15 @@ impl FileOp {
 
     /// Images that are gone from their folder after the operation ran.
     pub fn removed_paths(&self) -> HashSet<PathBuf> {
-        // An unreachable drive is an error, not a missing file.
+        // Behind an unplugged drive nothing exists, but nothing has been moved either.
+        let mut folders: HashMap<&Path, bool> = HashMap::new();
         self.paths
             .iter()
             .filter(|p| matches!(p.try_exists(), Ok(false)))
+            .filter(|p| {
+                let folder = p.parent().unwrap_or(Path::new(""));
+                *folders.entry(folder).or_insert_with(|| folder.is_dir())
+            })
             .cloned()
             .collect()
     }
@@ -658,6 +846,9 @@ impl FileOp {
     /// `NAME.xmp` may be shared by a RAW + JPEG pair. It is only recycled along with the last of
     /// them. When moving, it follows the RAW, whose develop settings it usually holds.
     pub fn sidecars(&self) -> Vec<PathBuf> {
+        if self.job().is_some() {
+            return Vec::new(); // It takes care of them itself.
+        }
         let mut by_folder: HashMap<&Path, Vec<&PathBuf>> = HashMap::new();
         for p in &self.paths {
             by_folder.entry(p.parent().unwrap_or(Path::new(""))).or_default().push(p);
@@ -694,8 +885,8 @@ impl FileOp {
                 let sibling = staying.get(&fold_name(stem)).copied();
                 let goes_along = match (&self.kind, sibling) {
                     (FileOpKind::Copy(_), _) | (_, None) => true,
-                    (FileOpKind::Move(_), Some(raw_stays)) => is_raw_extension(p) && !raw_stays,
-                    (FileOpKind::Recycle, Some(_)) => false,
+                    (FileOpKind::Move(_) | FileOpKind::Rename(_), Some(raw_stays)) => is_raw_extension(p) && !raw_stays,
+                    (FileOpKind::Recycle | FileOpKind::Export(_), Some(_)) => false,
                 };
                 if goes_along
                     && let Some(shared) = sidecars.remove(&format!("{}.xmp", fold_name(stem)))
@@ -710,7 +901,7 @@ impl FileOp {
 }
 
 /// `IMG.CR3.xmp` belongs to `IMG` just like `IMG.CR3` and `IMG.xmp`.
-fn base_len(name: &Path) -> usize {
+pub(crate) fn base_len(name: &Path) -> usize {
     let is_xmp = name.extension().is_some_and(|e| e.eq_ignore_ascii_case("xmp"));
     let stem = Path::new(name.file_stem().unwrap_or_default());
     if is_xmp && is_supported_extension(stem) {
@@ -721,7 +912,7 @@ fn base_len(name: &Path) -> usize {
 }
 
 /// File names compare like this on the current system.
-fn fold_name(name: &std::ffi::OsStr) -> String {
+pub(crate) fn fold_name(name: &std::ffi::OsStr) -> String {
     let name = name.to_string_lossy();
     if cfg!(windows) { name.to_lowercase() } else { name.into_owned() }
 }
@@ -842,6 +1033,9 @@ fn transfer_one(src: &Path, target: &Path, copy: bool) -> std::io::Result<()> {
     // Opened first, because a read-only original makes the copy read-only as well.
     let out = OpenOptions::new().write(true).open(target)?;
     fs::copy(src, target)?;
+    // The other drive may not support them; that must not stop the transfer.
+    #[cfg(target_os = "linux")]
+    let _ = crate::core::xattr::copy_user_xattrs(src, target);
     if let Ok(modified) = meta.modified() {
         let _ = out.set_times(FileTimes::new().set_modified(modified));
     }
@@ -865,7 +1059,7 @@ mod tests {
     }
 
     fn grid(count: usize) -> OverviewGrid {
-        OverviewGrid::new(1280.0, 800.0, 40.0, 1, count, false)
+        OverviewGrid::new(0.0, 1280.0, 800.0, 40.0, 1, count, false)
     }
 
     fn temp_dir(name: &str) -> PathBuf {
@@ -893,7 +1087,7 @@ mod tests {
     fn grid_only_lays_out_visible_cards_and_hit_tests_them() {
         for step in 0..OVERVIEW_CARD_WIDTHS.len() as u8 {
             for (w, h) in [(320.0, 240.0), (1280.0, 800.0), (3840.0, 2100.0)] {
-                let g = OverviewGrid::new(w, h, 40.0, step, 10_000, false);
+                let g = OverviewGrid::new(0.0, w, h, 40.0, step, 10_000, false);
                 for scroll in [0.0, 1234.5, g.max_scroll()] {
                     let vis = g.visible_range(scroll);
                     let rows = vis.len().div_ceil(g.cols);
@@ -933,6 +1127,49 @@ mod tests {
             }
         }
         assert!(g.scrollbar_rects(0.0).is_some() && grid(3).scrollbar_rects(0.0).is_none());
+    }
+
+    #[test]
+    fn date_headings_only_move_the_cards_down() {
+        let g = grid(5_000);
+        let cols = g.cols;
+        let starts = [0, 1, cols + 3, 2 * cols + 3, 4_000];
+        let sections = starts.map(|start| Section { start, date: 20260500 + start as u32 % 28 });
+        let g = g.with_sections(&sections);
+        let mut last_bottom = 0.0;
+        for i in 0..5_000 {
+            let card = g.card(i, 0.0).card_rect;
+            if starts.contains(&i) {
+                assert!(card.top >= last_bottom + HEADING_H && card.left < g.card_w, "{i}");
+            }
+            last_bottom = card.bottom;
+        }
+        for scroll in [0.0, 20.0, 300.0, 777.0, 60_000.0, g.max_scroll()] {
+            let seen = g.visible_range(scroll);
+            let on_screen = |i: usize| {
+                let card = g.card(i, scroll).card_rect;
+                card.bottom > g.area.top && card.top < g.area.bottom
+            };
+            for i in (0..5_000).filter(|&i| on_screen(i)) {
+                assert!(seen.contains(&i), "{i} at {scroll}");
+            }
+            assert!(seen.len() <= (g.rows_per_page() + 3) * cols);
+        }
+        assert_eq!(g.headings(0.0).iter().map(|h| h.1.start).collect::<Vec<_>>(), starts[..3]);
+        assert!(g.headings(3_000.0).is_empty());
+
+        // Up and down keep to the column as far as there are cards.
+        let moves = [(0, 1), (1, 1 + cols), (1 + cols, cols + 3), (cols + 4, 2 * cols + 4)];
+        for (from, to) in moves {
+            assert_eq!(g.below(from), to, "{from}");
+        }
+        assert_eq!((g.above(2 * cols + 4), g.above(1), g.above(0)), (cols + 4, 0, 0));
+        assert_eq!(g.below(4_999), 4_999);
+        // Going to the first row of a date shows its heading as well.
+        let scroll = g.scroll_to_reveal(4_001, g.max_scroll());
+        assert_eq!(g.headings(scroll)[0].1.start, 4_000);
+        let last = g.card(4_999, g.max_scroll()).card_rect;
+        assert!(last.bottom <= g.area.bottom);
     }
 
     #[test]
@@ -1003,12 +1240,12 @@ mod tests {
         let items = names(20);
         let filter = GalleryFilter::default();
         let mut s = OverviewState::default();
-        s.select_all(&items, filter, "", false);
+        s.select_all(&items, &filter, "", false);
         assert_eq!(s.selected_count(), 20);
-        s.sync_items(&items[5..8], filter, "x", false);
+        s.sync_items(&items[5..8], &filter, "x", false);
         assert_eq!(s.selected_paths(&items), items[5..8]);
         // Showing everything again must not bring them back.
-        s.sync_items(&items, filter, "", false);
+        s.sync_items(&items, &filter, "", false);
         assert_eq!(s.selected_count(), 3);
     }
 
@@ -1017,18 +1254,18 @@ mod tests {
         let items = names(20);
         let rejected = GalleryFilter { rejected: true, ..Default::default() };
         let mut s = OverviewState::default();
-        s.select_all(&items[..4], rejected, "", true);
-        s.sync_items(&items[..9], rejected, "", true);
+        s.select_all(&items[..4], &rejected, "", true);
+        s.sync_items(&items[..9], &rejected, "", true);
         assert_eq!(s.selected_count(), 9);
-        s.sync_items(&items[..12], rejected, "", false);
+        s.sync_items(&items[..12], &rejected, "", false);
         assert_eq!(s.selected_count(), 12);
         // Loading is over: files that appear now were never part of "all".
-        s.sync_items(&items, rejected, "", false);
+        s.sync_items(&items, &rejected, "", false);
         assert_eq!(s.selected_count(), 12);
 
         // Nor may changing the filter while loading select more.
-        s.select_all(&items[..4], rejected, "", true);
-        s.sync_items(&items, GalleryFilter::default(), "", false);
+        s.select_all(&items[..4], &rejected, "", true);
+        s.sync_items(&items, &GalleryFilter::default(), "", false);
         assert_eq!(s.selected_count(), 4);
     }
 
@@ -1037,29 +1274,57 @@ mod tests {
         let items = names(500);
         let g = grid(500);
         let mut s = OverviewState::open_at(&items, Some(250), &g);
-        s.sync_items(&items[100..], GalleryFilter::default(), "", false);
+        s.sync_items(&items[100..], &GalleryFilter::default(), "", false);
         assert_eq!(s.cursor(), Some(150));
-        s.sync_items(&items[..50], GalleryFilter::default(), "", false);
+        s.sync_items(&items[..50], &GalleryFilter::default(), "", false);
         assert_eq!(s.cursor(), Some(49));
 
         let mut s = OverviewState::open_at(&items, Some(250), &g);
         let first = g.visible_range(s.scroll_y_dip).start;
-        let narrow = OverviewGrid::new(700.0, 800.0, 40.0, 1, 500, false);
+        let narrow = OverviewGrid::new(0.0, 700.0, 800.0, 40.0, 1, 500, false);
         s.relayout(&narrow);
         assert!(narrow.visible_range(s.scroll_y_dip).contains(&first));
     }
 
     #[test]
+    fn opening_before_the_folder_is_read_still_ends_at_the_viewed_image() {
+        let (items, g) = (names(500), grid(500));
+        let mut s = OverviewState::open_at(&[], None, &grid(0));
+        s.go_to_awaited(&[], None, &g);
+        assert_eq!(s.cursor(), None);
+        s.go_to_awaited(&items, Some(250), &g);
+        assert_eq!(s.cursor(), Some(250));
+        assert!(g.visible_range(s.scroll_y_dip).contains(&250));
+        s.go_to_awaited(&items, Some(3), &g);
+        assert_eq!(s.cursor(), Some(250), "only once");
+
+        let mut s = OverviewState::open_at(&[], None, &grid(0));
+        s.set_cursor(&items, 7);
+        s.go_to_awaited(&items, Some(250), &g);
+        assert_eq!(s.cursor(), Some(7), "someone already moved");
+    }
+
+    #[test]
     fn batch_rating_toggles_only_when_uniform() {
-        let m = |rating, pick_label| ImageRatingMeta { rating, pick_label };
+        let m = |rating, pick_label| ImageRatingMeta { rating, pick_label, ..Default::default() };
         let reject = RatingEdit::from_action(Action::ToggleReject).unwrap();
-        assert_eq!(reject.resolve(&[m(0, PICK_REJECTED), m(2, PICK_NONE)]), reject);
-        let off = reject.resolve(&[m(0, PICK_REJECTED), m(2, PICK_REJECTED)]);
-        assert_eq!(off.apply(m(2, PICK_REJECTED)), m(2, PICK_NONE));
+        assert_eq!(reject.clone().resolve(&[m(0, PICK_REJECTED), m(2, PICK_NONE)]), reject);
+        let off = reject.clone().resolve(&[m(0, PICK_REJECTED), m(2, PICK_REJECTED)]);
+        assert_eq!(off.apply(&m(2, PICK_REJECTED)), m(2, PICK_NONE));
         let three = RatingEdit::Stars(3);
-        assert_eq!(three.resolve(&[m(3, 0), m(1, 0)]), three);
-        assert_eq!(three.resolve(&[m(3, 0)]), RatingEdit::Stars(0));
+        assert_eq!(three.clone().resolve(&[m(3, 0), m(1, 0)]), three);
+        assert_eq!(three.clone().resolve(&[m(3, 0)]), RatingEdit::Stars(0));
         assert_eq!(RatingEdit::from_action(Action::ZoomFit), None);
+    }
+
+    #[test]
+    fn images_on_an_unplugged_drive_do_not_count_as_moved() {
+        let dir = temp_dir("unplugged");
+        fs::write(dir.join("stays.jpg"), b"x").unwrap();
+        let paths = vec![dir.join("stays.jpg"), dir.join("gone.jpg"), dir.join("drive").join("a.jpg")];
+        let op = FileOp { kind: FileOpKind::Recycle, paths, pairs: 0 };
+        assert_eq!(op.removed_paths(), HashSet::from([dir.join("gone.jpg")]));
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1069,7 +1334,7 @@ mod tests {
             fs::write(dir.join(f), b"x").unwrap();
         }
         let run = |kind: &FileOpKind, files: &[&str]| -> Vec<String> {
-            FileOp { kind: kind.clone(), paths: files.iter().map(|f| dir.join(f)).collect() }
+            FileOp { kind: kind.clone(), paths: files.iter().map(|f| dir.join(f)).collect(), pairs: 0 }
                 .sidecars()
                 .iter()
                 .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())

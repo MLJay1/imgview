@@ -1,0 +1,1207 @@
+//! The library: images of many folders shown together in the folder overview, with a sidebar to
+//! choose one of them. Exists only while it is open; closing it ends its thread and frees
+//! everything. Tags, dates and cameras are chosen in `browse`.
+
+use crate::core::app::AppCore;
+use crate::core::catalog::{
+    cache_dir, is_as_shown, CatalogEvent, CatalogWorker, Facet, FacetNode, LibraryView, Selection,
+};
+use crate::core::config::Action;
+use crate::core::dates::date_text;
+use crate::core::menu::{MenuCommand, MenuEntry};
+use crate::core::metadata::MetadataWorker;
+use crate::core::paint::{Ink, Panel, Shape, TextStyle};
+use crate::core::overview::{FileOp, FileOpKind, OVERVIEW_BAR_HEIGHT_DIP};
+use crate::core::thumb_cache::decode_cached_thumbnail;
+use crate::core::thumbnails::{decode_overview_thumbnail, DecodedThumbnail};
+use crate::core::ui::{DipRect, TOOLBAR_HEIGHT_DIP};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+const SIDEBAR_W: f32 = 236.0;
+/// Narrower windows show the images only.
+const MIN_CLIENT_W: f32 = 620.0;
+const ROW_H: f32 = 24.0;
+const INDENT: f32 = 12.0;
+const TITLE_H: f32 = 36.0;
+const STATUS_H: f32 = 26.0;
+/// Looking for changes when the window is activated happens at most this often.
+const RESCAN_GAP: Duration = Duration::from_secs(5);
+/// The library thread may see what we wrote to a file up to this much later.
+const OWN_WRITE_TIME: Duration = Duration::from_secs(2);
+/// And has read it again after this time.
+const OWN_WRITE_READ_TIME: Duration = Duration::from_secs(10);
+
+/// Never reused, so answers to an older question can be told apart.
+pub(crate) fn next_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Message of the library thread. `library` tells which one sent it: another may be open by now.
+#[derive(Debug)]
+pub struct LibraryMessage {
+    library: u64,
+    event: CatalogEvent,
+}
+
+pub struct LibraryCore {
+    id: u64,
+    worker: CatalogWorker,
+    query_id: u64,
+    pub selection: Selection,
+    /// Folders, tags, dates and cameras, in this order.
+    pub(crate) nodes: Vec<FacetNode>,
+    /// Folders that show what is below them.
+    expanded: HashSet<Facet>,
+    scroll: f32,
+    hovered: Option<SidebarHit>,
+    /// Library folder that the open context menu is about.
+    menu_folder: Option<PathBuf>,
+    /// Images read so far while the folders are being checked.
+    progress: Option<usize>,
+    unverified: HashSet<PathBuf>,
+    /// What the files looked like when they were read.
+    stamps: HashMap<u64, u64>,
+    /// When we last wrote to a file. By path, as cameras use the same names again and again.
+    own_writes: HashMap<PathBuf, Instant>,
+    total: usize,
+    loaded: bool,
+    last_scan: Instant,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SidebarHit {
+    AddFolder,
+    All,
+    Node(Facet),
+    Expander(Facet),
+    /// Takes a folder out of the library.
+    Remove(PathBuf),
+}
+
+enum Row<'a> {
+    All,
+    Node(&'a FacetNode),
+    Hint(&'static str),
+}
+
+/// How to get to the view that a shortcut, button or menu entry stands for.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ViewChange {
+    /// Shows the images of the folder or of the open library as a grid.
+    OpenGrid,
+    /// Back to the image.
+    CloseGrid,
+    OpenLibrary(Selection),
+    /// Back from the library to the image and its folder.
+    LeaveLibrary,
+    /// From the library to the overview of the folder this image is in.
+    FolderOf(PathBuf),
+    Refused(&'static str),
+}
+
+/// What the window has to do after a click in the sidebar.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SidebarOutcome {
+    /// The click was somewhere else.
+    Outside,
+    Redraw,
+    RebuildFilter,
+    /// Ask for a folder and pass it to `add_library_folder`.
+    PickFolder,
+    Toast(String),
+}
+
+#[derive(Debug, Default)]
+pub struct LibraryEffects {
+    /// The images shown have changed.
+    pub items_changed: bool,
+    pub redraw: bool,
+    /// Rewritten by another program: treat like a report of the folder watcher.
+    pub changed_files: Vec<PathBuf>,
+}
+
+/// Kinds of entries by their place in `LibraryView::nodes`.
+pub(crate) fn section_of(facet: &Facet) -> usize {
+    match facet {
+        Facet::Folder(_) => 0,
+        Facet::Tag(_) => 1,
+        Facet::Date(_) => 2,
+        Facet::Camera(_) => 3,
+    }
+}
+
+/// Entries whose parents are all expanded.
+pub(crate) fn visible_nodes<'a>(
+    nodes: impl Iterator<Item = &'a FacetNode>,
+    expanded: &HashSet<Facet>,
+) -> Vec<&'a FacetNode> {
+    // Entries deeper than this belong to a collapsed one.
+    let mut hidden_below = u8::MAX;
+    nodes
+        .filter(|node| {
+            let visible = node.depth <= hidden_below;
+            if visible {
+                hidden_below = if expanded.contains(&node.facet) { u8::MAX } else { node.depth };
+            }
+            visible
+        })
+        .collect()
+}
+
+impl LibraryCore {
+    fn rows(&self, has_folders: bool) -> Vec<Row<'_>> {
+        let folders = self.nodes.iter().filter(|n| section_of(&n.facet) == 0);
+        let mut rows = vec![Row::All];
+        rows.extend(visible_nodes(folders, &self.expanded).into_iter().map(Row::Node));
+        if !has_folders {
+            rows.push(Row::Hint("Add the folders your photos"));
+            rows.push(Row::Hint("are in to see them all here."));
+        }
+        rows
+    }
+
+    fn query(&mut self, order: crate::core::config::SortOrder) {
+        self.query_id = next_id();
+        self.worker.show(self.query_id, self.selection.clone(), order);
+    }
+}
+
+struct Layout {
+    card: DipRect,
+    add: DipRect,
+    list: DipRect,
+    status: DipRect,
+}
+
+impl Layout {
+    fn new(client_h_dip: f32, toolbar_h: f32) -> Self {
+        let h = (client_h_dip - toolbar_h - OVERVIEW_BAR_HEIGHT_DIP).max(1.0);
+        let card = DipRect::new(0.0, toolbar_h, SIDEBAR_W, h);
+        let list_h = (h - TITLE_H - STATUS_H).max(0.0);
+        Self {
+            card,
+            add: DipRect::new(SIDEBAR_W - 108.0, card.top + 7.0, 98.0, 24.0),
+            list: DipRect::new(0.0, card.top + TITLE_H, SIDEBAR_W, list_h),
+            status: DipRect::new(12.0, card.bottom - STATUS_H, SIDEBAR_W - 24.0, STATUS_H),
+        }
+    }
+
+    fn row(&self, index: usize, scroll: f32) -> DipRect {
+        let y = self.list.top + index as f32 * ROW_H - scroll;
+        DipRect::new(6.0, y, SIDEBAR_W - 12.0, ROW_H)
+    }
+
+    fn max_scroll(&self, rows: usize) -> f32 {
+        (rows as f32 * ROW_H + 8.0 - self.list.height()).max(0.0)
+    }
+}
+
+/// Left edge of the text of a tree entry; the arrow is before it.
+fn text_left(row: DipRect, depth: u8) -> f32 {
+    row.left + 18.0 + f32::from(depth.min(8)) * INDENT
+}
+
+fn remove_button(row: DipRect) -> DipRect {
+    DipRect::new(row.right - 22.0, row.top + 2.0, 20.0, 20.0)
+}
+
+impl AppCore {
+    /// What to do for `Action::ToggleOverview` or `Action::ToggleLibrary`. If only one of the
+    /// views is offered, both open that one. `busy`: files are being moved or copied.
+    pub fn view_change(&self, action: Action, busy: bool) -> ViewChange {
+        const BUSY: &str = "Another file operation is still running";
+        let views = self.config.grid_views;
+        let wants_library = match action {
+            Action::ToggleLibrary => views.has_library(),
+            _ => !views.has_overview(),
+        };
+        let in_grid = self.overview.is_some();
+        match (wants_library, self.library.is_some()) {
+            (true, true) if in_grid => ViewChange::LeaveLibrary,
+            (true, true) => ViewChange::OpenGrid,
+            (true, false) if busy => ViewChange::Refused(BUSY),
+            (true, false) => {
+                let mut selection = Selection::default();
+                if action == Action::ToggleOverview {
+                    let folder = self.current_path.as_deref().and_then(Path::parent);
+                    let roots = &self.config.library_folders;
+                    selection.folder = folder
+                        .filter(|folder| roots.iter().any(|root| folder.starts_with(root)))
+                        .map(Path::to_path_buf);
+                }
+                ViewChange::OpenLibrary(selection)
+            }
+            (false, false) if in_grid => ViewChange::CloseGrid,
+            (false, false) => ViewChange::OpenGrid,
+            (false, true) if busy => ViewChange::Refused(BUSY),
+            (false, true) => {
+                let picked = self.overview_focused_path().filter(|_| in_grid);
+                match picked.or_else(|| self.current_path.clone()) {
+                    Some(image) => ViewChange::FolderOf(image),
+                    None => ViewChange::Refused("Select an image first to see its folder"),
+                }
+            }
+        }
+    }
+
+    /// Afterwards no folder is loaded.
+    pub fn leave_library(&mut self) {
+        self.library = None;
+        self.folder_index.clear(PathBuf::new());
+        self.folder_index.folder = None;
+    }
+
+    /// Opens the library in place of the current folder. `send` delivers messages to the window,
+    /// which passes them to `handle_library_message`.
+    pub fn open_library(
+        &mut self,
+        meta_worker: &MetadataWorker,
+        selection: Selection,
+        send: impl Fn(LibraryMessage) + Send + 'static,
+    ) {
+        self.clear_per_folder_state(meta_worker);
+        self.folder_index.clear(PathBuf::new());
+        self.folder_index.folder = None;
+        let id = next_id();
+        let roots = self.config.library_folders.clone();
+        let index = cache_dir().filter(|_| !cfg!(test)).map(|dir| dir.join("library-index.json"));
+        let worker = CatalogWorker::start(index, roots.clone(), move |event| {
+            send(LibraryMessage { library: id, event });
+        });
+        let mut library = LibraryCore {
+            id,
+            worker,
+            query_id: 0,
+            // The way to the chosen folder is open as well.
+            expanded: selection
+                .folder
+                .iter()
+                .flat_map(|f| f.ancestors().skip(1))
+                .filter(|f| roots.iter().any(|root| f.starts_with(root)))
+                .map(Path::to_path_buf)
+                .chain(roots.iter().cloned())
+                .map(Facet::Folder)
+                .collect(),
+            selection,
+            nodes: Vec::new(),
+            scroll: 0.0,
+            hovered: None,
+            menu_folder: None,
+            progress: None,
+            unverified: HashSet::new(),
+            stamps: HashMap::new(),
+            own_writes: HashMap::new(),
+            total: 0,
+            loaded: false,
+            last_scan: Instant::now(),
+        };
+        library.query(self.config.sort_order());
+        self.library = Some(Box::new(library));
+    }
+
+    /// Whether `path` is shown as part of the open library; if so, makes it the active image.
+    /// Otherwise closes the library, and the caller loads the folder of `path`.
+    pub fn activate_in_library(&mut self, path: &Path) -> bool {
+        let Some(library) = &self.library else {
+            return false;
+        };
+        let index = &self.folder_index;
+        let is_active = index.current_index.and_then(|i| index.items.get(i)).is_some_and(|p| p == path);
+        if is_active || index.all_items.iter().any(|p| p == path) {
+            library.worker.pause_briefly();
+            if !is_active {
+                self.folder_index.set_active_path(path);
+            }
+            return true;
+        }
+        self.library = None;
+        false
+    }
+
+    pub fn handle_library_message(
+        &mut self,
+        meta_worker: &MetadataWorker,
+        message: LibraryMessage,
+    ) -> LibraryEffects {
+        let mut fx = LibraryEffects::default();
+        let Some(library) = self.library.as_mut().filter(|l| l.id == message.library) else {
+            return fx;
+        };
+        match message.event {
+            CatalogEvent::Progress(progress) => {
+                library.progress = progress;
+                fx.redraw = true;
+            }
+            CatalogEvent::Changed(mut paths) => {
+                let own = &library.own_writes;
+                paths.retain(|p| {
+                    own.get(p).is_none_or(|at| at.elapsed() >= OWN_WRITE_TIME)
+                        && !meta_worker.has_pending_write_for(p)
+                });
+                fx.changed_files = paths;
+            }
+            CatalogEvent::View(view) if view.query_id == library.query_id => {
+                self.apply_library_view(meta_worker, *view);
+                fx.items_changed = true;
+            }
+            // The answer to an earlier choice.
+            CatalogEvent::View(_) => {}
+        }
+        fx
+    }
+
+    fn apply_library_view(&mut self, meta_worker: &MetadataWorker, view: LibraryView) {
+        let Some(library) = self.library.as_mut() else { return };
+        library.nodes = view.nodes;
+        library.total = view.total;
+        library.unverified = view.unverified;
+        library.stamps = view.stamps;
+        library.loaded = true;
+        // What we know already is at least as recent. Changes by other programs are reported
+        // separately and remove the entry first.
+        for (path, meta) in view.metas {
+            self.unreadable_ratings.remove(&path);
+            self.rating_cache.entry(path).or_insert(meta);
+        }
+        for path in view.unreadable {
+            if !self.rating_cache.contains_key(&path) && !meta_worker.has_pending_write_for(&path) {
+                self.unreadable_ratings.insert(path);
+            }
+        }
+        let index = &mut self.folder_index;
+        index.days = view.days;
+        if self.overview.is_none() && index.by_rating.is_some() && index.all_items == view.items {
+            // Only ratings have changed. The next image must not be another one because of that;
+            // the grid is sorted again when it is opened.
+            return;
+        }
+        index.all_items = view.items;
+        let active = self.current_path.clone();
+        self.folder_index.rebuild_filtered_items(&self.rating_cache, active.as_deref());
+        self.refresh_tag_picker();
+    }
+
+    /// Shows the library in the current sort order. `false` if it isn't open.
+    pub fn resort_library(&mut self) -> bool {
+        let order = self.config.sort_order();
+        match &mut self.library {
+            Some(library) => {
+                library.query(order);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Looks for changes, for example when the window is activated.
+    pub fn check_library_for_changes(&mut self) {
+        if let Some(library) = &mut self.library
+            && library.last_scan.elapsed() >= RESCAN_GAP
+        {
+            library.last_scan = Instant::now();
+            library.worker.rescan();
+        }
+    }
+
+    /// Our own file operation has finished; `removed` are the images that are gone.
+    pub fn library_files_moved(&mut self, removed: &HashSet<PathBuf>) {
+        if let Some(library) = &mut self.library {
+            library.worker.forget(removed.clone());
+            library.worker.rescan();
+        }
+    }
+
+    pub fn library_file_written(&mut self, path: &Path) {
+        if let Some(library) = &mut self.library {
+            library.own_writes.retain(|_, at| at.elapsed() < OWN_WRITE_READ_TIME);
+            library.own_writes.insert(path.to_path_buf(), Instant::now());
+            library.worker.refresh(path.to_path_buf());
+        }
+    }
+
+    /// Whether some of `paths` were chosen because of metadata that may be out of date.
+    pub fn is_library_choice_unsafe(&self, paths: &[PathBuf]) -> bool {
+        self.library.as_ref().is_some_and(|library| {
+            (self.folder_index.needs_metadata() || library.selection.is_narrowed())
+                && !library.unverified.is_empty()
+                && paths.iter().any(|p| library.unverified.contains(p))
+        })
+    }
+
+    /// Call right before `op` runs. The library isn't told about changes the moment they happen, so
+    /// a file could be another photo by now than the one that was looked at and chosen.
+    pub fn check_library_files(&self, op: &FileOp) -> Result<(), &'static str> {
+        let Some(library) = &self.library else { return Ok(()) };
+        if !matches!(op.kind, FileOpKind::Move(_) | FileOpKind::Recycle) {
+            return Ok(());
+        }
+        let own = &library.own_writes;
+        let to_check = op
+            .paths
+            .iter()
+            .filter(|p| own.get(*p).is_none_or(|at| at.elapsed() >= OWN_WRITE_READ_TIME));
+        if is_as_shown(to_check, &library.stamps) {
+            return Ok(());
+        }
+        library.worker.rescan();
+        Err("Another program has changed some of these files. Nothing was done; please check them and try again")
+    }
+
+    /// Call after `config.library_folders` changed.
+    pub fn sync_library_folders(&mut self) {
+        let (roots, order) = (&self.config.library_folders, self.config.sort_order());
+        if let Some(library) = &mut self.library {
+            library.worker.set_roots(roots.clone());
+            let chosen = &mut library.selection.folder;
+            if chosen.as_ref().is_some_and(|f| !roots.iter().any(|root| f.starts_with(root))) {
+                *chosen = None;
+                library.query(order);
+            }
+        }
+    }
+
+    pub fn add_library_folder(&mut self, folder: PathBuf) -> String {
+        let folders = &mut self.config.library_folders;
+        if let Some(outer) = folders.iter().find(|f| folder.starts_with(f)) {
+            return format!("Already part of the library: {}", outer.display());
+        }
+        // The new folder includes these.
+        folders.retain(|f| !f.starts_with(&folder));
+        folders.push(folder.clone());
+        self.save_config();
+        if let Some(library) = &mut self.library {
+            library.expanded.insert(Facet::Folder(folder.clone()));
+        }
+        self.sync_library_folders();
+        format!("Added to the library: {}", folder.display())
+    }
+
+    /// Context menu for the sidebar entry at this place; empty if there is none.
+    pub fn sidebar_menu(&mut self, client_h_dip: f32, x: f32, y: f32) -> Vec<MenuEntry> {
+        let folder = match self.sidebar_hit(client_h_dip, x, y) {
+            Some(
+                SidebarHit::Node(Facet::Folder(f))
+                | SidebarHit::Expander(Facet::Folder(f))
+                | SidebarHit::Remove(f),
+            ) => f,
+            _ => return Vec::new(),
+        };
+        let root = self.config.library_folders.iter().find(|root| folder.starts_with(root)).cloned();
+        let (Some(root), Some(library)) = (root, &mut self.library) else { return Vec::new() };
+        // Named, because the click may have been on a folder inside it.
+        let name = root.file_name().unwrap_or(root.as_os_str()).to_string_lossy();
+        let label = format!("Remove \u{201c}{name}\u{201d} from Library");
+        library.menu_folder = Some(root);
+        vec![MenuEntry::Item {
+            label,
+            shortcut: String::new(),
+            command: MenuCommand::RemoveLibraryFolder,
+            checked: false,
+            enabled: true,
+        }]
+    }
+
+    /// For `MenuCommand::RemoveLibraryFolder`; returns what to tell the user.
+    pub fn remove_menu_folder(&mut self) -> Option<String> {
+        let folder = self.library.as_mut()?.menu_folder.take()?;
+        self.forget_selected_images();
+        Some(self.remove_library_folder(&folder))
+    }
+
+    fn remove_library_folder(&mut self, folder: &Path) -> String {
+        self.config.library_folders.retain(|f| f != folder);
+        self.save_config();
+        self.sync_library_folders();
+        "Removed from the library. The files stay where they are.".to_string()
+    }
+
+    /// How the overview gets its thumbnails; the library keeps slow ones on disk.
+    pub fn overview_thumb_decoder(&self) -> fn(&Path, u32) -> Option<DecodedThumbnail> {
+        if self.library.is_some() { decode_cached_thumbnail } else { decode_overview_thumbnail }
+    }
+
+    /// Name of what the library shows, for the title bar.
+    pub fn library_title(&self) -> Option<String> {
+        let selection = &self.library.as_ref()?.selection;
+        let mut parts = vec!["Library".to_string()];
+        if let Some(folder) = &selection.folder {
+            let name = folder.file_name().unwrap_or(folder.as_os_str());
+            parts.push(name.to_string_lossy().into_owned());
+        }
+        parts.extend(selection.dates.iter().map(|date| date_text(date)));
+        parts.extend(selection.cameras.iter().chain(&selection.tags).cloned());
+        Some(parts.join("  —  "))
+    }
+
+    /// Shown in the middle while there are no images.
+    pub fn overview_empty_text(&self) -> &'static str {
+        let filtered = self.is_list_narrowed();
+        match &self.library {
+            Some(_) if self.config.library_folders.is_empty() => "No folders in the library yet",
+            Some(library) if !library.loaded => "Opening the library…",
+            Some(library) if library.total == 0 && library.progress.is_some() => {
+                "Looking for photos…"
+            }
+            _ if filtered => "No images match what is chosen",
+            Some(_) => "No images",
+            None => "No images in this folder",
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Sidebar
+    // ------------------------------------------------------------------------
+
+    /// Width taken from the overview, or 0.
+    pub fn library_sidebar_w(&self, client_w_dip: f32) -> f32 {
+        let shown =
+            self.library.is_some() && self.overview.is_some() && client_w_dip >= MIN_CLIENT_W;
+        if shown { SIDEBAR_W } else { 0.0 }
+    }
+
+    fn sidebar_layout(&self, client_h_dip: f32) -> Layout {
+        Layout::new(client_h_dip, if self.is_toolbar_shown() { TOOLBAR_HEIGHT_DIP } else { 0.0 })
+    }
+
+    fn sidebar_hit(&self, client_h_dip: f32, x: f32, y: f32) -> Option<SidebarHit> {
+        let library = self.library.as_ref()?;
+        let layout = self.sidebar_layout(client_h_dip);
+        if layout.add.contains(x, y) {
+            return Some(SidebarHit::AddFolder);
+        }
+        if !layout.list.contains(x, y) {
+            return None;
+        }
+        let rows = library.rows(!self.config.library_folders.is_empty());
+        let index = ((y - layout.list.top + library.scroll) / ROW_H).floor() as usize;
+        Some(match rows.get(index)? {
+            Row::All => SidebarHit::All,
+            Row::Hint(_) => return None,
+            Row::Node(node) => {
+                let rect = layout.row(index, library.scroll);
+                if let Facet::Folder(path) = &node.facet
+                    && node.depth == 0
+                    && remove_button(rect).contains(x, y)
+                {
+                    SidebarHit::Remove(path.clone())
+                } else if node.has_children && x < text_left(rect, node.depth) {
+                    SidebarHit::Expander(node.facet.clone())
+                } else {
+                    SidebarHit::Node(node.facet.clone())
+                }
+            }
+        })
+    }
+
+    pub fn is_over_sidebar(&self, client_w_dip: f32, client_h_dip: f32, x: f32, y: f32) -> bool {
+        x < self.library_sidebar_w(client_w_dip) && self.sidebar_layout(client_h_dip).card.contains(x, y)
+    }
+
+    /// Updates what the mouse points at in the sidebar and the bar above the images; `true` to
+    /// redraw.
+    pub fn sidebar_hover(&mut self, client_w_dip: f32, client_h_dip: f32, x: f32, y: f32) -> bool {
+        let over_popup = self.is_over_popup(client_w_dip, client_h_dip, x, y);
+        let bar_y = if over_popup { f32::MIN } else { y };
+        let bar_changed = self.context_bar_hover(client_w_dip, x, bar_y);
+        let hit = if self.is_over_sidebar(client_w_dip, client_h_dip, x, y) {
+            self.sidebar_hit(client_h_dip, x, y)
+        } else {
+            None
+        };
+        let library = self.library.as_mut();
+        library.is_some_and(|l| std::mem::replace(&mut l.hovered, hit.clone()) != hit) || bar_changed
+    }
+
+    pub fn sidebar_scroll(&mut self, client_h_dip: f32, lines: f32) {
+        let layout = self.sidebar_layout(client_h_dip);
+        let has_folders = !self.config.library_folders.is_empty();
+        if let Some(library) = &mut self.library {
+            let max = layout.max_scroll(library.rows(has_folders).len());
+            library.scroll = (library.scroll + lines * ROW_H).clamp(0.0, max);
+        }
+    }
+
+    /// What was selected may be out of sight now, and should not be deleted along later.
+    fn forget_selected_images(&mut self) {
+        self.folder_index.duplicates = None;
+        self.duplicate_search = None;
+        if let Some(ov) = &mut self.overview {
+            ov.ui.clear_selection();
+        }
+    }
+
+    /// Adds a choice or takes it back. `false` if the library isn't open.
+    pub(crate) fn choose_in_library(&mut self, facet: &Facet) -> bool {
+        if self.library.is_none() {
+            return false;
+        }
+        self.forget_selected_images();
+        let order = self.config.sort_order();
+        if let Some(library) = &mut self.library {
+            library.selection.toggle(facet);
+            library.query(order);
+        }
+        true
+    }
+
+    /// Shows everything in the chosen folder. `false` if that was the case already.
+    pub(crate) fn clear_library_choices(&mut self) -> bool {
+        let order = self.config.sort_order();
+        let Some(library) = self.library.as_mut().filter(|l| l.selection.is_narrowed()) else {
+            return false;
+        };
+        library.selection = Selection { folder: library.selection.folder.take(), ..Default::default() };
+        library.query(order);
+        true
+    }
+
+    /// Handles a click into the sidebar or the bar above the images.
+    pub fn sidebar_click(
+        &mut self,
+        client_w_dip: f32,
+        client_h_dip: f32,
+        x: f32,
+        y: f32,
+    ) -> SidebarOutcome {
+        if !self.is_over_sidebar(client_w_dip, client_h_dip, x, y) {
+            return self.context_bar_click(client_w_dip, x, y);
+        }
+        match self.sidebar_hit(client_h_dip, x, y) {
+            None => {}
+            Some(SidebarHit::AddFolder) => return SidebarOutcome::PickFolder,
+            Some(SidebarHit::Expander(facet)) => {
+                if let Some(library) = &mut self.library
+                    && !library.expanded.remove(&facet)
+                {
+                    library.expanded.insert(facet);
+                }
+            }
+            Some(SidebarHit::Remove(path)) => {
+                self.forget_selected_images();
+                return SidebarOutcome::Toast(self.remove_library_folder(&path));
+            }
+            Some(SidebarHit::All) => {
+                let chosen = self.library.as_ref().and_then(|l| l.selection.folder.clone());
+                if let Some(folder) = chosen {
+                    self.choose_in_library(&Facet::Folder(folder));
+                }
+            }
+            Some(SidebarHit::Node(facet)) => {
+                self.choose_in_library(&facet);
+            }
+        }
+        self.sidebar_scroll(client_h_dip, 0.0);
+        SidebarOutcome::Redraw
+    }
+
+    pub fn sidebar_panel(&self, client_w_dip: f32, client_h_dip: f32) -> Option<Panel> {
+        let library = self.library.as_ref().filter(|_| self.library_sidebar_w(client_w_dip) > 0.0)?;
+        let layout = self.sidebar_layout(client_h_dip);
+        let mut p = Panel { card: layout.card, shapes: Vec::with_capacity(160) };
+        p.boxed(layout.card, 0.0, Some(Ink::Card), None);
+        let rows = library.rows(!self.config.library_folders.is_empty());
+        for (index, row) in rows.iter().enumerate() {
+            let r = layout.row(index, library.scroll);
+            if r.bottom < layout.list.top || r.top > layout.list.bottom {
+                continue;
+            }
+            match row {
+                Row::All => {
+                    let on = library.selection.folder.is_none();
+                    self.sidebar_entry(&mut p, r, 0, "All photos", library.total, on, &SidebarHit::All);
+                }
+                Row::Hint(text) => {
+                    let rect = DipRect::new(r.left + 10.0, r.top, r.width() - 14.0, ROW_H);
+                    p.text(rect, *text, TextStyle::Small, Ink::Muted);
+                }
+                Row::Node(node) => {
+                    let on = library.selection.contains(&node.facet);
+                    let hit = SidebarHit::Node(node.facet.clone());
+                    let label = if node.offline {
+                        format!("{} (not available)", node.label)
+                    } else {
+                        node.label.clone()
+                    };
+                    self.sidebar_entry(&mut p, r, node.depth, &label, node.count, on, &hit);
+                    if node.has_children {
+                        let arrow = if library.expanded.contains(&node.facet) { "▾" } else { "▸" };
+                        let left = text_left(r, node.depth) - 15.0;
+                        let hovered =
+                            library.hovered == Some(SidebarHit::Expander(node.facet.clone()));
+                        let ink = if hovered { Ink::Text } else { Ink::Muted };
+                        p.text(DipRect::new(left, r.top, 14.0, ROW_H), arrow, TextStyle::SmallCenter, ink);
+                    }
+                    if let (Facet::Folder(path), 0) = (&node.facet, node.depth) {
+                        let on_button = library.hovered == Some(SidebarHit::Remove(path.clone()));
+                        let ink = if on_button { Ink::Red } else { Ink::Muted };
+                        p.text(remove_button(r), "✕", TextStyle::SmallCenter, ink);
+                    }
+                }
+            }
+        }
+        // Covers list entries that are scrolled half out of sight.
+        let title = DipRect::new(0.0, layout.card.top, SIDEBAR_W, TITLE_H);
+        p.boxed(title, 0.0, Some(Ink::Card), None);
+        p.text(DipRect::new(12.0, title.top, 110.0, TITLE_H), "Library", TextStyle::Title, Ink::Text);
+        let hovered = library.hovered == Some(SidebarHit::AddFolder);
+        let urgent = self.config.library_folders.is_empty();
+        let fill = match (hovered, urgent) {
+            (true, _) => Ink::Hover,
+            (false, true) => Ink::Accent,
+            (false, false) => Ink::Pill,
+        };
+        p.boxed(layout.add, 5.0, Some(fill), Some((Ink::Border, 1.0)));
+        p.text(layout.add, "+ Add folder", TextStyle::SmallCenter, Ink::Text);
+        let bottom = DipRect::new(0.0, layout.status.top, SIDEBAR_W, STATUS_H);
+        p.boxed(bottom, 0.0, Some(Ink::Card), None);
+        let status = match library.progress {
+            Some(0) => "Checking folders…".to_string(),
+            Some(n) => format!("Reading new photos… {n}"),
+            None if self.config.library_folders.is_empty() => String::new(),
+            None => "Up to date".to_string(),
+        };
+        p.text(layout.status, status, TextStyle::Small, Ink::Dim);
+        let max = layout.max_scroll(rows.len());
+        if max > 0.0 {
+            let h = layout.list.height();
+            let thumb = (h * h / (h + max)).max(24.0);
+            let y = layout.list.top + (h - thumb) * (library.scroll / max).clamp(0.0, 1.0);
+            p.boxed(DipRect::new(SIDEBAR_W - 5.0, y, 3.0, thumb), 1.5, Some(Ink::Border), None);
+        }
+        p.boxed(DipRect::new(SIDEBAR_W - 1.0, layout.card.top, 1.0, layout.card.height()), 0.0, Some(Ink::Border), None);
+        Some(p)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sidebar_entry(
+        &self,
+        p: &mut Panel,
+        r: DipRect,
+        depth: u8,
+        label: &str,
+        count: usize,
+        on: bool,
+        hit: &SidebarHit,
+    ) {
+        let hovered = self.library.as_ref().is_some_and(|l| l.hovered.as_ref() == Some(hit));
+        if on || hovered {
+            let row = DipRect::new(r.left, r.top + 1.0, r.width(), ROW_H - 2.0);
+            p.boxed(row, 5.0, Some(if on { Ink::Accent } else { Ink::Hover }), None);
+        }
+        let left = text_left(r, depth);
+        let ink = if on || hovered { Ink::Text } else { Ink::Muted };
+        // The renderers cut off text at the panel, not at its own box.
+        let room = ((r.right - 58.0 - left) / 6.4).max(3.0) as usize;
+        let label = crate::core::ui::truncate_middle(label, room);
+        p.text(DipRect::new(left, r.top, r.right - 54.0 - left, ROW_H), label, TextStyle::Small, ink);
+        let right = if matches!(hit, SidebarHit::Node(Facet::Folder(_))) && depth == 0 { 22.0 } else { 4.0 };
+        let number = DipRect::new(r.right - right - 44.0, r.top, 44.0, ROW_H);
+        p.shapes.push(Shape::Text {
+            rect: number,
+            text: count.to_string(),
+            style: TextStyle::SmallCenter,
+            ink: Ink::Dim,
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::config::{AppConfig, GridViews};
+    use crate::core::metadata::{ImageRatingMeta, RecentSelfWrite};
+    use crate::core::overview::OverviewState;
+    use crate::core::tags::TagSet;
+    use std::sync::mpsc::{channel, Receiver};
+
+    const W: f32 = 1200.0;
+    const H: f32 = 800.0;
+
+    struct Window {
+        core: AppCore,
+        worker: MetadataWorker,
+        inbox: Receiver<LibraryMessage>,
+        dir: PathBuf,
+    }
+
+    impl Window {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("imgview_side_{name}_{}", std::process::id()));
+            for file in ["one/a.jpg", "one/b.jpg", "two/a.jpg"] {
+                let path = dir.join(file);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                image::RgbImage::from_pixel(8, 8, image::Rgb([90; 3])).save(path).unwrap();
+            }
+            let worker = MetadataWorker::new(RecentSelfWrite::default(), |_| {});
+            let config = AppConfig { library_folders: vec![dir.join("one")], ..Default::default() };
+            let mut core = AppCore::new(config, RecentSelfWrite::default(), None, false);
+            let (send, inbox) = channel();
+            core.open_library(&worker, Selection::default(), move |m| {
+                let _ = send.send(m);
+            });
+            core.overview = Some(Box::new(crate::core::app::OverviewCore {
+                ui: OverviewState::default(),
+                thumbs: crate::core::thumbnails::ThumbnailScheduler::new(128, || {}),
+                thumb_dim: 128,
+                undo: Vec::new(),
+                ratings_left: 0,
+                rebuild_due: false,
+            }));
+            Self { core, worker, inbox, dir }
+        }
+
+        fn settle(&mut self) {
+            let mut quiet = false;
+            while let Ok(message) =
+                self.inbox.recv_timeout(Duration::from_millis(if quiet { 150 } else { 10_000 }))
+            {
+                self.core.handle_library_message(&self.worker, message);
+                quiet = self.core.library.as_ref().unwrap().progress.is_none();
+            }
+        }
+
+        /// Clicks the sidebar entry with this label.
+        fn click(&mut self, label: &str) -> SidebarOutcome {
+            let panel = self.core.sidebar_panel(W, H).unwrap();
+            let rect = panel
+                .shapes
+                .iter()
+                .find_map(|s| match s {
+                    Shape::Text { rect, text, .. } if text == label => Some(*rect),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("no entry {label}"));
+            self.core.sidebar_click(W, H, rect.left + 2.0, rect.top + 4.0)
+        }
+
+        fn shown(&self) -> Vec<String> {
+            let items = &self.core.folder_index.items;
+            items
+                .iter()
+                .map(|p| p.strip_prefix(&self.dir).unwrap().to_string_lossy().replace('\\', "/"))
+                .collect()
+        }
+    }
+
+    impl Drop for Window {
+        fn drop(&mut self) {
+            self.core.library = None;
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn sidebar_adds_narrows_and_removes() {
+        let mut w = Window::new("clicks");
+        w.settle();
+        assert_eq!(w.shown(), ["one/a.jpg", "one/b.jpg"]);
+        assert_eq!(w.click("+ Add folder"), SidebarOutcome::PickFolder);
+        let two = w.dir.join("two");
+        assert!(w.core.add_library_folder(two.clone()).starts_with("Added"));
+        assert!(w.core.add_library_folder(two.join("sub")).starts_with("Already"));
+        w.settle();
+        assert_eq!(w.shown(), ["one/a.jpg", "one/b.jpg", "two/a.jpg"]);
+        assert_eq!(w.click("two"), SidebarOutcome::Redraw);
+        w.settle();
+        assert_eq!(w.shown(), ["two/a.jpg"]);
+        assert_eq!(w.core.library_title().unwrap(), "Library  —  two");
+        assert!(matches!(w.core.remove_library_folder(&two), text if text.contains("stay")));
+        w.settle();
+        assert_eq!(w.shown(), ["one/a.jpg", "one/b.jpg"]);
+        assert!(two.join("a.jpg").exists());
+        assert_eq!(w.core.sidebar_click(W, H, SIDEBAR_W + 5.0, 300.0), SidebarOutcome::Outside);
+        assert_eq!(w.core.library_sidebar_w(500.0), 0.0, "no room in a small window");
+    }
+
+    /// Clicks the entry with this text in the Browse panel or the bar above the images.
+    fn click_text(core: &mut AppCore, in_panel: bool, label: &str) {
+        let panel = if in_panel { core.browse_panel(W, H) } else { core.context_panels(W, H).pop().unwrap() };
+        let rect = panel.shapes.iter().find_map(|s| match s {
+            Shape::Text { rect, text, .. } if text == label => Some(*rect),
+            _ => None,
+        });
+        let rect = rect.unwrap_or_else(|| panic!("no entry {label}: {panel:?}"));
+        let (x, y) = (rect.left + 2.0, rect.top + 6.0);
+        if in_panel {
+            core.popup_click(W, H, x, y);
+        } else {
+            assert_eq!(core.sidebar_click(W, H, x, y), SidebarOutcome::RebuildFilter, "{label}");
+            core.resort_shown();
+        }
+    }
+
+    fn bar_texts(core: &AppCore) -> Vec<String> {
+        let panel = core.context_panels(W, H).pop().unwrap();
+        let texts = panel.shapes.into_iter().filter_map(|s| match s {
+            Shape::Text { text, .. } if text != "✕" => Some(text),
+            _ => None,
+        });
+        texts.collect()
+    }
+
+    #[test]
+    fn browse_panel_and_bar_narrow_down_the_library() {
+        use crate::core::metadata::{write_image_metadata, MetaEdit};
+        let mut w = Window::new("choose");
+        let set = |file: &str, tag: &str| {
+            let tags = TagSet::new([tag.to_string()]);
+            let edit = MetaEdit::between(
+                &ImageRatingMeta::default(),
+                &ImageRatingMeta { tags, ..Default::default() },
+            );
+            write_image_metadata(&w.dir.join(file), &edit, false, true).unwrap();
+        };
+        set("one/a.jpg", "Animals/Owl");
+        set("one/b.jpg", "Places/Alps");
+        w.core.add_library_folder(w.dir.join("two"));
+        w.settle();
+        assert_eq!(bar_texts(&w.core), ["All photos"]);
+        w.click("one");
+        w.core.toggle_browse(&w.worker);
+        assert!(w.core.is_popup_open());
+        click_text(&mut w.core, true, "Animals");
+        w.settle();
+        assert_eq!(w.shown(), ["one/a.jpg"]);
+        click_text(&mut w.core, true, "Places");
+        w.settle();
+        assert_eq!(w.shown(), ["one/a.jpg", "one/b.jpg"], "one of the tags is enough");
+        w.core.folder_index.filter.jpeg_files = true;
+        assert_eq!(bar_texts(&w.core), ["one", "Animals", "Places", "JPEG", "Clear all"]);
+        // Too narrow for all of them, but nothing leaves the bar.
+        for width in [320.0, 640.0, 900.0] {
+            let panel = w.core.context_panels(width, H).pop().unwrap();
+            for shape in &panel.shapes {
+                let (Shape::Box { rect, .. } | Shape::Text { rect, .. }) = shape else { continue };
+                assert!(rect.left >= panel.card.left && rect.right <= panel.card.right, "{shape:?}");
+            }
+        }
+
+        click_text(&mut w.core, false, "Animals");
+        w.settle();
+        assert_eq!(w.shown(), ["one/b.jpg"]);
+        // "All photos" only changes the folder.
+        w.click("All photos");
+        w.settle();
+        assert_eq!(w.shown(), ["one/b.jpg"]);
+        click_text(&mut w.core, false, "Clear all");
+        w.settle();
+        assert_eq!((w.shown().len(), bar_texts(&w.core)), (3, vec!["All photos".to_string()]));
+        assert!(!w.core.is_list_narrowed());
+        w.core.popup_click(W, H, 5.0, H - 100.0);
+        assert!(!w.core.is_popup_open());
+    }
+
+    #[test]
+    fn a_new_rating_moves_an_image_only_while_the_grid_is_open() {
+        let mut w = Window::new("byrating");
+        w.core.set_sort_order(|c| {
+            c.sort_key = crate::core::config::SortKey::Rating;
+            c.sort_descending = true;
+        });
+        w.core.resort_library();
+        w.settle();
+        let b = w.dir.join("one").join("b.jpg");
+        let rated = |rating| ImageRatingMeta { rating, ..Default::default() };
+        let grid = w.core.overview.take();
+        w.core.rating_cache.insert(b.clone(), rated(5));
+        w.core.resort_library();
+        w.settle();
+        assert_eq!(w.shown(), ["one/a.jpg", "one/b.jpg"]);
+        w.core.resort_shown();
+        assert_eq!(w.shown(), ["one/b.jpg", "one/a.jpg"]);
+        w.core.overview = grid;
+        w.core.rating_cache.insert(b, rated(0));
+        w.core.resort_library();
+        w.settle();
+        assert_eq!(w.shown(), ["one/a.jpg", "one/b.jpg"]);
+    }
+
+    #[test]
+    fn views_change_as_configured() {
+        use Action::{ToggleLibrary, ToggleOverview};
+        let mut w = Window::new("views");
+        w.settle();
+        let (dir, core) = (w.dir.clone(), &mut w.core);
+        let busy = |change| matches!(change, ViewChange::Refused(m) if m.contains("still running"));
+
+        // In the library, nothing viewed or picked
+        assert_eq!(core.view_change(ToggleLibrary, false), ViewChange::LeaveLibrary);
+        assert_eq!(core.view_change(ToggleLibrary, true), ViewChange::LeaveLibrary);
+        assert!(matches!(core.view_change(ToggleOverview, false), ViewChange::Refused(_)));
+        let viewed = dir.join("one").join("a.jpg");
+        core.current_path = Some(viewed.clone());
+        assert_eq!(core.view_change(ToggleOverview, false), ViewChange::FolderOf(viewed));
+        assert!(busy(core.view_change(ToggleOverview, true)));
+        let picked = core.folder_index.items[1].clone();
+        core.overview.as_mut().unwrap().ui.select_only(&core.folder_index.items, 1);
+        assert_eq!(core.view_change(ToggleOverview, false), ViewChange::FolderOf(picked));
+        core.config.grid_views = GridViews::LibraryOnly;
+        assert_eq!(core.view_change(ToggleOverview, false), ViewChange::LeaveLibrary);
+
+        // Viewing one of its images
+        core.config.grid_views = GridViews::Both;
+        core.overview = None;
+        assert_eq!(core.view_change(ToggleLibrary, true), ViewChange::OpenGrid);
+
+        // Without the library
+        core.leave_library();
+        assert!(core.library.is_none() && core.folder_index.folder.is_none());
+        assert!(core.folder_index.items.is_empty());
+        let whole = ViewChange::OpenLibrary(Selection::default());
+        assert_eq!(core.view_change(ToggleOverview, true), ViewChange::OpenGrid);
+        assert_eq!(core.view_change(ToggleLibrary, false), whole);
+        assert!(busy(core.view_change(ToggleLibrary, true)));
+        core.config.grid_views = GridViews::OverviewOnly;
+        assert_eq!(core.view_change(ToggleLibrary, false), ViewChange::OpenGrid);
+        core.config.grid_views = GridViews::LibraryOnly;
+        let narrowed = Selection { folder: Some(dir.join("one")), ..Default::default() };
+        assert_eq!(core.view_change(ToggleOverview, false), ViewChange::OpenLibrary(narrowed));
+        core.current_path = Some(dir.join("two").join("a.jpg"));
+        assert_eq!(core.view_change(ToggleOverview, false), whole, "not in the library");
+    }
+
+    #[test]
+    fn the_context_menu_removes_the_library_folder_but_no_files() {
+        let mut w = Window::new("menu");
+        std::fs::create_dir_all(w.dir.join("one").join("sub")).unwrap();
+        std::fs::copy(w.dir.join("one/a.jpg"), w.dir.join("one/sub/c.jpg")).unwrap();
+        w.core.add_library_folder(w.dir.join("two"));
+        w.settle();
+        assert_eq!(w.shown().len(), 4);
+        let panel = w.core.sidebar_panel(W, H).unwrap();
+        let place = |label: &str| {
+            let found = panel.shapes.iter().find_map(|s| match s {
+                Shape::Text { rect, text, .. } if text == label => Some(*rect),
+                _ => None,
+            });
+            found.map(|r| (r.left + 2.0, r.top + 4.0)).unwrap()
+        };
+        let (x, y) = place("All photos");
+        assert!(w.core.sidebar_menu(H, x, y).is_empty());
+        assert_eq!(w.core.remove_menu_folder(), None);
+        let (x, y) = place("sub");
+        let menu = w.core.sidebar_menu(H, x, y);
+        assert!(matches!(&menu[..], [MenuEntry::Item { label, .. }] if label.contains("one")));
+        assert!(w.core.remove_menu_folder().unwrap().contains("stay"));
+        w.settle();
+        assert_eq!(w.shown(), ["two/a.jpg"]);
+        assert!(w.dir.join("one/sub/c.jpg").exists() && w.dir.join("one/a.jpg").exists());
+    }
+
+    #[test]
+    fn an_image_from_elsewhere_closes_the_library() {
+        let mut w = Window::new("leave");
+        w.settle();
+        let inside = w.dir.join("one").join("b.jpg");
+        assert!(w.core.activate_in_library(&inside));
+        assert_eq!(w.core.folder_index.current_index, Some(1));
+        // Same name as an image in the library, but in another folder.
+        assert!(!w.core.activate_in_library(&w.dir.join("two").join("b.jpg")));
+        assert!(w.core.library.is_none());
+    }
+
+    #[test]
+    fn changes_to_an_image_with_a_name_we_have_just_written_are_noticed() {
+        let mut w = Window::new("samename");
+        w.settle();
+        let (one, two) = (w.dir.join("one").join("a.jpg"), w.dir.join("two").join("a.jpg"));
+        crate::core::metadata::record_self_write(&w.core.recent_self_write, "a.jpg");
+        w.core.library_file_written(&one);
+        let library = w.core.library.as_ref().unwrap().id;
+        let event = CatalogEvent::Changed(vec![one, two.clone()]);
+        let fx = w.core.handle_library_message(&w.worker, LibraryMessage { library, event });
+        assert_eq!(fx.changed_files, [two]);
+    }
+
+    #[test]
+    fn changed_files_are_neither_moved_nor_deleted_unseen() {
+        let mut w = Window::new("stale");
+        w.settle();
+        let paths = w.core.folder_index.items.clone();
+        let op = |kind| FileOp { kind, paths: paths.clone(), pairs: 0 };
+        let elsewhere = w.dir.join("two");
+        assert_eq!(w.core.check_library_files(&op(FileOpKind::Recycle)), Ok(()));
+        image::RgbImage::from_pixel(9, 9, image::Rgb([1; 3])).save(&paths[1]).unwrap();
+        for kind in [FileOpKind::Recycle, FileOpKind::Move(elsewhere.clone())] {
+            assert!(w.core.check_library_files(&op(kind)).is_err());
+        }
+        assert_eq!(w.core.check_library_files(&op(FileOpKind::Copy(elsewhere))), Ok(()));
+        // Refusing also made it look again.
+        w.settle();
+        assert_eq!(w.core.check_library_files(&op(FileOpKind::Recycle)), Ok(()));
+        // Our own ratings don't get in the way, even before they have been read back.
+        image::RgbImage::from_pixel(7, 9, image::Rgb([2; 3])).save(&paths[0]).unwrap();
+        w.core.library_file_written(&paths[0]);
+        assert_eq!(w.core.check_library_files(&op(FileOpKind::Recycle)), Ok(()));
+    }
+
+    #[test]
+    fn what_is_out_of_sight_does_not_stay_selected() {
+        let mut w = Window::new("hidden");
+        w.settle();
+        let select_all = |core: &mut AppCore| {
+            let items = core.folder_index.items.clone();
+            let ui = &mut core.overview.as_mut().unwrap().ui;
+            // As if ratings were still being read, so that images turning up later join in.
+            ui.select_all(&items, &core.folder_index.filter, "", true);
+            assert_eq!(ui.selected_count(), items.len());
+        };
+        select_all(&mut w.core);
+        w.click("one");
+        assert_eq!(w.core.overview.as_ref().unwrap().ui.selected_count(), 0);
+        w.settle();
+        w.core.sync_overview_items(W, H);
+        assert_eq!(w.core.overview.as_ref().unwrap().ui.selected_count(), 0);
+        select_all(&mut w.core);
+        assert_eq!(w.click("Library"), SidebarOutcome::Redraw);
+        assert_eq!(w.core.overview.as_ref().unwrap().ui.selected_count(), 2, "just the title");
+    }
+
+    #[test]
+    fn settings_from_a_file_keep_the_folders_unless_it_has_its_own() {
+        let mut w = Window::new("import");
+        w.settle();
+        let two = w.dir.join("two");
+        w.core.replace_config(AppConfig::default());
+        assert_eq!(w.core.config.library_folders, [w.dir.join("one")]);
+        w.click("one");
+        w.core.replace_config(AppConfig { library_folders: vec![two], ..Default::default() });
+        assert_eq!(w.core.library.as_ref().unwrap().selection, Selection::default());
+        w.settle();
+        assert_eq!(w.shown(), ["two/a.jpg"]);
+    }
+
+    #[test]
+    fn choices_by_metadata_wait_until_the_files_have_been_checked() {
+        let mut w = Window::new("unsafe");
+        w.settle();
+        let path = w.dir.join("one").join("a.jpg");
+        let paths = [path.clone()];
+        w.core.library.as_mut().unwrap().unverified.insert(path);
+        assert!(!w.core.is_library_choice_unsafe(&paths), "chosen by name");
+        w.core.library.as_mut().unwrap().selection.cameras = vec!["X100V".into()];
+        assert!(w.core.is_library_choice_unsafe(&paths), "another photo may have that name now");
+        w.core.library.as_mut().unwrap().selection.cameras.clear();
+        w.core.folder_index.filter.rejected = true;
+        assert!(w.core.is_library_choice_unsafe(&paths));
+        w.core.library.as_mut().unwrap().unverified.clear();
+        assert!(!w.core.is_library_choice_unsafe(&paths));
+    }
+
+    #[test]
+    fn a_view_never_replaces_what_has_just_been_edited() {
+        let mut w = Window::new("edit");
+        w.settle();
+        let path = w.dir.join("one").join("a.jpg");
+        let edited =
+            ImageRatingMeta { rating: 5, tags: TagSet::new(["New".into()]), ..Default::default() };
+        w.core.rating_cache.insert(path.clone(), edited.clone());
+        w.core.resort_library();
+        w.settle();
+        assert_eq!(w.core.rating_cache[&path], edited);
+    }
+}

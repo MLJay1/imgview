@@ -14,14 +14,34 @@ A fast, lightweight image viewer for **Windows** and **Linux** written in Rust. 
 - JPEG XR (`.jxr`) via Windows Imaging Component (WIC) on Windows
 - Camera RAW formats (CR2, CR3, CRW, NEF, NRW, ARW, SRF, SR2, DNG, RAF, ORF, ORI, RW2, RWL, PEF, SRW, 3FR, FFF, ERF, KDC, K25, DCR, MRW, MDC, IIQ, MEF, MOS, X3F, ARI): loads the embedded JPEG preview by default, with optional direct demosaicing (`D`)
 - Star ratings (1–5) and accept/reject flags (`XMP:Rating`, `MicrosoftPhoto:Rating`, `digiKam:PickLabel`)
-- Folder overview (`Shift+G`): the whole folder as a grid of thumbnails, with the same filters, search, and sorting. Select many images to rate, flag, move, copy, or delete them together
+- Tags (`K`), nested if you like (`Places/Austria`), and color labels, stored in the images in the fields that Windows Explorer, digiKam, Lightroom, and darktable read (`dc:subject`, `lr:hierarchicalSubject`, `digiKam:TagsList`, `MicrosoftPhoto:LastKeywordXMP`, `xmp:Label`). Find them with `#tag` in the search or under *Browse*
+- Folder overview (`Shift+G`): the folder of the current image as a grid of thumbnails, with the same filters, search, and sorting. Select many images to rate, flag, tag, rename, export, move, copy, or delete them together
+- Library (`Ctrl+L`): the same grid for all the folders you add to it and everything below them. *Browse* (`Ctrl+B`) narrows it down to tags, years, months, days, and cameras
+- Light table (`C`): two to four images side by side that zoom and move together, to pick the sharpest one
+- Combine RAW+JPEG pairs into one image (`Ctrl+J`), so that ratings and file operations apply to both files
+- Batch rename (`F2`) by capture date, camera, or number with a preview; undo with `Ctrl+Z`
+- Find identical files (`Ctrl+D`) and similar images (`Ctrl+Shift+D`)
+- Export (`Ctrl+E`) as JPEG or PNG, in a smaller size if wanted, with camera data and tags but without the GPS position
 - Gallery thumbnail strip with rating/flag filtering, EXIF + histogram overlay (`I`), and basic slideshow
-- Sort by name, date modified, or size, in either direction
+- Sort by name, date taken, date modified, size, or rating, in either direction, with date headings in the grids
 - Images edited or replaced by another program refresh on their own
 - Per-user file association registration (no admin / `sudo` required)
-- Configurable keybinds, toolbar buttons, titlebar fields, and behavior in Settings (`Ctrl+,`), stored in:
+- Dark, black, gray, and light themes, or one that matches the background; 13 backgrounds and 9 accents, or your own colors
+- Settings (`Ctrl+,`) for shortcuts, toolbar buttons, context menu entries, title bar fields, file names below thumbnails, the view to start with, and more, stored in:
   - Windows: `%APPDATA%\imgview\config.json`
   - Linux: `$XDG_CONFIG_HOME/imgview/config.json` (default `~/.config/imgview/config.json`)
+
+### Folder overview and library
+
+Both have a button in the toolbar, next to each other: the overview shows the folder of the current image, the library everything you added to it. Clicking the button of the open one returns to the image. If you only need one of them, hide the other under *Settings → General*; its shortcut then opens the one that is left. There you can also choose to start with the overview (of the folder you had open last) or the library instead of an image.
+
+To set up the library, press `Ctrl+L` or start imgview with `--library`, then add your photo folders in the sidebar. The files stay where they are, and ratings, labels, and tags are always stored in the images (or their XMP sidecars), never only in the library. To remove a folder, click its ✕ in the sidebar or right-click it; its files aren't touched. If another program has changed a photo since the library last looked at it, moving or deleting it is refused until you have seen the current version.
+
+The sidebar says *where* the photos are, everything else is chosen above them. *Browse* in the toolbar lists all tags, dates, and cameras with the number of photos. Choose as many as you like: several tags add up, and a date or camera narrows them down further. In a folder overview, *Browse* only has the tags of that folder. The bar above the photos always shows the folder and what they are narrowed down to, including the stars, flags, labels, and file types from the filter menu. Click an entry there to take it back, or *Clear all*.
+
+While a grid is sorted by date, there is a heading for every day. *Settings → Thumbnails* changes that to every month or none. Photos without a date taken count by their file date.
+
+To open quickly, the library keeps an index and thumbnails of images that are slow to decode (up to 512 MB) in `%LOCALAPPDATA%\imgview` on Windows and `$XDG_CACHE_HOME/imgview` (default `~/.cache/imgview`) on Linux. Both can be deleted at any time and are created again. Viewing single images never uses them.
 
 ## Install
 
@@ -71,7 +91,7 @@ On Windows, run `.\scripts\install.ps1` to install to `%LOCALAPPDATA%\imgview\im
 
 ## Basic Controls
 
-All shortcuts can be changed in Settings (`Ctrl+,`). Right-click the canvas for the full menu.
+All shortcuts can be changed in Settings (`Ctrl+,`). Right-click for a menu; *Settings → Context menu* decides what is in it. Views, filters, and searches are also in the `☰` menu.
 
 | Action | Default |
 | --- | --- |
@@ -83,12 +103,21 @@ All shortcuts can be changed in Settings (`Ctrl+,`). Right-click the canvas for 
 | Rotate / Flip (view only) | `Q` / `E`, `H` / `V` |
 | Rate 1–5 stars / Clear | `1`–`5` / `0` (number row or numpad) |
 | Accept / Reject flag | `A` / `R` |
-| Undo metadata edit | `Ctrl+Z` |
+| Edit tags and label | `K` |
+| Red / Yellow / Green / Blue / Purple label | `6` / `7` / `8` / `9` / `P` |
+| Undo the last rating, label, tag, or rename | `Ctrl+Z` |
 | Toggle RAW direct demosaic | `D` |
 | Toggle gallery strip / search / filter | `G` / `Ctrl+F` / `Ctrl+Shift+F` |
-| Toggle folder overview | `Shift+G` |
+| Toggle folder overview / library | `Shift+G` / `Ctrl+L` |
+| Browse tags, dates, and cameras | `Ctrl+B` |
+| Compare side by side (the selection, or this and the next image) | `C` |
+| In the comparison: other image / next frame / close | `Left`, `Right` / `Tab` or click / `Esc` |
+| Combine RAW+JPEG pairs | `Ctrl+J` |
+| Find identical files / similar images | `Ctrl+D` / `Ctrl+Shift+D` |
+| Select all but the first of each group found | `Ctrl+Shift+A` |
 | Select in the overview | Click, `Ctrl`/`Shift`+click, `Space`, `Ctrl+A` for all shown images |
 | Move image or selection to a folder | `M` |
+| Rename / Export image or selection | `F2` / `Ctrl+E` |
 | Toggle EXIF & histogram HUD | `I` |
 | Fullscreen | `F11` (or double-click) |
 | Move to Recycle Bin / Trash (asks first for several images, or if the drive has no Recycle Bin) | `Delete` |
@@ -100,10 +129,11 @@ All shortcuts can be changed in Settings (`Ctrl+,`). Right-click the canvas for 
 - **JPEG XR (`.jxr`) is Windows-only** (decoded via WIC).
 - **Linux clipboard & window position on Wayland.** Wayland compositors restrict apps from positioning windows globally and drop clipboard contents when the owning app exits (unless a clipboard manager is running).
 - **Linux file dialogs** use XDG Desktop Portal over D-Bus (provided by `xdg-desktop-portal-gtk`, `xdg-desktop-portal-gnome`, or `xdg-desktop-portal-kde`).
-- **Embedded metadata writes are limited to JPEG, PNG, WebP, and JXL.** Rating or flagging RAW, AVIF, HEIC, and other formats requires enabling XMP sidecar files in Settings (disabled by default).
+- **Embedded metadata writes are limited to JPEG, PNG, WebP, and JXL.** Rating, flagging, labeling, or tagging RAW, AVIF, HEIC, and other formats requires enabling XMP sidecar files in Settings (disabled by default).
 - **Basic RAW demosaicing.** RAW files open their embedded JPEG preview by default. Direct demosaicing (`D`) uses `rawler` and is intended for quick inspection, not as a replacement for a RAW developer.
 - **8-bit sRGB output only.** Embedded ICC profiles are converted to sRGB. No HDR or wide-gamut display output.
-- **View-only transforms.** Rotation and flipping do not modify the file on disk. There are no image editing tools.
+- **View-only transforms.** Rotation and flipping do not modify the file on disk. There are no image editing tools; only exported copies are turned and resized.
+- **RAW export** uses the embedded JPEG preview unless direct demosaicing is on for that image.
 - **Animation support.** Animated GIF, WebP, APNG (`.png`/`.apng`), and animated JPEG XL (`.jxl`) are supported; animated AVIF sequences are not.
 - **Large images.** Images wider or taller than 16,384 px (or the GPU's `max_texture_dimension_2d` on older OpenGL drivers) are downscaled to fit texture limits.
 

@@ -1,23 +1,20 @@
 use crate::core::cache::CacheKey;
-use crate::core::canvas::{CanvasCamera, ViewTransform, ViewportRect};
-use crate::core::config::{
-    AccentColor, AppConfig, CanvasBackground, DoubleClickAction, TrackpadZoomModifier,
-    WheelBehavior,
-};
+use crate::core::canvas::{CanvasCamera, ImageView, ViewTransform, ViewportRect};
+use crate::core::compare::{PaneFrame, LABEL_H};
+use crate::core::config::AppConfig;
 use crate::core::decode::{downscale_bgra_box, DecodeMode, ImageMeta, MAX_GPU_TEXTURE_DIM};
-use crate::core::folder::{FilterOption, GalleryFilter};
+use crate::core::folder::{FolderIndex, GalleryFilter};
 use crate::core::histogram::HistogramData;
 use crate::core::metadata::{ImageRatingMeta, PICK_ACCEPTED, PICK_REJECTED};
 use crate::core::overview::{check_rect, OverviewFrame, OverviewHit, OVERVIEW_BAR_HEIGHT_DIP};
+use crate::core::paint::{Panel, Shape, TextStyle};
+use crate::core::theme::{Rgba, Theme, ThemeCache};
 use crate::core::thumbnails::DecodedThumbnail;
 use crate::core::ui::{
-    compute_filter_menu_layout, compute_search_bar_layout, compute_settings_layout,
-    compute_sort_menu_layout, sort_menu_footer,
-    fill_rect_cover, fit_rect_inside, format_exposure_summary, ordered_titlebar_fields,
-    truncate_middle, DipRect, FilterMenuHit, FilterMenuState, GalleryItemLayout, GalleryState, SearchBarState, SortMenuState,
-    SettingsHit, SettingsState, SettingsTab, ToolbarIcon, ToolbarLayout, TooltipState, GALLERY_HEIGHT_DIP,
-    SEARCH_BAR_HEIGHT_DIP, SEPARATORS, TITLEBAR_ROW_H_DIP, TITLEBAR_ROW_PITCH_DIP,
-    TOOLBAR_HEIGHT_DIP,
+    compute_search_bar_layout, empty_canvas_hint, fill_rect_cover, fit_rect_inside,
+    format_exposure_summary, format_label_and_tags, truncate_middle, DipRect, GalleryItemLayout,
+    GalleryState, SearchBarState, ToolbarIcon, ToolbarLayout, TooltipState, GALLERY_HEIGHT_DIP,
+    SEARCH_BAR_HEIGHT_DIP, TOOLBAR_HEIGHT_DIP,
 };
 use crate::platform::linux::menu::{PopupMenu, PopupMenuItem};
 use bytemuck::{Pod, Zeroable};
@@ -37,15 +34,7 @@ const MAX_VRAM_TEXTURES: usize = 16;
 const MAX_VRAM_THUMBNAILS: usize = 1024;
 const MAX_OVERVIEW_THUMB_BYTES: usize = 192 * 1024 * 1024;
 
-const COL_BORDER: [f32; 4] = [0.225, 0.230, 0.260, 1.0];
-const COL_HOVER: [f32; 4] = [0.24, 0.25, 0.29, 1.0];
-const COL_BADGE_BG: [f32; 4] = [0.06, 0.06, 0.08, 0.80];
-const COL_GREEN: [f32; 4] = [0.20, 0.78, 0.46, 0.95];
-const COL_RED: [f32; 4] = [0.90, 0.30, 0.32, 0.95];
-const COL_MUTED: [f32; 4] = [0.62, 0.65, 0.70, 1.0];
-const TXT_PRIMARY: [u8; 4] = [230, 235, 242, 255];
-const TXT_MUTED: [u8; 4] = [158, 166, 178, 255];
-const TXT_GOLD: [u8; 4] = [250, 199, 56, 255];
+
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -462,6 +451,11 @@ struct CardLayers<'a> {
 
 /// What all cards of one frame have in common.
 struct CardFrame<'a> {
+    index: &'a FolderIndex,
+    theme: Theme,
+    /// The overview has no background of its own.
+    on_canvas: bool,
+    show_names: bool,
     config: &'a AppConfig,
     scale: f32,
     surface_px: [f32; 2],
@@ -490,14 +484,13 @@ pub struct RenderFrameParams<'a> {
     pub hovered_toolbar: Option<ToolbarIcon>,
     pub gallery_items: &'a [PathBuf],
     pub gallery_total_count: usize,
+    pub index: &'a FolderIndex,
     pub gallery_filter: &'a GalleryFilter,
-    pub filter_menu: &'a FilterMenuState,
-    pub sort_menu: &'a SortMenuState,
+    pub panels: &'a [Panel],
     pub search_bar: &'a SearchBarState,
     pub active_folder_index: Option<usize>,
     pub ratings: &'a HashMap<PathBuf, ImageRatingMeta>,
     pub gallery_state: &'a GalleryState,
-    pub settings: &'a SettingsState,
     pub info_hud_visible: bool,
     pub current_path: Option<&'a Path>,
     pub current_meta: Option<&'a ImageMeta>,
@@ -511,6 +504,27 @@ pub struct RenderFrameParams<'a> {
     pub suppress_empty_prompt: bool,
     /// Set while the folder overview covers the canvas and gallery strip.
     pub overview: Option<OverviewFrame<'a>>,
+    /// Set while the light table covers everything.
+    pub compared: Option<&'a [PaneFrame<'a>]>,
+}
+
+struct ComparedImage {
+    bind_group: wgpu::BindGroup,
+    uniform_buf: wgpu::Buffer,
+    size: (u32, u32),
+}
+
+impl ComparedImage {
+    /// `view` for the texture, which is smaller than the image if that exceeds what the graphics
+    /// card can hold.
+    fn fitted(&self, view: &ImageView) -> ImageView {
+        let scale = f64::from(self.size.0) / f64::from(view.size.0.max(1));
+        let mut view = ImageView { size: self.size, ..*view };
+        view.camera.zoom /= scale;
+        view.camera.center_x *= scale;
+        view.camera.center_y *= scale;
+        view
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -527,7 +541,6 @@ pub struct WgpuRenderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
     max_tex_dim: u32,
-    backend_name: &'static str,
 
     sampler_linear: wgpu::Sampler,
     sampler_nearest: wgpu::Sampler,
@@ -552,8 +565,10 @@ pub struct WgpuRenderer {
     viewport: Viewport,
     atlas: TextAtlas,
     text_renderer: TextRenderer,
-    /// Draws the overview's texts below menus and dialogs. Created when first needed.
-    overview_text_renderer: Option<TextRenderer>,
+    /// For the texts below a layer that covers them. Created when first needed.
+    lower_text_renderer: Option<TextRenderer>,
+    themes: ThemeCache,
+    theme: Theme,
 
     current_key: Option<CacheKey>,
     /// `(texture, view, width, height, owned_ephemeral)`: `owned_ephemeral` is true only when
@@ -565,6 +580,8 @@ pub struct WgpuRenderer {
     thumb_cache: HashMap<PathBuf, CachedThumbEntry>,
     thumb_lru: VecDeque<PathBuf>,
     overview_thumbs: HashMap<PathBuf, OverviewThumb>,
+    /// The images on the light table.
+    compared_images: HashMap<PathBuf, ComparedImage>,
     /// Oldest first.
     overview_thumb_order: VecDeque<PathBuf>,
     overview_thumb_bytes: usize,
@@ -728,18 +745,10 @@ fn measure_text_width_dip(
 impl WgpuRenderer {
     pub fn new(window: Arc<Window>, event_loop: &ActiveEventLoop) -> Result<Self, String> {
         // Primary: Vulkan. Deterministic fallback: OpenGL / GLES.
-        let (instance, surface, adapter, device, queue, backend_name) =
-            if let Some((i, s, a, d, q)) =
-                try_init_backend(Arc::clone(&window), event_loop, wgpu::Backends::VULKAN)
-            {
-                (i, s, a, d, q, "Vulkan")
-            } else if let Some((i, s, a, d, q)) =
-                try_init_backend(Arc::clone(&window), event_loop, wgpu::Backends::GL)
-            {
-                (i, s, a, d, q, "OpenGL")
-            } else {
-                return Err("Failed to initialize Vulkan or OpenGL GPU backend".to_string());
-            };
+        let (instance, surface, adapter, device, queue) = [wgpu::Backends::VULKAN, wgpu::Backends::GL]
+            .into_iter()
+            .find_map(|b| try_init_backend(Arc::clone(&window), event_loop, b))
+            .ok_or("Failed to initialize Vulkan or OpenGL GPU backend")?;
 
         let size = window.inner_size();
         let width_px = size.width.max(1);
@@ -1026,7 +1035,6 @@ impl WgpuRenderer {
             device,
             queue,
             max_tex_dim,
-            backend_name,
             sampler_linear,
             sampler_nearest,
             image_bgl,
@@ -1046,7 +1054,9 @@ impl WgpuRenderer {
             viewport,
             atlas,
             text_renderer,
-            overview_text_renderer: None,
+            lower_text_renderer: None,
+            themes: ThemeCache::default(),
+            theme: Theme::new(&AppConfig::default()),
             current_key: None,
             current_texture: None,
             vram_cache: HashMap::new(),
@@ -1055,6 +1065,7 @@ impl WgpuRenderer {
             thumb_cache: HashMap::new(),
             thumb_lru: VecDeque::new(),
             overview_thumbs: HashMap::new(),
+            compared_images: HashMap::new(),
             overview_thumb_order: VecDeque::new(),
             overview_thumb_bytes: 0,
             scale_factor,
@@ -1125,14 +1136,18 @@ impl WgpuRenderer {
         }
     }
 
-    fn make_image_bind_group(&self, view: &wgpu::TextureView) -> wgpu::BindGroup {
+    fn make_image_bind_group(
+        &self,
+        view: &wgpu::TextureView,
+        uniforms: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
         self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("img-bg"),
             layout: &self.image_bgl,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: self.image_uniform_buf.as_entire_binding(),
+                    resource: uniforms.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
@@ -1210,7 +1225,7 @@ impl WgpuRenderer {
             return (w, h);
         }
         let (tex, view) = upload_bgra_texture(&self.device, &self.queue, w, h, src, "anim-frame");
-        self.current_image_bg = Some(self.make_image_bind_group(&view));
+        self.current_image_bg = Some(self.make_image_bind_group(&view, &self.image_uniform_buf));
         self.current_texture = Some((tex, view, w, h, true));
         (w, h)
     }
@@ -1232,7 +1247,7 @@ impl WgpuRenderer {
 
     pub fn activate_vram_cached(&mut self, key: &CacheKey) -> Option<ImageMeta> {
         let entry = self.vram_cache.get(key)?;
-        let bg = self.make_image_bind_group(&entry.view);
+        let bg = self.make_image_bind_group(&entry.view, &self.image_uniform_buf);
         let meta = entry.meta.clone();
         self.current_key = Some(key.clone());
         self.current_image_bg = Some(bg);
@@ -1334,7 +1349,7 @@ impl WgpuRenderer {
 
         if make_current {
             self.current_key = Some(key.clone());
-            self.current_image_bg = Some(self.make_image_bind_group(&view));
+            self.current_image_bg = Some(self.make_image_bind_group(&view, &self.image_uniform_buf));
             self.current_texture = Some((tex.clone(), view.clone(), w, h, false));
         }
 
@@ -1363,7 +1378,7 @@ impl WgpuRenderer {
 
     pub fn activate_thumbnail_as_preview(&mut self, path: &Path) -> Option<(u32, u32, bool)> {
         let entry = self.thumb_cache.get(path)?;
-        let bg = self.make_image_bind_group(&entry.view);
+        let bg = self.make_image_bind_group(&entry.view, &self.image_uniform_buf);
         let tex = entry.texture.clone();
         let view = entry.view.clone();
         let w = entry.width;
@@ -1568,7 +1583,77 @@ impl WgpuRenderer {
         Some((w, h, out))
     }
 
+    /// Keeps exactly the images of the open light table on the graphics card.
+    fn sync_compared_images(&mut self, panes: &[PaneFrame<'_>]) {
+        self.compared_images.retain(|path, _| panes.iter().any(|pane| pane.path == path));
+        for pane in panes {
+            let Some(image) = pane.pixels else { continue };
+            let (width, height, smaller) =
+                self.maybe_downscale_to_limit(pane.view.size.0, pane.view.size.1, &image.bgra);
+            let pixels = smaller.as_deref().unwrap_or(&image.bgra);
+            let (_, view) =
+                upload_bgra_texture(&self.device, &self.queue, width, height, pixels, "compared");
+            let uniform_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("compared-uniform"),
+                contents: bytemuck::bytes_of(&ImageUniforms::zeroed()),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            });
+            let bind_group = self.make_image_bind_group(&view, &uniform_buf);
+            self.compared_images.insert(
+                pane.path.to_path_buf(),
+                ComparedImage { bind_group, uniform_buf, size: (width, height) },
+            );
+        }
+    }
+
+    fn write_image_uniforms(&self, buffer: &wgpu::Buffer, view: &ImageView, p: &RenderFrameParams<'_>) {
+        let interp = if view.camera.zoom > 2.0 {
+            0.0
+        } else if view.camera.zoom < 1.0 && !p.interactive_motion {
+            2.0
+        } else {
+            1.0
+        };
+        let checkered = view.has_alpha && p.config.checkerboard_transparency;
+        let uniforms = ImageUniforms {
+            dims: [
+                self.width_px as f32,
+                self.height_px as f32,
+                view.size.0 as f32,
+                view.size.1 as f32,
+            ],
+            viewport: [
+                view.viewport.x,
+                view.viewport.y,
+                view.viewport.width,
+                view.viewport.height,
+            ],
+            camera: [
+                view.camera.center_x as f32,
+                view.camera.center_y as f32,
+                view.camera.zoom as f32,
+                interp,
+            ],
+            orient: [
+                f32::from(view.transform.m11),
+                f32::from(view.transform.m12),
+                f32::from(view.transform.m21),
+                f32::from(view.transform.m22),
+            ],
+            flags: [
+                if checkered { 1.0 } else { 0.0 },
+                if self.surface_is_srgb { 1.0 } else { 0.0 },
+                0.0,
+                0.0,
+            ],
+            bg_color: self.theme.canvas,
+        };
+        self.queue.write_buffer(buffer, 0, bytemuck::bytes_of(&uniforms));
+    }
+
     pub fn render(&mut self, p: &RenderFrameParams<'_>) -> RenderOutcome {
+        self.theme = self.themes.update(p.config).0;
+        self.sync_compared_images(p.compared.unwrap_or_default());
         let win_size = self.window.inner_size();
         if win_size.width == 0 || win_size.height == 0 {
             return RenderOutcome::Ok;
@@ -1621,50 +1706,22 @@ impl WgpuRenderer {
 
         // Update image shader uniforms
         if let Some((_, _, tex_w, tex_h, _)) = &self.current_texture {
-            let interp = if p.camera.zoom > 2.0 {
-                0.0
-            } else if p.camera.zoom < 1.0 && !p.interactive_motion {
-                2.0
-            } else {
-                1.0
+            let view = ImageView {
+                viewport: viewport_px,
+                camera: *p.camera,
+                transform: p.transform,
+                size: (*tex_w, *tex_h),
+                has_alpha: p.img_has_alpha,
             };
-            let draw_checker = if p.img_has_alpha && p.config.checkerboard_transparency {
-                1.0
-            } else {
-                0.0
-            };
-            let uniforms = ImageUniforms {
-                dims: [
-                    self.width_px as f32,
-                    self.height_px as f32,
-                    *tex_w as f32,
-                    *tex_h as f32,
-                ],
-                viewport: [
-                    viewport_px.x,
-                    viewport_px.y,
-                    viewport_px.width,
-                    viewport_px.height,
-                ],
-                camera: [
-                    p.camera.center_x as f32,
-                    p.camera.center_y as f32,
-                    p.camera.zoom as f32,
-                    interp,
-                ],
-                orient: [
-                    f32::from(p.transform.m11),
-                    f32::from(p.transform.m12),
-                    f32::from(p.transform.m21),
-                    f32::from(p.transform.m22),
-                ],
-                flags: [draw_checker, is_srgb, 0.0, 0.0],
-                bg_color: p.config.canvas_background.rgba(),
-            };
-            self.queue
-                .write_buffer(&self.image_uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+            self.write_image_uniforms(&self.image_uniform_buf, &view, p);
+        }
+        for pane in p.compared.unwrap_or_default() {
+            if let Some(image) = self.compared_images.get(pane.path) {
+                self.write_image_uniforms(&image.uniform_buf, &image.fitted(&pane.view), p);
+            }
         }
 
+        let unread = ImageRatingMeta::default();
         // Collect UI rectangles and text specifications
         let mut rects: Vec<RectInstance> = Vec::with_capacity(256);
         let mut texts: Vec<TextSpec> = Vec::with_capacity(128);
@@ -1693,47 +1750,47 @@ impl WgpuRenderer {
                          y1: f32,
                          thick: f32,
                          color: [f32; 4]| {
-            let min_x = x0.min(x1);
-            let min_y = y0.min(y1);
-            let w = (x1 - x0).abs().max(thick);
-            let h = (y1 - y0).abs().max(thick);
-            push_rect(
-                rects,
-                DipRect::new(min_x, min_y, w, h),
-                full_clip,
-                color,
-                [0.0; 4],
-                thick * 0.5,
-                0.0,
-            );
+            // Rectangles can't be turned: a slanted line is made of dots.
+            let length = (x1 - x0).hypot(y1 - y0);
+            let slanted = (x1 - x0).abs() > 0.1 && (y1 - y0).abs() > 0.1;
+            let pieces = if slanted { (length / (thick * 0.4)).ceil() as usize } else { 1 };
+            let (dx, dy) = ((x1 - x0) / pieces as f32, (y1 - y0) / pieces as f32);
+            for i in 0..pieces {
+                let (x, y) = (x0 + dx * i as f32, y0 + dy * i as f32);
+                let r = if slanted {
+                    let at = |v: f32| v - thick * 0.5;
+                    DipRect::new(at(x + dx * 0.5), at(y + dy * 0.5), thick, thick)
+                } else {
+                    DipRect::new(x0.min(x1), y0.min(y1), dx.abs().max(thick), dy.abs().max(thick))
+                };
+                push_rect(rects, r, full_clip, color, [0.0; 4], thick * 0.5, 0.0);
+            }
         };
 
-        // Palette (exact match to Direct2D renderer)
-        let col_bar = [0.145, 0.148, 0.168, 1.0];
-        let col_border = COL_BORDER;
-        let col_hover = COL_HOVER;
-        let col_accent_fill = p.config.accent_color.fill_rgba();
-        let col_accent_border = p.config.accent_color.border_rgba();
-        let col_icon = [0.86, 0.88, 0.92, 1.0];
-        let col_icon_dim = [0.42, 0.44, 0.49, 1.0];
-        let col_modal_backdrop = [0.0, 0.0, 0.0, 0.52];
-        let col_modal_card = [0.155, 0.158, 0.180, 1.0];
-        let col_pill_bg = [0.20, 0.21, 0.24, 1.0];
-        let col_toast_bg = [0.12, 0.13, 0.15, 0.94];
-        let col_red = COL_RED;
+        let t = self.theme;
+        let col_bar = t.bar;
+        let col_border = t.border;
+        let col_hover = t.hover;
+        let col_accent_fill = t.accent_fill;
+        let col_accent_border = t.accent_border;
+        let col_icon = t.icon;
+        let col_icon_dim = t.dim;
+        let col_modal_card = t.card;
+        let col_pill_bg = t.pill;
+        let col_toast_bg = t.toast;
 
-        let txt_primary = TXT_PRIMARY;
-        let txt_muted = TXT_MUTED;
-        let txt_dim = [110u8, 115, 128, 255];
-        let txt_gold = TXT_GOLD;
-        let txt_green = [51u8, 199, 117, 255];
-        let txt_red = [230u8, 76, 82, 255];
+        let txt_primary = rgba8(t.text);
+        let txt_muted = rgba8(t.muted);
+        let txt_dim = rgba8(t.dim);
+        let txt_green = rgba8(t.green);
+        let txt_red = rgba8(t.red);
 
         // Empty canvas prompt
         if self.current_texture.is_none() && (p.status_hint.is_some() || !p.suppress_empty_prompt) {
-            let msg = p
-                .status_hint
-                .unwrap_or("Drop an image here or press Ctrl+O to open");
+            let msg = match p.status_hint {
+                Some(hint) => hint.to_string(),
+                None => empty_canvas_hint(p.config),
+            };
             let top_dip = if p.show_toolbar { TOOLBAR_HEIGHT_DIP } else { 0.0 };
             let bot_dip = if p.show_gallery {
                 client_h_dip - GALLERY_HEIGHT_DIP
@@ -1741,11 +1798,11 @@ impl WgpuRenderer {
                 client_h_dip
             };
             texts.push(TextSpec {
-                text: msg.to_string(),
+                text: msg,
                 rect: DipRect::new(0.0, top_dip, client_w_dip, (bot_dip - top_dip).max(1.0)),
                 clip: full_clip,
                 font_size_dip: 15.0,
-                color: txt_muted,
+                color: rgba8(t.canvas_muted),
                 bold: false,
                 center_h: true,
                 center_v: true,
@@ -1802,7 +1859,7 @@ impl WgpuRenderer {
                 let cx = (btn.rect.left + btn.rect.right) * 0.5;
                 let cy = (btn.rect.top + btn.rect.bottom) * 0.5;
                 draw_toolbar_icon_rects(&mut rects, btn.icon, cx, cy, ic, &push_rect, &push_line, full_clip);
-                if btn.icon == ToolbarIcon::Filter && p.gallery_filter.is_active() {
+                if btn.icon == ToolbarIcon::Filter && p.gallery_filter.options().next().is_some() {
                     push_rect(
                         &mut rects,
                         DipRect::new(btn.rect.right - 8.0, btn.rect.top + 3.0, 5.5, 5.5),
@@ -1819,12 +1876,18 @@ impl WgpuRenderer {
         // Gallery strip (backgrounds go in `rects`, badges go into `overlay_rects` AFTER thumbnails!)
         let mut overlay_rects: Vec<RectInstance> = Vec::with_capacity(64);
         let card_frame = CardFrame {
+            index: p.index,
             config: p.config,
+            theme: t,
+            on_canvas: p.overview.is_some(),
+            show_names: p.overview.as_ref().map_or(p.config.gallery_filenames, |v| v.show_names),
             scale: s,
             surface_px: [self.width_px as f32, self.height_px as f32],
             is_srgb,
         };
-        let bottom_bar_h = if p.overview.is_some() {
+        let bottom_bar_h = if p.compared.is_some() {
+            LABEL_H
+        } else if p.overview.is_some() {
             OVERVIEW_BAR_HEIGHT_DIP
         } else if p.show_gallery {
             GALLERY_HEIGHT_DIP
@@ -1884,7 +1947,7 @@ impl WgpuRenderer {
                     &item,
                     path,
                     self.thumb_cache.get(path),
-                    p.ratings.get(path).copied().unwrap_or_default(),
+                    p.ratings.get(path).unwrap_or(&unread),
                     highlight,
                     p.gallery_state.hovered_index == Some(item.index),
                     11,
@@ -1896,20 +1959,19 @@ impl WgpuRenderer {
                 p.gallery_state
                     .scrollbar_rects(p.gallery_items.len(), client_w_dip, client_h_dip)
             {
-                push_rect(&mut overlay_rects, track, strip_clip, [0.22, 0.23, 0.26, 0.6], [0.0; 4], 2.5, 0.0);
+                push_rect(&mut overlay_rects, track, strip_clip, col_border, [0.0; 4], 2.5, 0.0);
                 let thumb_col = if p.gallery_state.scrollbar_dragging || p.gallery_state.scrollbar_hovered {
                     col_accent_border
                 } else {
-                    [0.50, 0.53, 0.60, 0.85]
+                    t.muted
                 };
                 push_rect(&mut overlay_rects, thumb, strip_clip, thumb_col, [0.0; 4], 2.5, 0.0);
             }
         }
         // Folder overview
-        let below_overview = texts.len();
         if let Some(view) = &p.overview {
-            let OverviewFrame { state, grid, bar, status } = view;
-            let text = |text: String, rect: DipRect, size: f32, color: [u8; 4], center_h: bool| TextSpec {
+            let OverviewFrame { state, grid, bar, status, empty_text, .. } = view;
+            let text_spec = |text: String, rect: DipRect, size: f32, color: [u8; 4], center_h: bool| TextSpec {
                 text,
                 rect,
                 clip: rect,
@@ -1920,12 +1982,7 @@ impl WgpuRenderer {
                 center_v: true,
             };
             if p.gallery_items.is_empty() {
-                let msg = if p.gallery_filter.is_active() || !p.search_bar.query.trim().is_empty() {
-                    "No images match current filter or search"
-                } else {
-                    "No images in this folder"
-                };
-                texts.push(text(msg.to_string(), grid.area, 15.0, txt_muted, true));
+                texts.push(text_spec(empty_text.to_string(), grid.area, 15.0, rgba8(t.canvas_muted), true));
             }
             let name_chars = ((grid.card_w - 8.0) / 6.0) as usize;
             for index in grid.visible_range(state.scroll_y_dip) {
@@ -1957,7 +2014,7 @@ impl WgpuRenderer {
                     &card,
                     path,
                     self.thumb_entry(path, true),
-                    p.ratings.get(path).copied().unwrap_or_default(),
+                    p.ratings.get(path).unwrap_or(&unread),
                     highlight,
                     hover.is_some(),
                     name_chars,
@@ -1969,8 +2026,8 @@ impl WgpuRenderer {
                         &mut overlay_rects,
                         circle,
                         grid.area,
-                        if selected { col_accent_border } else { COL_BADGE_BG },
-                        if hover == Some(true) { col_icon } else { COL_MUTED },
+                        if selected { col_accent_border } else { t.badge },
+                        if hover == Some(true) { t.knob } else { t.badge_edge },
                         circle.width() * 0.5,
                         1.25,
                     );
@@ -1978,7 +2035,7 @@ impl WgpuRenderer {
                         texts.push(TextSpec {
                             clip: grid.area,
                             bold: true,
-                            ..text("✓".to_string(), circle, 11.5, txt_primary, true)
+                            ..text_spec("✓".to_string(), circle, 11.5, rgba8(t.knob), true)
                         });
                     }
                 }
@@ -1986,7 +2043,7 @@ impl WgpuRenderer {
             if let Some((track, thumb)) = grid.scrollbar_rects(state.scroll_y_dip) {
                 let active =
                     state.scrollbar_grab.is_some() || state.hovered == Some(OverviewHit::Scrollbar);
-                let color = if active { col_accent_border } else { COL_MUTED };
+                let color = if active { col_accent_border } else { t.muted };
                 push_rect(&mut overlay_rects, track, grid.area, col_border, [0.0; 4], 2.5, 0.0);
                 push_rect(&mut overlay_rects, thumb, grid.area, color, [0.0; 4], 2.5, 0.0);
             }
@@ -1995,7 +2052,7 @@ impl WgpuRenderer {
             let edge = DipRect::new(0.0, bar.bar_rect.top, bar.bar_rect.width(), 1.0);
             push_rect(&mut overlay_rects, edge, full_clip, col_border, [0.0; 4], 0.0, 0.0);
             let status_color = if state.selected_count() > 0 { txt_primary } else { txt_muted };
-            texts.push(text(status.clone(), bar.status_rect, 12.0, status_color, false));
+            texts.push(text_spec(status.clone(), bar.status_rect, 12.0, status_color, false));
             for b in &bar.buttons {
                 let fill = if !b.enabled {
                     [0.0; 4]
@@ -2006,14 +2063,59 @@ impl WgpuRenderer {
                 };
                 push_rect(&mut overlay_rects, b.rect, full_clip, fill, col_border, 5.0, 1.0);
                 let color = if b.enabled { txt_primary } else { txt_dim };
-                texts.push(text(b.label.to_string(), b.rect, 12.0, color, true));
+                texts.push(text_spec(b.label.to_string(), b.rect, 12.0, color, true));
             }
         }
-        let overview_texts = below_overview..texts.len();
         // Everything pushed into `rects` from here onward draws ABOVE thumbnails!
         let pre_thumb_rect_count = rects.len();
         rects.extend(overlay_rects);
-        let pre_menu_rect_count = rects.len();
+        // Texts are drawn after rectangles, so what covers other texts needs a layer of its own.
+        // This is where it starts, in `rects` and `texts`.
+        let mut upper_layer = p.overview.as_ref().map(|_| (rects.len(), texts.len()));
+
+        // Content of a single-line text field: text or placeholder, selection and caret. A macro,
+        // because measuring borrows the font system.
+        macro_rules! push_input {
+            ($rect:expr, $text:expr, $placeholder:expr, $cursor:expr, $select_all:expr, $focused:expr) => {{
+                let (rect, text, cursor): (DipRect, &str, usize) = ($rect, $text, $cursor);
+                let mut measure =
+                    |t: &str| measure_text_width_dip(&mut self.font_system, s, t, 12.5);
+                let cursor_byte = text.char_indices().nth(cursor).map_or(text.len(), |(b, _)| b);
+                let caret_x = measure(&text[..cursor_byte]);
+                let scroll_x = (caret_x - (rect.width() - 4.0).max(20.0)).max(0.0);
+                let selected = $select_all && $focused && !text.is_empty();
+                if selected {
+                    let selection = DipRect::new(
+                        rect.left,
+                        rect.top + 4.0,
+                        (measure(text) - scroll_x).clamp(4.0, rect.width()),
+                        rect.height() - 8.0,
+                    );
+                    push_rect(&mut rects, selection, rect, col_accent_fill, [0.0; 4], 3.0, 0.0);
+                }
+                texts.push(TextSpec {
+                    text: if text.is_empty() { $placeholder } else { text }.to_string(),
+                    rect: DipRect::new(
+                        rect.left - scroll_x,
+                        rect.top,
+                        (rect.width() + scroll_x + 40.0).max(100.0),
+                        rect.height(),
+                    ),
+                    clip: rect,
+                    font_size_dip: 12.5,
+                    color: if text.is_empty() { txt_muted } else { txt_primary },
+                    bold: false,
+                    center_h: false,
+                    center_v: true,
+                });
+                if $focused && !selected {
+                    let x = (rect.left + caret_x - scroll_x).clamp(rect.left + 1.0, rect.right - 2.0);
+                    let caret =
+                        DipRect::new(x, rect.top + 5.0, 1.5, (rect.height() - 10.0).max(4.0));
+                    push_rect(&mut rects, caret, rect, col_accent_border, [0.0; 4], 0.5, 0.0);
+                }
+            }};
+        }
 
         // Floating Search Bar above gallery strip (Ctrl+F)
         if p.search_bar.open {
@@ -2043,105 +2145,14 @@ impl WgpuRenderer {
                 1.35,
             );
             push_line(&mut rects, icx + 2.0, icy + 2.0, icx + 5.5, icy + 5.5, 1.5, col_icon_dim);
-            if p.search_bar.query.is_empty() {
-                texts.push(TextSpec {
-                    text: "Search files… (\"quotes\" for exact match)".to_string(),
-                    rect: sb.input_rect,
-                    clip: sb.input_rect,
-                    font_size_dip: 12.5,
-                    color: txt_muted,
-                    bold: false,
-                    center_h: false,
-                    center_v: true,
-                });
-                if p.search_bar.focused {
-                    push_rect(
-                        &mut rects,
-                        DipRect::new(
-                            sb.input_rect.left + 1.0,
-                            sb.input_rect.top + 5.0,
-                            1.5,
-                            (sb.input_rect.height() - 10.0).max(4.0),
-                        ),
-                        sb.input_rect,
-                        col_accent_border,
-                        [0.0; 4],
-                        0.5,
-                        0.0,
-                    );
-                }
-            } else {
-                let cursor_byte = p
-                    .search_bar
-                    .query
-                    .char_indices()
-                    .nth(p.search_bar.cursor)
-                    .map_or(p.search_bar.query.len(), |(b, _)| b);
-                let caret_x_dip = measure_text_width_dip(
-                    &mut self.font_system,
-                    s,
-                    &p.search_bar.query[..cursor_byte],
-                    12.5,
-                );
-                let total_w_dip = if p.search_bar.select_all && p.search_bar.focused {
-                    measure_text_width_dip(&mut self.font_system, s, &p.search_bar.query, 12.5)
-                } else {
-                    0.0
-                };
-                let avail_w = (sb.input_rect.width() - 4.0).max(20.0);
-                let scroll_x = (caret_x_dip - avail_w).max(0.0);
-
-                if p.search_bar.select_all && p.search_bar.focused {
-                    push_rect(
-                        &mut rects,
-                        DipRect::new(
-                            sb.input_rect.left,
-                            sb.input_rect.top + 4.0,
-                            (total_w_dip - scroll_x).clamp(4.0, sb.input_rect.width()),
-                            sb.input_rect.height() - 8.0,
-                        ),
-                        sb.input_rect,
-                        col_accent_fill,
-                        [0.0; 4],
-                        3.0,
-                        0.0,
-                    );
-                }
-                let shifted_rect = DipRect::new(
-                    sb.input_rect.left - scroll_x,
-                    sb.input_rect.top,
-                    (sb.input_rect.width() + scroll_x + 40.0).max(100.0),
-                    sb.input_rect.height(),
-                );
-                texts.push(TextSpec {
-                    text: p.search_bar.query.clone(),
-                    rect: shifted_rect,
-                    clip: sb.input_rect,
-                    font_size_dip: 12.5,
-                    color: txt_primary,
-                    bold: false,
-                    center_h: false,
-                    center_v: true,
-                });
-                if p.search_bar.focused && !p.search_bar.select_all {
-                    let cx = (sb.input_rect.left + caret_x_dip - scroll_x)
-                        .clamp(sb.input_rect.left + 1.0, sb.input_rect.right - 2.0);
-                    push_rect(
-                        &mut rects,
-                        DipRect::new(
-                            cx,
-                            sb.input_rect.top + 5.0,
-                            1.5,
-                            (sb.input_rect.height() - 10.0).max(4.0),
-                        ),
-                        sb.input_rect,
-                        col_accent_border,
-                        [0.0; 4],
-                        0.5,
-                        0.0,
-                    );
-                }
-            }
+            push_input!(
+                sb.input_rect,
+                p.search_bar.query.as_str(),
+                "Search files… (\"quotes\" exact, #tag)",
+                p.search_bar.cursor,
+                p.search_bar.select_all,
+                p.search_bar.focused
+            );
             push_rect(&mut rects, sb.count_rect, full_clip, col_pill_bg, [0.0; 4], 4.0, 0.0);
             texts.push(TextSpec {
                 text: format!("{}/{}", p.gallery_items.len(), p.gallery_total_count),
@@ -2173,7 +2184,7 @@ impl WgpuRenderer {
         }
 
         // Filter badge
-        if p.gallery_filter.is_active() && !p.filter_menu.open && p.overview.is_none() {
+        if p.gallery_filter.is_active() && p.panels.is_empty() && p.overview.is_none() {
             let clear_hint = p
                 .config
                 .keybinds
@@ -2211,227 +2222,8 @@ impl WgpuRenderer {
             });
         }
 
-        // Sort dropdown
-        if p.sort_menu.open {
-            let order = p.config.sort_order();
-            let sm = compute_sort_menu_layout(p.toolbar, client_w_dip, client_h_dip, p.show_toolbar);
-            let card = sm.card_rect;
-            push_rect(&mut rects, card, full_clip, col_modal_card, col_border, 8.0, 1.0);
-            let mut label = |text: String, rect: DipRect, font_size_dip: f32, color, bold: bool| {
-                texts.push(TextSpec {
-                    text,
-                    rect,
-                    clip: card,
-                    font_size_dip,
-                    color,
-                    bold,
-                    center_h: false,
-                    center_v: true,
-                });
-            };
-            label("Sort Gallery".to_string(), sm.header_rect, 13.5, txt_primary, true);
-            for (title, y) in [("SORT BY", sm.key_header_y), ("ORDER", sm.direction_header_y)] {
-                let rect = DipRect::new(card.left + 12.0, y, card.width() - 24.0, 14.0);
-                label(title.to_string(), rect, 10.5, txt_muted, false);
-            }
-            for &(rect, hit) in &sm.hits {
-                let selected = hit.is_selected(order);
-                if p.sort_menu.hovered_hit == Some(hit) {
-                    push_rect(&mut rects, rect, card, col_hover, [0.0; 4], 4.0, 0.0);
-                }
-                let cy = (rect.top + rect.bottom) * 0.5;
-                push_rect(
-                    &mut rects,
-                    DipRect::new(rect.left + 6.0, cy - 7.0, 14.0, 14.0),
-                    card,
-                    if selected { col_accent_fill } else { col_pill_bg },
-                    if selected { col_accent_border } else { col_border },
-                    7.0,
-                    1.0,
-                );
-                if selected {
-                    let dot = DipRect::new(rect.left + 10.0, cy - 3.0, 6.0, 6.0);
-                    push_rect(&mut rects, dot, card, col_icon, [0.0; 4], 3.0, 0.0);
-                }
-                label(
-                    hit.label(order).to_string(),
-                    DipRect::new(rect.left + 28.0, rect.top, rect.width() - 32.0, rect.height()),
-                    11.5,
-                    if selected { txt_primary } else { txt_muted },
-                    false,
-                );
-            }
-            label(sort_menu_footer(p.config), sm.footer_rect, 10.5, txt_muted, false);
-        }
-
-        // Multi-select Filter Dropdown
-        if p.filter_menu.open {
-            let fm = compute_filter_menu_layout(p.toolbar, client_w_dip, client_h_dip, p.show_toolbar);
-            push_rect(&mut rects, fm.card_rect, full_clip, col_modal_card, col_border, 8.0, 1.0);
-            texts.push(TextSpec {
-                text: "Filter Gallery".to_string(),
-                rect: fm.header_rect,
-                clip: fm.card_rect,
-                font_size_dip: 13.5,
-                color: txt_primary,
-                bold: true,
-                center_h: false,
-                center_v: true,
-            });
-            let clear_active = p.gallery_filter.is_active();
-            let clear_hov = p.filter_menu.hovered_hit == Some(FilterMenuHit::ClearAll);
-            if clear_active || clear_hov {
-                push_rect(
-                    &mut rects,
-                    fm.clear_rect,
-                    fm.card_rect,
-                    if clear_hov && clear_active {
-                        col_accent_fill
-                    } else if clear_active {
-                        col_pill_bg
-                    } else {
-                        col_hover
-                    },
-                    if clear_active { col_accent_border } else { [0.0; 4] },
-                    4.0,
-                    if clear_active { 0.9 } else { 0.0 },
-                );
-            }
-            texts.push(TextSpec {
-                text: "Clear".to_string(),
-                rect: fm.clear_rect,
-                clip: fm.card_rect,
-                font_size_dip: 11.0,
-                color: if clear_active { txt_primary } else { txt_dim },
-                bold: false,
-                center_h: true,
-                center_v: true,
-            });
-            let x_lbl = fm.card_rect.left + 12.0;
-            let w_lbl = fm.card_rect.width() - 24.0;
-            for (title, sy) in [
-                ("STATUS", fm.status_header_y),
-                ("RATING", fm.rating_header_y),
-                ("FILE TYPE", fm.format_header_y),
-            ] {
-                texts.push(TextSpec {
-                    text: title.to_string(),
-                    rect: DipRect::new(x_lbl, sy, w_lbl, 14.0),
-                    clip: fm.card_rect,
-                    font_size_dip: 10.5,
-                    color: txt_muted,
-                    bold: false,
-                    center_h: false,
-                    center_v: true,
-                });
-            }
-            for hb in &fm.hits {
-                let FilterMenuHit::Toggle(opt) = hb.hit else {
-                    continue;
-                };
-                let checked = p.gallery_filter.is_checked(opt);
-                let hov = p.filter_menu.hovered_hit == Some(hb.hit);
-                if hb.is_pill {
-                    push_rect(
-                        &mut rects,
-                        hb.rect,
-                        fm.card_rect,
-                        if checked {
-                            col_accent_fill
-                        } else if hov {
-                            col_hover
-                        } else {
-                            col_pill_bg
-                        },
-                        if checked { col_accent_border } else { col_border },
-                        5.0,
-                        if checked { 1.0 } else { 0.75 },
-                    );
-                    texts.push(TextSpec {
-                        text: opt.label().to_string(),
-                        rect: hb.rect,
-                        clip: fm.card_rect,
-                        font_size_dip: 11.0,
-                        color: if checked && opt != FilterOption::Unrated {
-                            txt_gold
-                        } else if checked {
-                            txt_primary
-                        } else {
-                            txt_muted
-                        },
-                        bold: false,
-                        center_h: true,
-                        center_v: true,
-                    });
-                } else {
-                    if hov {
-                        push_rect(&mut rects, hb.rect, fm.card_rect, col_hover, [0.0; 4], 4.0, 0.0);
-                    }
-                    let cbox = DipRect::new(
-                        hb.rect.left + 6.0,
-                        (hb.rect.top + hb.rect.bottom - 14.0) * 0.5,
-                        14.0,
-                        14.0,
-                    );
-                    push_rect(
-                        &mut rects,
-                        cbox,
-                        fm.card_rect,
-                        if checked { col_accent_fill } else { col_pill_bg },
-                        if checked { col_accent_border } else { col_border },
-                        3.0,
-                        1.0,
-                    );
-                    if checked {
-                        texts.push(TextSpec {
-                            text: "✓".to_string(),
-                            rect: cbox,
-                            clip: fm.card_rect,
-                            font_size_dip: 10.5,
-                            color: txt_primary,
-                            bold: true,
-                            center_h: true,
-                            center_v: true,
-                        });
-                    }
-                    texts.push(TextSpec {
-                        text: opt.label().to_string(),
-                        rect: DipRect::new(
-                            cbox.right + 8.0,
-                            hb.rect.top,
-                            (hb.rect.right - cbox.right - 12.0).max(20.0),
-                            hb.rect.height(),
-                        ),
-                        clip: fm.card_rect,
-                        font_size_dip: 11.5,
-                        color: if checked { txt_primary } else { txt_muted },
-                        bold: false,
-                        center_h: false,
-                        center_v: true,
-                    });
-                }
-            }
-            let clear_key = p
-                .config
-                .keybinds
-                .get(&crate::core::config::Action::ClearFilters)
-                .map(|c| format!("  •  {} clear", c.display()))
-                .unwrap_or_default();
-            texts.push(TextSpec {
-                text: format!("Showing {}/{}{clear_key}", p.gallery_items.len(), p.gallery_total_count),
-                rect: fm.footer_rect,
-                clip: fm.card_rect,
-                font_size_dip: 10.5,
-                color: txt_muted,
-                bold: false,
-                center_h: false,
-                center_v: true,
-            });
-        }
-
-        // Info HUD (hidden while Settings modal is open so background text never bleeds through modal)
+        // Info HUD
         if p.info_hud_visible
-            && !p.settings.open
             && let Some(meta) = p.current_meta
         {
             let top = if p.show_toolbar {
@@ -2453,7 +2245,7 @@ impl WgpuRenderer {
             rows.push(("Size".into(), format!("{disp_w}×{disp_h} px")));
             rows.push(("Color".into(), meta.color_space.clone()));
             if let Some((cur, total)) = p.anim_frame_info {
-                rows.push(("Frame".into(), format!("{}/{total}", cur + 1)));
+                rows.push(("Frame".into(), format!("{cur}/{total}")));
             }
             if let Some(ref cam) = meta.exif_details.camera {
                 rows.push(("Camera".into(), truncate_middle(cam, 24)));
@@ -2475,6 +2267,9 @@ impl WgpuRenderer {
                 }
                 if let Some(flag) = rm.format_flag() {
                     rows.push(("Flag".into(), flag.to_string()));
+                }
+                if let Some(tags) = format_label_and_tags(rm) {
+                    rows.push(("Tags".into(), truncate_middle(&tags, 30)));
                 }
             }
             let hist_h = if p.histogram.is_some() { 76.0 } else { 0.0 };
@@ -2509,7 +2304,7 @@ impl WgpuRenderer {
 
             if let Some(hist) = p.histogram {
                 let hr = DipRect::new(hud.left + 12.0, ry + 6.0, hud_w - 24.0, 58.0);
-                push_rect(&mut rects, hr, hud, [0.06, 0.06, 0.08, 0.75], col_border, 4.0, 0.5);
+                push_rect(&mut rects, hr, hud, t.badge, col_border, 4.0, 0.5);
                 let max_v = hist
                     .r
                     .iter()
@@ -2549,6 +2344,57 @@ impl WgpuRenderer {
             }
         }
 
+        for panel in p.panels {
+            let clip = panel.card;
+            if clip == full_clip && !texts.is_empty() {
+                upper_layer = Some((rects.len(), texts.len()));
+            }
+            for shape in &panel.shapes {
+                match shape {
+                    Shape::Box { rect, radius, fill, stroke } => {
+                        let (border, width) = stroke.map_or(([0.0; 4], 0.0), |(i, w)| (t.ink(i), w));
+                        let fill = fill.map_or([0.0; 4], |i| t.ink(i));
+                        push_rect(&mut rects, *rect, clip, fill, border, *radius, width);
+                    }
+                    Shape::Check { rect, ink: color } => texts.push(TextSpec {
+                        text: "✓".to_string(),
+                        rect: *rect,
+                        clip,
+                        font_size_dip: 10.5,
+                        color: rgba8(t.ink(*color)),
+                        bold: true,
+                        center_h: true,
+                        center_v: true,
+                    }),
+                    Shape::Text { rect, text, style, ink: color } => texts.push(TextSpec {
+                        text: text.clone(),
+                        rect: *rect,
+                        clip: rect.intersection(clip),
+                        font_size_dip: match style {
+                            TextStyle::Title => 13.5,
+                            TextStyle::Body | TextStyle::BodyCenter => 12.0,
+                            TextStyle::Small => 11.5,
+                            TextStyle::SmallCenter => 11.0,
+                        },
+                        color: rgba8(t.ink(*color)),
+                        bold: *style == TextStyle::Title,
+                        center_h: matches!(style, TextStyle::SmallCenter | TextStyle::BodyCenter),
+                        center_v: true,
+                    }),
+                    Shape::Input { rect, text, placeholder, cursor, select_all, focused } => {
+                        push_input!(
+                            *rect,
+                            text.as_str(),
+                            *placeholder,
+                            *cursor,
+                            *select_all,
+                            *focused
+                        );
+                    }
+                }
+            }
+        }
+
         // Toast
         if let Some(msg) = p.toast_message {
             let tw = (msg.chars().count() as f32 * 7.2 + 28.0).clamp(140.0, client_w_dip - 40.0);
@@ -2571,532 +2417,9 @@ impl WgpuRenderer {
             });
         }
 
-        // Settings Modal
-        if p.settings.open {
-            let layout = compute_settings_layout(client_w_dip, client_h_dip, p.settings, p.config);
-            push_rect(&mut rects, full_clip, full_clip, col_modal_backdrop, [0.0; 4], 0.0, 0.0);
-            push_rect(&mut rects, layout.card, full_clip, col_modal_card, col_border, 10.0, 1.0);
-
-            texts.push(TextSpec {
-                text: "Settings".to_string(),
-                rect: DipRect::new(layout.card.left + 20.0, layout.card.top + 10.0, 200.0, 28.0),
-                clip: layout.card,
-                font_size_dip: 15.0,
-                color: txt_primary,
-                bold: true,
-                center_h: false,
-                center_v: true,
-            });
-            push_rect(&mut rects, layout.close_rect, layout.card, col_pill_bg, col_border, 5.0, 0.75);
-            texts.push(TextSpec {
-                text: "✕".to_string(),
-                rect: layout.close_rect,
-                clip: layout.card,
-                font_size_dip: 12.0,
-                color: txt_primary,
-                bold: false,
-                center_h: true,
-                center_v: true,
-            });
-
-            for (tab, tr) in layout.tab_rects {
-                let active = p.settings.tab == tab;
-                push_rect(
-                    &mut rects,
-                    tr,
-                    layout.card,
-                    if active { col_accent_fill } else { col_pill_bg },
-                    if active { col_accent_border } else { col_border },
-                    5.0,
-                    1.0,
-                );
-                texts.push(TextSpec {
-                    text: tab.label().to_string(),
-                    rect: tr,
-                    clip: layout.card,
-                    font_size_dip: 12.0,
-                    color: if active { txt_primary } else { txt_muted },
-                    bold: active,
-                    center_h: true,
-                    center_v: true,
-                });
-            }
-
-            let clip = layout.content_clip;
-            let inner_x = clip.left + 6.0;
-            let inner_w = clip.width() - 12.0;
-            let mut y = clip.top + 6.0 - p.settings.scroll_y_dip;
-
-            match p.settings.tab {
-                SettingsTab::General => {
-                    let toggles = [
-                        ("Single-instance window", p.config.single_instance),
-                        ("Show gallery strip", p.config.gallery_visible),
-                        ("Wrap gallery navigation (overflow)", p.config.gallery_overflow),
-                        ("Show top toolbar", p.config.toolbar_visible),
-                        ("Transparency checkerboard", p.config.checkerboard_transparency),
-                        ("Write XMP sidecars for RAW/unsupported", p.config.enable_xmp_sidecars),
-                        ("Preserve file Date Modified on rate/flag", p.config.preserve_mtime_on_rate),
-                        ("Auto-advance after rating/flagging", p.config.auto_advance_on_rate),
-                    ];
-                    for (label, on) in toggles {
-                        let row = DipRect::new(inner_x, y, inner_w, 34.0);
-                        push_rect(&mut rects, row, clip, col_pill_bg, col_border, 6.0, 0.75);
-                        texts.push(TextSpec {
-                            text: label.to_string(),
-                            rect: DipRect::new(row.left + 12.0, row.top, row.width() - 70.0, row.height()),
-                            clip,
-                            font_size_dip: 12.0,
-                            color: txt_primary,
-                            bold: false,
-                            center_h: false,
-                            center_v: true,
-                        });
-                        let sw = DipRect::new(row.right - 52.0, row.top + 7.0, 40.0, 20.0);
-                        push_rect(
-                            &mut rects,
-                            sw,
-                            clip,
-                            if on { col_accent_fill } else { [0.14, 0.15, 0.17, 1.0] },
-                            if on { col_accent_border } else { col_border },
-                            10.0,
-                            1.0,
-                        );
-                        let knob_x = if on { sw.right - 17.0 } else { sw.left + 3.0 };
-                        push_rect(
-                            &mut rects,
-                            DipRect::new(knob_x, sw.top + 3.0, 14.0, 14.0),
-                            clip,
-                            if on { [1.0, 1.0, 1.0, 0.95] } else { [0.65, 0.68, 0.74, 0.9] },
-                            [0.0; 4],
-                            7.0,
-                            0.0,
-                        );
-                        y += 40.0;
-                    }
-                    y += 10.0;
-                    texts.push(TextSpec {
-                        text: "Double-click canvas".to_string(),
-                        rect: DipRect::new(inner_x, y, inner_w, 18.0),
-                        clip,
-                        font_size_dip: 11.5,
-                        color: txt_muted,
-                        bold: false,
-                        center_h: false,
-                        center_v: true,
-                    });
-                    for (i, (lbl, act)) in [
-                        ("Fullscreen", DoubleClickAction::ToggleFullscreen),
-                        ("Fit ↔ 100%", DoubleClickAction::ToggleZoomFit100),
-                        ("Disabled", DoubleClickAction::None),
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    {
-                        let r = DipRect::new(inner_x + i as f32 * 136.0, y + 22.0, 128.0, 28.0);
-                        let sel = p.config.double_click_action == act;
-                        push_rect(&mut rects, r, clip, if sel { col_accent_fill } else { col_pill_bg }, if sel { col_accent_border } else { col_border }, 5.0, 1.0);
-                        texts.push(TextSpec { text: lbl.to_string(), rect: r, clip, font_size_dip: 11.5, color: txt_primary, bold: sel, center_h: true, center_v: true });
-                    }
-                    y += 60.0;
-                    texts.push(TextSpec {
-                        text: "Mouse wheel behavior".to_string(),
-                        rect: DipRect::new(inner_x, y, inner_w, 18.0),
-                        clip,
-                        font_size_dip: 11.5,
-                        color: txt_muted,
-                        bold: false,
-                        center_h: false,
-                        center_v: true,
-                    });
-                    for (i, (lbl, mode)) in [
-                        ("Zoom image", WheelBehavior::Zoom),
-                        ("Navigate Prev/Next", WheelBehavior::Navigate),
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    {
-                        let r = DipRect::new(inner_x + i as f32 * 156.0, y + 22.0, 148.0, 28.0);
-                        let sel = p.config.wheel_behavior == mode;
-                        push_rect(&mut rects, r, clip, if sel { col_accent_fill } else { col_pill_bg }, if sel { col_accent_border } else { col_border }, 5.0, 1.0);
-                        texts.push(TextSpec { text: lbl.to_string(), rect: r, clip, font_size_dip: 11.5, color: txt_primary, bold: sel, center_h: true, center_v: true });
-                    }
-                    y += 60.0;
-                    {
-                        let row = DipRect::new(inner_x, y, inner_w, 34.0);
-                        let on = p.config.trackpad_pan;
-                        push_rect(&mut rects, row, clip, col_pill_bg, col_border, 6.0, 0.75);
-                        texts.push(TextSpec {
-                            text: "Trackpad two-finger pan (auto-detect)".to_string(),
-                            rect: DipRect::new(
-                                row.left + 12.0,
-                                row.top,
-                                row.width() - 70.0,
-                                row.height(),
-                            ),
-                            clip,
-                            font_size_dip: 12.0,
-                            color: txt_primary,
-                            bold: false,
-                            center_h: false,
-                            center_v: true,
-                        });
-                        let sw = DipRect::new(row.right - 52.0, row.top + 7.0, 40.0, 20.0);
-                        push_rect(
-                            &mut rects,
-                            sw,
-                            clip,
-                            if on { col_accent_fill } else { [0.14, 0.15, 0.17, 1.0] },
-                            if on { col_accent_border } else { col_border },
-                            10.0,
-                            1.0,
-                        );
-                        let knob_x = if on { sw.right - 17.0 } else { sw.left + 3.0 };
-                        push_rect(
-                            &mut rects,
-                            DipRect::new(knob_x, sw.top + 3.0, 14.0, 14.0),
-                            clip,
-                            if on {
-                                [1.0, 1.0, 1.0, 0.95]
-                            } else {
-                                [0.65, 0.68, 0.74, 0.9]
-                            },
-                            [0.0; 4],
-                            7.0,
-                            0.0,
-                        );
-                    }
-                    y += 44.0;
-                    texts.push(TextSpec {
-                        text: "Trackpad zoom modifier (hold + scroll; pinch always zooms)".to_string(),
-                        rect: DipRect::new(inner_x, y, inner_w, 18.0),
-                        clip,
-                        font_size_dip: 11.5,
-                        color: txt_muted,
-                        bold: false,
-                        center_h: false,
-                        center_v: true,
-                    });
-                    for (i, modifier) in [
-                        TrackpadZoomModifier::Ctrl,
-                        TrackpadZoomModifier::Alt,
-                        TrackpadZoomModifier::Shift,
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    {
-                        let r = DipRect::new(inner_x + i as f32 * 100.0, y + 22.0, 92.0, 28.0);
-                        let sel = p.config.trackpad_zoom_modifier == modifier;
-                        push_rect(
-                            &mut rects,
-                            r,
-                            clip,
-                            if sel { col_accent_fill } else { col_pill_bg },
-                            if sel { col_accent_border } else { col_border },
-                            5.0,
-                            1.0,
-                        );
-                        texts.push(TextSpec {
-                            text: modifier.label().to_string(),
-                            rect: r,
-                            clip,
-                            font_size_dip: 11.5,
-                            color: txt_primary,
-                            bold: sel,
-                            center_h: true,
-                            center_v: true,
-                        });
-                    }
-                    y += 60.0;
-                    texts.push(TextSpec {
-                        text: "Slideshow interval".to_string(),
-                        rect: DipRect::new(inner_x, y, inner_w, 18.0),
-                        clip,
-                        font_size_dip: 11.5,
-                        color: txt_muted,
-                        bold: false,
-                        center_h: false,
-                        center_v: true,
-                    });
-                    for (i, ms) in [2000u32, 3000, 5000, 10000].into_iter().enumerate() {
-                        let r = DipRect::new(inner_x + i as f32 * 80.0, y + 22.0, 72.0, 28.0);
-                        let sel = p.config.slideshow_interval_ms == ms;
-                        push_rect(&mut rects, r, clip, if sel { col_accent_fill } else { col_pill_bg }, if sel { col_accent_border } else { col_border }, 5.0, 1.0);
-                        texts.push(TextSpec { text: format!("{} s", ms / 1000), rect: r, clip, font_size_dip: 11.5, color: txt_primary, bold: sel, center_h: true, center_v: true });
-                    }
-                    y += 60.0;
-                    texts.push(TextSpec {
-                        text: format!("Desktop integration (GPU backend: {})", self.backend_name),
-                        rect: DipRect::new(inner_x, y, inner_w, 18.0),
-                        clip,
-                        font_size_dip: 11.5,
-                        color: txt_muted,
-                        bold: false,
-                        center_h: false,
-                        center_v: true,
-                    });
-                    let reg = DipRect::new(inner_x, y + 22.0, 224.0, 30.0);
-                    let unreg = DipRect::new(inner_x + 234.0, y + 22.0, 120.0, 30.0);
-                    push_rect(&mut rects, reg, clip, col_accent_fill, col_accent_border, 5.0, 1.0);
-                    texts.push(TextSpec { text: "Register Default App (.desktop)".to_string(), rect: reg, clip, font_size_dip: 11.5, color: txt_primary, bold: false, center_h: true, center_v: true });
-                    push_rect(&mut rects, unreg, clip, col_pill_bg, col_border, 5.0, 1.0);
-                    texts.push(TextSpec { text: "Unregister".to_string(), rect: unreg, clip, font_size_dip: 11.5, color: txt_primary, bold: false, center_h: true, center_v: true });
-                }
-                SettingsTab::Personalize => {
-                    let toggles = [
-                        ("Accepted image green border (gallery)", p.config.gallery_accepted_border),
-                        ("Dim rejected images (gallery)", p.config.gallery_rejected_dim),
-                        ("Show accept / reject dots (gallery)", p.config.gallery_flag_dots),
-                        ("Show star rating badges (gallery)", p.config.gallery_star_badges),
-                        ("Show filenames under thumbnails", p.config.gallery_filenames),
-                        ("Fill gallery thumbnail boxes (crop to fill)", p.config.gallery_thumbnail_fill),
-                        ("Show bottom status toasts", p.config.show_toasts),
-                    ];
-                    for (label, on) in toggles {
-                        let row = DipRect::new(inner_x, y, inner_w, 34.0);
-                        push_rect(&mut rects, row, clip, col_pill_bg, col_border, 6.0, 0.75);
-                        texts.push(TextSpec {
-                            text: label.to_string(),
-                            rect: DipRect::new(row.left + 12.0, row.top, row.width() - 70.0, row.height()),
-                            clip,
-                            font_size_dip: 12.0,
-                            color: txt_primary,
-                            bold: false,
-                            center_h: false,
-                            center_v: true,
-                        });
-                        let sw = DipRect::new(row.right - 52.0, row.top + 7.0, 40.0, 20.0);
-                        push_rect(
-                            &mut rects,
-                            sw,
-                            clip,
-                            if on { col_accent_fill } else { [0.14, 0.15, 0.17, 1.0] },
-                            if on { col_accent_border } else { col_border },
-                            10.0,
-                            1.0,
-                        );
-                        let knob_x = if on { sw.right - 17.0 } else { sw.left + 3.0 };
-                        push_rect(
-                            &mut rects,
-                            DipRect::new(knob_x, sw.top + 3.0, 14.0, 14.0),
-                            clip,
-                            if on { [1.0, 1.0, 1.0, 0.95] } else { [0.65, 0.68, 0.74, 0.9] },
-                            [0.0; 4],
-                            7.0,
-                            0.0,
-                        );
-                        y += 38.0;
-                    }
-                    y += 6.0;
-                    texts.push(TextSpec {
-                        text: "Canvas background".to_string(),
-                        rect: DipRect::new(inner_x, y, inner_w, 18.0),
-                        clip,
-                        font_size_dip: 11.5,
-                        color: txt_muted,
-                        bold: false,
-                        center_h: false,
-                        center_v: true,
-                    });
-                    for (i, bg) in CanvasBackground::ALL.into_iter().enumerate() {
-                        let r = DipRect::new(inner_x + i as f32 * 126.0, y + 20.0, 118.0, 28.0);
-                        let sel = p.config.canvas_background == bg;
-                        push_rect(&mut rects, r, clip, if sel { col_accent_fill } else { col_pill_bg }, if sel { col_accent_border } else { col_border }, 5.0, 1.0);
-                        texts.push(TextSpec { text: bg.label().to_string(), rect: r, clip, font_size_dip: 11.5, color: txt_primary, bold: sel, center_h: true, center_v: true });
-                    }
-                    y += 56.0;
-                    texts.push(TextSpec {
-                        text: "UI accent color".to_string(),
-                        rect: DipRect::new(inner_x, y, inner_w, 18.0),
-                        clip,
-                        font_size_dip: 11.5,
-                        color: txt_muted,
-                        bold: false,
-                        center_h: false,
-                        center_v: true,
-                    });
-                    for (i, acc) in AccentColor::ALL.into_iter().enumerate() {
-                        let r = DipRect::new(inner_x + i as f32 * 104.0, y + 20.0, 96.0, 28.0);
-                        let sel = p.config.accent_color == acc;
-                        push_rect(&mut rects, r, clip, if sel { col_accent_fill } else { col_pill_bg }, if sel { col_accent_border } else { col_border }, 5.0, 1.0);
-                        texts.push(TextSpec { text: acc.label().to_string(), rect: r, clip, font_size_dip: 11.5, color: txt_primary, bold: sel, center_h: true, center_v: true });
-                    }
-                    texts.push(TextSpec {
-                        text: "Toolbar buttons (click to show / hide)".to_string(),
-                        rect: DipRect::new(inner_x, layout.toolbar_section_y, inner_w - 92.0, 18.0),
-                        clip,
-                        font_size_dip: 11.5,
-                        color: txt_muted,
-                        bold: false,
-                        center_h: false,
-                        center_v: true,
-                    });
-                    for hb in &layout.hits {
-                        match hb.hit {
-                            SettingsHit::ResetToolbarItems => {
-                                let any_hidden = !p.config.hidden_toolbar_items.is_empty();
-                                push_rect(
-                                    &mut rects,
-                                    hb.rect,
-                                    clip,
-                                    if any_hidden { col_accent_fill } else { col_pill_bg },
-                                    if any_hidden { col_accent_border } else { col_border },
-                                    5.0,
-                                    1.0,
-                                );
-                                texts.push(TextSpec {
-                                    text: "Show All".to_string(),
-                                    rect: hb.rect,
-                                    clip,
-                                    font_size_dip: 11.0,
-                                    color: if any_hidden { txt_primary } else { txt_muted },
-                                    bold: any_hidden,
-                                    center_h: true,
-                                    center_v: true,
-                                });
-                            }
-                            SettingsHit::ToggleToolbarItem(item) => {
-                                let visible = p.config.is_toolbar_item_visible(item);
-                                push_rect(
-                                    &mut rects,
-                                    hb.rect,
-                                    clip,
-                                    if visible { col_accent_fill } else { col_pill_bg },
-                                    if visible { col_accent_border } else { col_border },
-                                    5.0,
-                                    0.85,
-                                );
-                                texts.push(TextSpec {
-                                    text: format!(
-                                        "{}  {}",
-                                        if visible { "✓" } else { "○" },
-                                        item.label()
-                                    ),
-                                    rect: DipRect::new(
-                                        hb.rect.left + 10.0,
-                                        hb.rect.top,
-                                        hb.rect.width() - 16.0,
-                                        hb.rect.height(),
-                                    ),
-                                    clip,
-                                    font_size_dip: 11.5,
-                                    color: if visible { txt_primary } else { txt_muted },
-                                    bold: false,
-                                    center_h: false,
-                                    center_v: true,
-                                });
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                SettingsTab::Titlebar => {
-                    texts.push(TextSpec {
-                        text: "Separator".to_string(),
-                        rect: DipRect::new(inner_x, y, inner_w, 18.0),
-                        clip,
-                        font_size_dip: 11.5,
-                        color: txt_muted,
-                        bold: false,
-                        center_h: false,
-                        center_v: true,
-                    });
-                    for (i, &(sep, lbl)) in SEPARATORS.iter().enumerate() {
-                        let r = DipRect::new(inner_x + i as f32 * 112.0, y + 22.0, 104.0, 26.0);
-                        let sel = p.config.titlebar_separator == sep;
-                        push_rect(&mut rects, r, clip, if sel { col_accent_fill } else { col_pill_bg }, if sel { col_accent_border } else { col_border }, 5.0, 1.0);
-                        texts.push(TextSpec { text: lbl.to_string(), rect: r, clip, font_size_dip: 11.0, color: txt_primary, bold: sel, center_h: true, center_v: true });
-                    }
-                    y += 60.0;
-                    texts.push(TextSpec {
-                        text: "Click to toggle  •  Drag to reorder".to_string(),
-                        rect: DipRect::new(inner_x, y, inner_w, 18.0),
-                        clip,
-                        font_size_dip: 11.0,
-                        color: txt_muted,
-                        bold: false,
-                        center_h: false,
-                        center_v: true,
-                    });
-                    y += 22.0;
-                    let ordered = ordered_titlebar_fields(p.config);
-                    for field in ordered {
-                        let enabled = p.config.titlebar_fields.contains(&field);
-                        let r = DipRect::new(inner_x, y, inner_w, TITLEBAR_ROW_H_DIP);
-                        push_rect(&mut rects, r, clip, if enabled { col_accent_fill } else { col_pill_bg }, if enabled { col_accent_border } else { col_border }, 5.0, 0.75);
-                        texts.push(TextSpec {
-                            text: format!("{}  {}", if enabled { "✓" } else { "○" }, field.label()),
-                            rect: DipRect::new(r.left + 12.0, r.top, r.width() - 24.0, r.height()),
-                            clip,
-                            font_size_dip: 12.0,
-                            color: if enabled { txt_primary } else { txt_muted },
-                            bold: false,
-                            center_h: false,
-                            center_v: true,
-                        });
-                        y += TITLEBAR_ROW_PITCH_DIP;
-                    }
-                }
-                SettingsTab::Keybinds => {
-                    let rst = DipRect::new(inner_x + inner_w - 170.0, y, 170.0, 28.0);
-                    push_rect(&mut rects, rst, clip, col_pill_bg, col_border, 5.0, 1.0);
-                    texts.push(TextSpec { text: "Reset Keybinds".to_string(), rect: rst, clip, font_size_dip: 11.5, color: txt_primary, bold: false, center_h: true, center_v: true });
-                    y += 38.0;
-                    for (&action, chord) in &p.config.keybinds {
-                        let capturing = p.settings.capturing_action == Some(action);
-                        texts.push(TextSpec {
-                            text: action.label().to_string(),
-                            rect: DipRect::new(inner_x, y, inner_w - 160.0, 28.0),
-                            clip,
-                            font_size_dip: 12.0,
-                            color: txt_primary,
-                            bold: false,
-                            center_h: false,
-                            center_v: true,
-                        });
-                        let badge = DipRect::new(inner_x + inner_w - 150.0, y + 2.0, 150.0, 26.0);
-                        push_rect(&mut rects, badge, clip, if capturing { col_accent_fill } else { col_pill_bg }, if capturing { col_accent_border } else { col_border }, 5.0, 1.0);
-                        texts.push(TextSpec {
-                            text: if capturing { "Press key…".to_string() } else { chord.display() },
-                            rect: badge,
-                            clip,
-                            font_size_dip: 11.5,
-                            color: if capturing { txt_gold } else { txt_primary },
-                            bold: capturing,
-                            center_h: true,
-                            center_v: true,
-                        });
-                        y += 33.0;
-                    }
-                }
-                SettingsTab::Backup => {
-                    texts.push(TextSpec {
-                        text: "Export or import your settings & keybinds as JSON".to_string(),
-                        rect: DipRect::new(inner_x, y, inner_w, 20.0),
-                        clip,
-                        font_size_dip: 12.0,
-                        color: txt_muted,
-                        bold: false,
-                        center_h: false,
-                        center_v: true,
-                    });
-                    let exp = DipRect::new(inner_x, y + 26.0, 180.0, 32.0);
-                    let imp = DipRect::new(inner_x + 192.0, y + 26.0, 180.0, 32.0);
-                    push_rect(&mut rects, exp, clip, col_pill_bg, col_border, 5.0, 1.0);
-                    push_rect(&mut rects, imp, clip, col_pill_bg, col_border, 5.0, 1.0);
-                    texts.push(TextSpec { text: "Export Settings…".to_string(), rect: exp, clip, font_size_dip: 12.0, color: txt_primary, bold: false, center_h: true, center_v: true });
-                    texts.push(TextSpec { text: "Import Settings…".to_string(), rect: imp, clip, font_size_dip: 12.0, color: txt_primary, bold: false, center_h: true, center_v: true });
-                    y += 84.0;
-                    let rst = DipRect::new(inner_x, y + 26.0, 180.0, 32.0);
-                    push_rect(&mut rects, rst, clip, [0.42, 0.14, 0.16, 0.9], col_red, 5.0, 1.0);
-                    texts.push(TextSpec { text: "Reset All Settings".to_string(), rect: rst, clip, font_size_dip: 12.0, color: txt_primary, bold: false, center_h: true, center_v: true });
-                }
-            }
-        }
-
         // In-canvas Popup Menu (right-click & hamburger)
         if let Some(menu) = p.popup_menu {
-            push_rect(&mut rects, menu.rect, full_clip, [0.14, 0.145, 0.165, 0.98], col_border, 7.0, 1.0);
+            push_rect(&mut rects, menu.rect, full_clip, col_modal_card, col_border, 7.0, 1.0);
             let menu_clip = DipRect::new(
                 menu.rect.left,
                 menu.rect.top + 2.0,
@@ -3208,7 +2531,7 @@ impl WgpuRenderer {
                     &mut rects,
                     DipRect::new(menu.rect.right - 5.0, thumb_y, 3.0, thumb_h),
                     menu.rect,
-                    [0.50, 0.53, 0.60, 0.85],
+                    t.muted,
                     [0.0; 4],
                     1.5,
                     0.0,
@@ -3239,9 +2562,6 @@ impl WgpuRenderer {
                 center_v: true,
             });
         }
-
-        // Suppress unused color warning cleanly
-        let _ = txt_red;
 
         // Prepare thumbnail uniforms before render pass
         for (path, u) in &thumb_draws {
@@ -3331,9 +2651,9 @@ impl WgpuRenderer {
             })
             .collect();
 
-        if p.overview.is_some() {
-            let overview_areas: Vec<TextArea<'_>> = areas.drain(overview_texts).collect();
-            let renderer = self.overview_text_renderer.get_or_insert_with(|| {
+        if let Some((_, first)) = upper_layer {
+            let lower_areas: Vec<TextArea<'_>> = areas.drain(..first).collect();
+            let renderer = self.lower_text_renderer.get_or_insert_with(|| {
                 TextRenderer::new(
                     &mut self.atlas,
                     &self.device,
@@ -3347,7 +2667,7 @@ impl WgpuRenderer {
                 &mut self.font_system,
                 &mut self.atlas,
                 &self.viewport,
-                overview_areas,
+                lower_areas,
                 &mut self.swash_cache,
             );
         }
@@ -3370,7 +2690,7 @@ impl WgpuRenderer {
                 ((c + 0.055) / 1.055).powf(2.4)
             }
         };
-        let bg = p.config.canvas_background.rgba();
+        let bg = t.canvas;
         let clear_rgb = if self.surface_is_srgb {
             wgpu::Color {
                 r: srgb_to_lin(bg[0]),
@@ -3414,11 +2734,20 @@ impl WgpuRenderer {
             });
 
             if p.overview.is_none()
+                && p.compared.is_none()
                 && let Some(ref img_bg) = self.current_image_bg
             {
                 pass.set_pipeline(&self.image_pipeline);
                 pass.set_bind_group(0, img_bg, &[]);
                 pass.draw(0..6, 0..1);
+            }
+
+            for pane in p.compared.unwrap_or_default() {
+                if let Some(image) = self.compared_images.get(pane.path) {
+                    pass.set_pipeline(&self.image_pipeline);
+                    pass.set_bind_group(0, &image.bind_group, &[]);
+                    pass.draw(0..6, 0..1);
+                }
             }
 
             if let Some(ref rb) = self.ui_rect_buf
@@ -3440,13 +2769,10 @@ impl WgpuRenderer {
                 }
             }
 
-            // The overview's texts belong between its cards and the menus above them.
-            let overview_texts =
-                self.overview_text_renderer.as_ref().filter(|_| p.overview.is_some());
-            let layers = if overview_texts.is_some() {
-                [pre_thumb_rect_count..pre_menu_rect_count, pre_menu_rect_count..rects.len()]
-            } else {
-                [pre_thumb_rect_count..rects.len(), 0..0]
+            let lower_texts = self.lower_text_renderer.as_ref().zip(upper_layer);
+            let layers = match lower_texts {
+                Some((_, (split, _))) => [pre_thumb_rect_count..split, split..rects.len()],
+                None => [pre_thumb_rect_count..rects.len(), 0..0],
             };
             for (i, layer) in layers.into_iter().enumerate() {
                 if let Some(ref rb) = self.ui_rect_buf
@@ -3458,7 +2784,7 @@ impl WgpuRenderer {
                     pass.draw(0..6, (layer.start as u32)..(layer.end as u32));
                 }
                 if i == 0
-                    && let Some(renderer) = overview_texts
+                    && let Some((renderer, _)) = lower_texts
                 {
                     let _ = renderer.render(&self.atlas, &self.viewport, &mut pass);
                 }
@@ -3474,6 +2800,10 @@ impl WgpuRenderer {
     }
 }
 
+fn rgba8(color: Rgba) -> [u8; 4] {
+    color.map(|v| (v * 255.0).round() as u8)
+}
+
 /// One thumbnail card, shared by the gallery strip and the folder overview.
 #[allow(clippy::too_many_arguments)]
 fn push_card<F>(
@@ -3483,7 +2813,7 @@ fn push_card<F>(
     card: &GalleryItemLayout,
     path: &Path,
     thumb: Option<&CachedThumbEntry>,
-    rating_meta: ImageRatingMeta,
+    rating_meta: &ImageRatingMeta,
     highlight: CardHighlight,
     is_hovered: bool,
     name_chars: usize,
@@ -3495,21 +2825,23 @@ fn push_card<F>(
     let s = frame.scale;
     let accepted_border =
         config.gallery_accepted_border && rating_meta.pick_label == PICK_ACCEPTED;
-    let (fill, border, border_w) = if highlight == CardHighlight::Accent {
-        (config.accent_color.fill_rgba(), config.accent_color.border_rgba(), 1.5)
+    let t = &frame.theme;
+    let is_active = highlight == CardHighlight::Accent;
+    let (fill, border, border_w) = if is_active {
+        (t.accent_fill, t.accent_border, 1.5)
     } else {
-        let fill = if is_hovered { COL_HOVER } else { [0.18, 0.19, 0.21, 0.9] };
+        let fill = if is_hovered { t.hover } else { [0.0; 4] };
         if highlight == CardHighlight::Cursor {
-            (fill, COL_MUTED, 1.25)
+            (fill, t.muted, 1.25)
         } else if accepted_border {
-            (fill, COL_GREEN, 1.25)
+            (fill, t.green, 1.25)
         } else {
-            (fill, COL_BORDER, if is_hovered { 1.0 } else { 0.75 })
+            (fill, [0.0; 4], 0.0)
         }
     };
     push_rect(out.rects, card.card_rect, clip, fill, border, 6.0, border_w);
 
-    let thumb_rect = if config.gallery_filenames {
+    let thumb_rect = if frame.show_names {
         card.thumb_rect
     } else {
         DipRect {
@@ -3517,6 +2849,8 @@ fn push_card<F>(
             ..card.thumb_rect
         }
     };
+
+    push_rect(out.rects, thumb_rect, clip, t.pill, [0.0; 4], 3.0, 0.0);
 
     if let Some(thumb) = thumb {
         let (dst, thumb_clip, dim_rect) = if config.gallery_thumbnail_fill {
@@ -3552,8 +2886,8 @@ fn push_card<F>(
 
     if config.gallery_flag_dots {
         let color = match rating_meta.pick_label {
-            PICK_ACCEPTED => Some(COL_GREEN),
-            PICK_REJECTED => Some(COL_RED),
+            PICK_ACCEPTED => Some(t.green),
+            PICK_REJECTED => Some(t.red),
             _ => None,
         };
         if let Some(color) = color {
@@ -3561,32 +2895,35 @@ fn push_card<F>(
             push_rect(out.overlay, dot, clip, color, [0.0; 4], 4.0, 0.0);
         }
     }
+    if config.gallery_flag_dots
+        && let Some([r, g, b]) = rating_meta.color.rgb()
+    {
+        let dot = DipRect::new(thumb_rect.right - 11.0, thumb_rect.bottom - 11.0, 8.0, 8.0);
+        push_rect(out.overlay, dot, clip, [r, g, b, 1.0], [0.0; 4], 2.0, 0.0);
+    }
     if config.gallery_star_badges && rating_meta.rating > 0 {
         let pill = DipRect::new(thumb_rect.left + 2.0, thumb_rect.bottom - 13.0, 26.0, 12.0);
-        push_rect(out.overlay, pill, clip, COL_BADGE_BG, [0.0; 4], 3.0, 0.0);
+        push_rect(out.overlay, pill, clip, t.badge, [0.0; 4], 3.0, 0.0);
         out.texts.push(TextSpec {
             text: format!("{}★", rating_meta.rating),
             rect: pill,
             clip,
             font_size_dip: 9.5,
-            color: TXT_GOLD,
+            color: rgba8(t.badge_star),
             bold: true,
             center_h: true,
             center_v: true,
         });
     }
 
-    if config.gallery_filenames {
-        let name = path
-            .file_name()
-            .map(|n| truncate_middle(&n.to_string_lossy(), name_chars))
-            .unwrap_or_default();
+    if frame.show_names {
+        let name = truncate_middle(&frame.index.card_name(path), name_chars);
         out.texts.push(TextSpec {
             text: name,
             rect: card.label_rect,
             clip,
             font_size_dip: 10.0,
-            color: if highlight == CardHighlight::Accent { TXT_PRIMARY } else { TXT_MUTED },
+            color: rgba8(t.card_name(is_active, is_hovered, frame.on_canvas)),
             bold: false,
             center_h: true,
             center_v: true,
@@ -3658,6 +2995,15 @@ fn draw_toolbar_icon_rects<F1, F2>(
                 push_rect(rects, DipRect::new(cx + dx, cy - 4.0, 3.5, 8.0), clip, c, [0.0; 4], 0.8, 0.0);
             }
         }
+        ToolbarIcon::Browse => {
+            // Label with a hole, hanging to the left
+            let tag = [(-6.5, 0.0), (-2.5, -4.5), (6.5, -4.5), (6.5, 4.5), (-2.5, 4.5)];
+            for (i, (x, y)) in tag.iter().enumerate() {
+                let (to_x, to_y) = tag[(i + 1) % tag.len()];
+                push_line(rects, cx + x, cy + y, cx + to_x, cy + to_y, 1.5, c);
+            }
+            push_rect(rects, DipRect::new(cx - 3.0, cy - 1.5, 3.0, 3.0), clip, c, [0.0; 4], 1.5, 0.0);
+        }
         ToolbarIcon::Filter => {
             push_line(rects, cx - 6.0, cy - 5.0, cx + 6.0, cy - 5.0, 1.5, c);
             push_line(rects, cx - 4.0, cy - 1.0, cx + 4.0, cy - 1.0, 1.5, c);
@@ -3676,6 +3022,18 @@ fn draw_toolbar_icon_rects<F1, F2>(
                 for dx in [-6.0, -1.75, 2.5] {
                     push_rect(rects, DipRect::new(cx + dx, cy + dy, 3.5, 3.5), clip, c, [0.0; 4], 0.8, 0.0);
                 }
+            }
+        }
+        ToolbarIcon::Library => {
+            // Books on a shelf, the last one leaning
+            for (x, top) in [(-6.5, -5.5), (-2.5, -3.5)] {
+                let book = DipRect::new(cx + x, cy + top, 3.5, 5.5 - top);
+                push_rect(rects, book, clip, [0.0; 4], c, 0.5, 1.2);
+            }
+            let book = [(1.8, -4.6), (4.4, -5.4), (7.2, 4.7), (4.6, 5.5)];
+            for (i, (x, y)) in book.iter().enumerate() {
+                let (to_x, to_y) = book[(i + 1) % book.len()];
+                push_line(rects, cx + x, cy + y, cx + to_x, cy + to_y, 1.2, c);
             }
         }
         ToolbarIcon::Reveal => {

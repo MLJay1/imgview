@@ -1,11 +1,10 @@
 use crate::core::canvas::ViewTransform;
-use crate::core::config::{
-    AccentColor, Action, AppConfig, CanvasBackground, DoubleClickAction, FileManagerPreference,
-    SortKey, SortOrder, TitlebarField, ToolbarItem, TrackpadZoomModifier, WheelBehavior,
-};
+use crate::core::config::{Action, AppConfig, SortKey, SortOrder, TitlebarField, ToolbarItem};
 use crate::core::decode::ImageMeta;
 use crate::core::folder::FilterOption;
 use crate::core::metadata::ImageRatingMeta;
+use crate::core::tags::tag_leaf;
+use crate::core::pairs::display_name;
 use crate::core::overview::OverviewButton;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -17,234 +16,6 @@ pub const GALLERY_ITEM_W_DIP: f32 = 76.0;
 pub const GALLERY_ITEM_H_DIP: f32 = 82.0;
 pub const GALLERY_GAP_DIP: f32 = 8.0;
 pub const GALLERY_PAD_X_DIP: f32 = 12.0;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MenuCommand {
-    Action(Action),
-    OpenWith,
-    CopyPath,
-    ExportConfig,
-    ImportConfig,
-    /// The following only appear in the folder overview's context menu.
-    OverviewOpen,
-    OverviewSelectAll,
-    OverviewCopyTo,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct ContextMenuFlags {
-    pub has_image: bool,
-    pub has_path: bool,
-    pub can_prev: bool,
-    pub can_next: bool,
-    pub is_raw: bool,
-    pub raw_demosaiced: bool,
-    pub fit_mode: bool,
-    pub fullscreen: bool,
-    pub always_on_top: bool,
-    pub info_hud_visible: bool,
-    pub slideshow_active: bool,
-    pub gallery_visible: bool,
-    pub toolbar_visible: bool,
-    pub checkerboard: bool,
-    pub rating: u8,
-    pub pick_label: u8,
-    pub can_undo_meta: bool,
-}
-
-/// What the folder overview's context menu needs to know about the selection.
-#[derive(Debug, Clone, Copy)]
-pub struct OverviewMenuFlags {
-    pub selected: usize,
-    /// The flag shared by the whole selection, if any.
-    pub pick_label: Option<u8>,
-    pub can_undo: bool,
-}
-
-/// What the top-right hamburger dropdown menu needs to know.
-#[derive(Debug, Clone, Copy)]
-pub struct HamburgerMenuFlags {
-    pub gallery_visible: bool,
-    pub toolbar_visible: bool,
-    pub fullscreen: bool,
-    pub always_on_top: bool,
-    pub info_hud_visible: bool,
-    pub slideshow_active: bool,
-    pub overview_open: bool,
-}
-
-/// Platform-agnostic menu specification shared by the native Win32 popup menu and the Linux wgpu
-/// popup menu so both platforms stay strictly in sync.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum MenuEntry {
-    Item {
-        label: String,
-        shortcut: String,
-        command: MenuCommand,
-        checked: bool,
-        enabled: bool,
-    },
-    Separator,
-}
-
-struct MenuBuilder<'a> {
-    config: &'a AppConfig,
-    entries: Vec<MenuEntry>,
-}
-
-impl<'a> MenuBuilder<'a> {
-    fn new(config: &'a AppConfig, cap: usize) -> Self {
-        Self {
-            config,
-            entries: Vec::with_capacity(cap),
-        }
-    }
-
-    fn item(
-        &mut self,
-        label: &str,
-        action: Option<Action>,
-        command: MenuCommand,
-        checked: bool,
-        enabled: bool,
-    ) {
-        let shortcut = action
-            .and_then(|a| self.config.keybinds.get(&a))
-            .map(|c| c.display())
-            .unwrap_or_default();
-        self.entries.push(MenuEntry::Item {
-            label: label.to_string(),
-            shortcut,
-            command,
-            checked,
-            enabled,
-        });
-    }
-
-    fn raw(&mut self, label: &str, shortcut: &str, command: MenuCommand, enabled: bool) {
-        self.entries.push(MenuEntry::Item {
-            label: label.to_string(),
-            shortcut: shortcut.to_string(),
-            command,
-            checked: false,
-            enabled,
-        });
-    }
-
-    fn sep(&mut self) {
-        self.entries.push(MenuEntry::Separator);
-    }
-}
-
-fn trash_menu_label() -> &'static str {
-    if cfg!(windows) {
-        "Move to Recycle Bin"
-    } else {
-        "Move to Trash"
-    }
-}
-
-pub fn build_canvas_menu_entries(config: &AppConfig, flags: &ContextMenuFlags) -> Vec<MenuEntry> {
-    let mut b = MenuBuilder::new(config, 42);
-    let hp = flags.has_path;
-    let hi = flags.has_image;
-    b.item("Next Image", Some(Action::NextImage), MenuCommand::Action(Action::NextImage), false, flags.can_next);
-    b.item("Previous Image", Some(Action::PrevImage), MenuCommand::Action(Action::PrevImage), false, flags.can_prev);
-    b.sep();
-    b.item("Fit to Window", Some(Action::ZoomFit), MenuCommand::Action(Action::ZoomFit), flags.fit_mode, hi);
-    b.item("Actual Size (100%)", Some(Action::Zoom100), MenuCommand::Action(Action::Zoom100), false, hi);
-    b.item("Fullscreen", Some(Action::ToggleFullscreen), MenuCommand::Action(Action::ToggleFullscreen), flags.fullscreen, true);
-    b.item("Always on Top", Some(Action::ToggleAlwaysOnTop), MenuCommand::Action(Action::ToggleAlwaysOnTop), flags.always_on_top, true);
-    b.item("EXIF & Histogram HUD", Some(Action::ToggleInfoHud), MenuCommand::Action(Action::ToggleInfoHud), flags.info_hud_visible, true);
-    b.item("Slideshow", Some(Action::ToggleSlideshow), MenuCommand::Action(Action::ToggleSlideshow), flags.slideshow_active, hp);
-    b.sep();
-    b.item("Rotate Left 90°", Some(Action::RotateCcw), MenuCommand::Action(Action::RotateCcw), false, hi);
-    b.item("Rotate Right 90°", Some(Action::RotateCw), MenuCommand::Action(Action::RotateCw), false, hi);
-    b.item("Flip Horizontal", Some(Action::FlipHorizontal), MenuCommand::Action(Action::FlipHorizontal), false, hi);
-    b.item("Flip Vertical", Some(Action::FlipVertical), MenuCommand::Action(Action::FlipVertical), false, hi);
-    b.sep();
-    b.item("Direct RAW Demosaic", Some(Action::ToggleRawDemosaic), MenuCommand::Action(Action::ToggleRawDemosaic), flags.raw_demosaiced, flags.is_raw);
-    b.item("Show Gallery Strip", Some(Action::ToggleGallery), MenuCommand::Action(Action::ToggleGallery), flags.gallery_visible, true);
-    b.item("Folder Overview", Some(Action::ToggleOverview), MenuCommand::Action(Action::ToggleOverview), false, true);
-    b.item("Search Files…", Some(Action::ToggleSearch), MenuCommand::Action(Action::ToggleSearch), false, true);
-    b.item("Filter Gallery…", Some(Action::ToggleFilterMenu), MenuCommand::Action(Action::ToggleFilterMenu), false, true);
-    b.item("Clear Filters", Some(Action::ClearFilters), MenuCommand::Action(Action::ClearFilters), false, true);
-    let sort_label = format!("Sort: {}…", config.sort_order().label());
-    b.item(&sort_label, Some(Action::ToggleSortMenu), MenuCommand::Action(Action::ToggleSortMenu), false, true);
-    b.item("Show Top Toolbar", Some(Action::ToggleToolbar), MenuCommand::Action(Action::ToggleToolbar), flags.toolbar_visible, true);
-    b.item("Transparency Checkerboard", Some(Action::ToggleCheckerboard), MenuCommand::Action(Action::ToggleCheckerboard), flags.checkerboard, true);
-    b.sep();
-    b.item("Accept (Pick)", Some(Action::ToggleAccept), MenuCommand::Action(Action::ToggleAccept), flags.pick_label == 3, hp);
-    b.item("Reject", Some(Action::ToggleReject), MenuCommand::Action(Action::ToggleReject), flags.pick_label == 1, hp);
-    b.item("Clear Star Rating", Some(Action::ClearRating), MenuCommand::Action(Action::ClearRating), false, hp && flags.rating > 0);
-    b.item("Undo Rating / Flag", Some(Action::UndoMetadata), MenuCommand::Action(Action::UndoMetadata), false, hp && flags.can_undo_meta);
-    b.sep();
-    b.item("Copy Image", Some(Action::CopyImage), MenuCommand::Action(Action::CopyImage), false, hi);
-    b.item("Copy File Path", Some(Action::CopyPath), MenuCommand::CopyPath, false, hp);
-    b.item("Open with…", None, MenuCommand::OpenWith, false, hp);
-    b.item("Reveal in File Manager", Some(Action::RevealInExplorer), MenuCommand::Action(Action::RevealInExplorer), false, hp);
-    b.item("Properties…", Some(Action::FileProperties), MenuCommand::Action(Action::FileProperties), false, hp);
-    b.item("Move to Folder…", Some(Action::MoveToFolder), MenuCommand::Action(Action::MoveToFolder), false, hp);
-    b.item(trash_menu_label(), Some(Action::DeleteToRecycleBin), MenuCommand::Action(Action::DeleteToRecycleBin), false, hp);
-    b.sep();
-    b.item("Settings…", Some(Action::OpenSettings), MenuCommand::Action(Action::OpenSettings), false, true);
-    b.entries
-}
-
-pub fn build_overview_menu_entries(config: &AppConfig, flags: &OverviewMenuFlags) -> Vec<MenuEntry> {
-    let any = flags.selected > 0;
-    let one = flags.selected == 1;
-    let pick = flags.pick_label;
-    let mut b = MenuBuilder::new(config, 18);
-    b.raw("Open", "Enter", MenuCommand::OverviewOpen, one);
-    b.raw("Select All", "Ctrl+A", MenuCommand::OverviewSelectAll, true);
-    b.sep();
-    b.item("Move to Folder…", Some(Action::MoveToFolder), MenuCommand::Action(Action::MoveToFolder), false, any);
-    b.item("Copy to Folder…", None, MenuCommand::OverviewCopyTo, false, any);
-    b.item(trash_menu_label(), Some(Action::DeleteToRecycleBin), MenuCommand::Action(Action::DeleteToRecycleBin), false, any);
-    b.sep();
-    b.item("Accept (Pick)", Some(Action::ToggleAccept), MenuCommand::Action(Action::ToggleAccept), pick == Some(3), any);
-    b.item("Reject", Some(Action::ToggleReject), MenuCommand::Action(Action::ToggleReject), pick == Some(1), any);
-    b.item("Clear Star Rating", Some(Action::ClearRating), MenuCommand::Action(Action::ClearRating), false, any);
-    b.item("Undo Rating / Flag", Some(Action::UndoMetadata), MenuCommand::Action(Action::UndoMetadata), false, flags.can_undo);
-    b.sep();
-    let copy_label = if flags.selected > 1 { "Copy File Paths" } else { "Copy File Path" };
-    b.item(copy_label, Some(Action::CopyPath), MenuCommand::Action(Action::CopyPath), false, any);
-    b.item("Reveal in File Manager", Some(Action::RevealInExplorer), MenuCommand::Action(Action::RevealInExplorer), false, one);
-    b.item("Properties…", Some(Action::FileProperties), MenuCommand::Action(Action::FileProperties), false, one);
-    b.entries
-}
-
-pub fn build_hamburger_menu_entries(config: &AppConfig, flags: &HamburgerMenuFlags) -> Vec<MenuEntry> {
-    let mut b = MenuBuilder::new(config, 22);
-    b.item("Open File…", Some(Action::OpenFile), MenuCommand::Action(Action::OpenFile), false, true);
-    b.sep();
-    b.item("Folder Overview", Some(Action::ToggleOverview), MenuCommand::Action(Action::ToggleOverview), flags.overview_open, true);
-    if !flags.overview_open {
-        b.item("Show Gallery Strip", Some(Action::ToggleGallery), MenuCommand::Action(Action::ToggleGallery), flags.gallery_visible, true);
-    }
-    b.item("Search Files…", Some(Action::ToggleSearch), MenuCommand::Action(Action::ToggleSearch), false, true);
-    b.item("Filter Gallery…", Some(Action::ToggleFilterMenu), MenuCommand::Action(Action::ToggleFilterMenu), false, true);
-    b.item("Clear Filters", Some(Action::ClearFilters), MenuCommand::Action(Action::ClearFilters), false, true);
-    let sort_label = format!("Sort: {}…", config.sort_order().label());
-    b.item(&sort_label, Some(Action::ToggleSortMenu), MenuCommand::Action(Action::ToggleSortMenu), false, true);
-    b.item("Show Top Toolbar", Some(Action::ToggleToolbar), MenuCommand::Action(Action::ToggleToolbar), flags.toolbar_visible, true);
-    if !flags.overview_open {
-        b.item("EXIF & Histogram HUD", Some(Action::ToggleInfoHud), MenuCommand::Action(Action::ToggleInfoHud), flags.info_hud_visible, true);
-    }
-    b.item("Fullscreen", Some(Action::ToggleFullscreen), MenuCommand::Action(Action::ToggleFullscreen), flags.fullscreen, true);
-    b.item("Always on Top", Some(Action::ToggleAlwaysOnTop), MenuCommand::Action(Action::ToggleAlwaysOnTop), flags.always_on_top, true);
-    if !flags.overview_open {
-        b.item("Slideshow", Some(Action::ToggleSlideshow), MenuCommand::Action(Action::ToggleSlideshow), flags.slideshow_active, true);
-    }
-    b.sep();
-    b.item("Settings & Keybinds…", Some(Action::OpenSettings), MenuCommand::Action(Action::OpenSettings), false, true);
-    b.item("Export Settings…", None, MenuCommand::ExportConfig, false, true);
-    b.item("Import Settings…", None, MenuCommand::ImportConfig, false, true);
-    b.sep();
-    b.item("Close Window", Some(Action::CloseWindow), MenuCommand::Action(Action::CloseWindow), false, true);
-    b.entries
-}
 
 pub enum GalleryDragState {
     Scrollbar {
@@ -330,18 +101,17 @@ pub fn truncate_middle(s: &str, max_chars: usize) -> String {
 pub fn format_titlebar(
     config: &AppConfig,
     path: Option<&Path>,
+    partner: Option<&Path>,
     folder_pos: Option<(usize, usize)>,
     meta: Option<&ImageMeta>,
-    rating_meta: ImageRatingMeta,
+    rating_meta: &ImageRatingMeta,
     transform: ViewTransform,
     zoom: f64,
 ) -> String {
     let mut parts = Vec::new();
     for field in &config.titlebar_fields {
         let val: Option<String> = match field {
-            TitlebarField::Filename => path
-                .and_then(|p| p.file_name())
-                .map(|n| n.to_string_lossy().into_owned()),
+            TitlebarField::Filename => path.map(|p| display_name(p, partner)),
             TitlebarField::Index => folder_pos.map(|(i, n)| format!("{i}/{n} file(s)")),
             TitlebarField::Zoom => meta.map(|m| {
                 let scale = if m.natural_width > 0
@@ -428,6 +198,16 @@ impl DipRect {
         x >= self.left && x <= self.right && y >= self.top && y <= self.bottom
     }
 
+    #[cfg_attr(windows, allow(dead_code))]
+    pub fn intersection(self, other: Self) -> Self {
+        Self {
+            left: self.left.max(other.left),
+            top: self.top.max(other.top),
+            right: self.right.min(other.right),
+            bottom: self.bottom.min(other.bottom),
+        }
+    }
+
     pub fn width(self) -> f32 {
         (self.right - self.left).max(0.0)
     }
@@ -450,9 +230,11 @@ pub enum ToolbarIcon {
     Checkerboard,
     RawDemosaic,
     Gallery,
+    Browse,
     Filter,
     Sort,
     Overview,
+    Library,
     Reveal,
     OpenFile,
     Menu,
@@ -472,9 +254,11 @@ impl ToolbarIcon {
             Self::Checkerboard => Some(ToolbarItem::Checkerboard),
             Self::RawDemosaic => Some(ToolbarItem::RawDemosaic),
             Self::Gallery => Some(ToolbarItem::Gallery),
+            Self::Browse => Some(ToolbarItem::Browse),
             Self::Filter => Some(ToolbarItem::Filter),
             Self::Sort => Some(ToolbarItem::Sort),
             Self::Overview => Some(ToolbarItem::Overview),
+            Self::Library => Some(ToolbarItem::Library),
             Self::Reveal => Some(ToolbarItem::Reveal),
             Self::OpenFile => Some(ToolbarItem::OpenFile),
             Self::Menu => None,
@@ -536,9 +320,11 @@ pub fn compute_toolbar_layout(
             &[
                 (ToolbarIcon::RawDemosaic, raw_demosaic_active, is_raw),
                 (ToolbarIcon::Gallery, gallery_active, true),
+                (ToolbarIcon::Browse, false, true),
                 (ToolbarIcon::Filter, filter_active, true),
                 (ToolbarIcon::Sort, sort_active, true),
                 (ToolbarIcon::Overview, false, true),
+                (ToolbarIcon::Library, false, true),
                 (ToolbarIcon::Reveal, false, true),
             ],
         ],
@@ -546,20 +332,27 @@ pub fn compute_toolbar_layout(
     )
 }
 
-/// Toolbar while the folder overview is open: only what applies to the grid.
+/// Toolbar while a grid is open: only what applies to it.
 pub fn compute_overview_toolbar_layout(
     client_w_dip: f32,
+    library_open: bool,
     filter_active: bool,
     sort_active: bool,
     hidden: &[ToolbarItem],
 ) -> ToolbarLayout {
     layout_toolbar_groups(
         client_w_dip,
-        &[&[
-            (ToolbarIcon::Overview, true, true),
-            (ToolbarIcon::Filter, filter_active, true),
-            (ToolbarIcon::Sort, sort_active, true),
-        ]],
+        &[
+            &[
+                (ToolbarIcon::Overview, !library_open, true),
+                (ToolbarIcon::Library, library_open, true),
+            ],
+            &[
+                (ToolbarIcon::Browse, false, true),
+                (ToolbarIcon::Filter, filter_active, true),
+                (ToolbarIcon::Sort, sort_active, true),
+            ],
+        ],
         hidden,
     )
 }
@@ -606,12 +399,15 @@ fn layout_toolbar_groups(
     while groups.len() > 2 && width_of(&groups) + 10.0 > client_w_dip - right_reserved {
         groups.remove(1);
     }
-    // Still too narrow: trim tail items in the last group (all available in the menu and on keys).
-    while width_of(&groups) + 10.0 > client_w_dip - right_reserved
-        && let Some(last) = groups.last_mut()
-        && last.len() > 4
-    {
-        last.pop();
+    // Still too narrow: next what is in the menu and on keys as well.
+    let dropped =
+        [ToolbarIcon::Reveal, ToolbarIcon::RawDemosaic, ToolbarIcon::Gallery, ToolbarIcon::Browse];
+    for icon in dropped {
+        if width_of(&groups) + 10.0 > client_w_dip - right_reserved
+            && let Some(last) = groups.last_mut()
+        {
+            last.retain(|(i, ..)| *i != icon);
+        }
     }
     let total_buttons: usize = groups.iter().map(Vec::len).sum();
     let total_w = width_of(&groups);
@@ -940,6 +736,14 @@ pub fn directional_scrub_thumb_indices(
 }
 
 /// Joins populated camera exposure fields (`focal • aperture • shutter • ISO • EV`).
+/// Colour label and tags as one line of the info HUD.
+pub fn format_label_and_tags(meta: &ImageRatingMeta) -> Option<String> {
+    let label = (!meta.color.is_none()).then(|| format!("{} label", meta.color.name()));
+    let tags = meta.tags.iter().map(|t| format!("#{}", tag_leaf(t)));
+    let parts: Vec<String> = label.into_iter().chain(tags).collect();
+    (!parts.is_empty()).then(|| truncate_middle(&parts.join("  "), 44))
+}
+
 pub fn format_exposure_summary(
     details: &crate::core::decode::ExifDetails,
     sep: &str,
@@ -959,7 +763,7 @@ pub fn format_exposure_summary(
     (!parts.is_empty()).then(|| parts.join(sep))
 }
 
-/// Delayed hover tooltip anchored to a toolbar button, gallery card, or settings control.
+/// Delayed hover tooltip anchored to a toolbar button or gallery card.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TooltipState {
     pub text: String,
@@ -992,10 +796,16 @@ pub fn toolbar_tooltip(icon: ToolbarIcon, config: &AppConfig) -> String {
             fmt_shortcut(config, "Direct RAW Demosaic", Some(Action::ToggleRawDemosaic))
         }
         ToolbarIcon::Gallery => fmt_shortcut(config, "Gallery Strip", Some(Action::ToggleGallery)),
+        ToolbarIcon::Browse => {
+            fmt_shortcut(config, "Browse Tags, Dates and Cameras", Some(Action::ToggleBrowse))
+        }
         ToolbarIcon::Filter => fmt_shortcut(config, "Filter Gallery", Some(Action::ToggleFilterMenu)),
         ToolbarIcon::Sort => fmt_shortcut(config, "Sort Gallery", Some(Action::ToggleSortMenu)),
         ToolbarIcon::Overview => {
             fmt_shortcut(config, "Folder Overview", Some(Action::ToggleOverview))
+        }
+        ToolbarIcon::Library => {
+            fmt_shortcut(config, "Library: all your folders", Some(Action::ToggleLibrary))
         }
         ToolbarIcon::Reveal => {
             fmt_shortcut(config, "Reveal in File Manager", Some(Action::RevealInExplorer))
@@ -1003,6 +813,20 @@ pub fn toolbar_tooltip(icon: ToolbarIcon, config: &AppConfig) -> String {
         ToolbarIcon::OpenFile => fmt_shortcut(config, "Open File", Some(Action::OpenFile)),
         ToolbarIcon::Menu => "Menu & Settings".to_string(),
     }
+}
+
+/// Shown on the canvas while there is no image.
+pub fn empty_canvas_hint(config: &AppConfig) -> String {
+    let mut hint = "Drop an image here".to_string();
+    if let Some(chord) = config.keybinds.get(&Action::OpenFile) {
+        hint.push_str(&format!(" or press {} to open one", chord.display()));
+    }
+    if config.grid_views.has_library()
+        && let Some(chord) = config.keybinds.get(&Action::ToggleLibrary)
+    {
+        hint.push_str(&format!("  ·  {} for the library", chord.display()));
+    }
+    hint
 }
 
 pub fn overview_tooltip(button: OverviewButton, config: &AppConfig) -> String {
@@ -1029,113 +853,6 @@ pub fn overview_tooltip(button: OverviewButton, config: &AppConfig) -> String {
     }
 }
 
-pub fn settings_tooltip(hit: &SettingsHit) -> Option<&'static str> {
-    match hit {
-        SettingsHit::CloseButton => Some("Close Settings (Esc)"),
-        SettingsHit::ToggleSingleInstance => {
-            Some("Open new files in this window instead of spawning a new window")
-        }
-        SettingsHit::ToggleGallery => Some("Show or hide the bottom thumbnail strip"),
-        SettingsHit::ToggleGalleryOverflow => {
-            Some("Wrap from last image to first (and vice versa) when navigating")
-        }
-        SettingsHit::ToggleToolbar => Some("Show or hide the top control bar"),
-        SettingsHit::ToggleCheckerboard => Some("Show checkerboard behind transparent images"),
-        SettingsHit::ToggleAcceptedBorder => {
-            Some("Draw a green border around Accepted images in the gallery strip")
-        }
-        SettingsHit::ToggleRejectedDim => {
-            Some("Dim Rejected thumbnails in the gallery strip")
-        }
-        SettingsHit::ToggleFlagDots => {
-            Some("Show green/red Accept and Reject status dots on gallery thumbnails")
-        }
-        SettingsHit::ToggleStarBadges => {
-            Some("Show gold star rating pills on rated gallery thumbnails")
-        }
-        SettingsHit::ToggleGalleryFilenames => {
-            Some("Show filenames underneath thumbnails in the gallery strip")
-        }
-        SettingsHit::ToggleGalleryThumbnailFill => {
-            Some("Scale gallery thumbnails to fill each box (center-cropped) instead of fitting with empty space")
-        }
-        SettingsHit::ToggleShowToasts => {
-            Some("Show subtle bottom status confirmations for ratings, flags, and actions")
-        }
-        SettingsHit::SetCanvasBackground(_) => {
-            Some("Change the image canvas background color")
-        }
-        SettingsHit::SetAccentColor(_) => {
-            Some("Change the highlight accent color used for buttons and selections")
-        }
-        SettingsHit::ToggleToolbarItem(_) => {
-            Some("Show or hide this button in the top toolbar")
-        }
-        SettingsHit::ResetToolbarItems => Some("Show all buttons in the top toolbar"),
-        SettingsHit::ToggleSidecars => Some("Write .xmp sidecars for RAW and unsupported formats"),
-        SettingsHit::TogglePreserveMtime => {
-            Some("Keep original Date Modified when rating or flagging")
-        }
-        SettingsHit::ToggleAutoAdvance => {
-            Some("Automatically step to the next image after rating or flagging")
-        }
-        SettingsHit::SetDoubleClick(DoubleClickAction::ToggleFullscreen) => {
-            Some("Double-clicking the image toggles borderless fullscreen")
-        }
-        SettingsHit::SetDoubleClick(DoubleClickAction::ToggleZoomFit100) => {
-            Some("Double-clicking the image toggles Fit ↔ 100%")
-        }
-        SettingsHit::SetDoubleClick(DoubleClickAction::None) => {
-            Some("Disable double-click action on the image")
-        }
-        SettingsHit::SetWheelBehavior(WheelBehavior::Zoom) => Some("Scroll wheel zooms the image"),
-        SettingsHit::SetWheelBehavior(WheelBehavior::Navigate) => {
-            Some("Scroll wheel steps Prev/Next (Ctrl+Wheel always zooms)")
-        }
-        SettingsHit::ToggleTrackpadPan => {
-            Some("Pan the image with two-finger trackpad scroll (mouse wheel unchanged)")
-        }
-        SettingsHit::SetTrackpadZoomModifier(TrackpadZoomModifier::Ctrl) => {
-            Some("Hold Ctrl while scrolling on trackpad to zoom (pinch always zooms)")
-        }
-        SettingsHit::SetTrackpadZoomModifier(TrackpadZoomModifier::Alt) => {
-            Some("Hold Alt while scrolling on trackpad to zoom (pinch always zooms)")
-        }
-        SettingsHit::SetTrackpadZoomModifier(TrackpadZoomModifier::Shift) => {
-            Some("Hold Shift while scrolling on trackpad to zoom (pinch always zooms)")
-        }
-        SettingsHit::SetSlideshowInterval(_) => {
-            Some("Interval between slideshow images (press S to start/stop)")
-        }
-        SettingsHit::SetFileManager(FileManagerPreference::Auto) => {
-            Some("Use RustyFiles if installed, else Windows Explorer")
-        }
-        SettingsHit::SetFileManager(FileManagerPreference::RustyFiles) => {
-            Some("Always reveal files in RustyFiles")
-        }
-        SettingsHit::SetFileManager(FileManagerPreference::WindowsExplorer) => {
-            Some("Always reveal files in Windows Explorer")
-        }
-        SettingsHit::PickRustyFilesPath => Some("Browse for rustyfiles.exe"),
-        #[cfg(windows)]
-        SettingsHit::RegisterDefaultApp => {
-            Some("Register imgview in Windows 11 Default Apps & Open With")
-        }
-        #[cfg(not(windows))]
-        SettingsHit::RegisterDefaultApp => {
-            Some("Install imgview.desktop and register MIME associations for your user")
-        }
-        SettingsHit::UnregisterDefaultApp => Some("Remove imgview file-association registration"),
-        SettingsHit::TitlebarRow { .. } => Some("Click to toggle  •  Drag to reorder"),
-        SettingsHit::CaptureKeybind(_) => Some("Click, then press a key combo (Esc cancels)"),
-        SettingsHit::ResetKeybinds => Some("Restore all default keyboard shortcuts"),
-        SettingsHit::ExportConfig => Some("Save all settings and keybinds to a JSON file"),
-        SettingsHit::ImportConfig => Some("Load settings and keybinds from a JSON file"),
-        SettingsHit::ResetAllSettings => Some("Reset all preferences and keybinds to defaults"),
-        _ => None,
-    }
-}
-
 /// Non-blocking subtle bottom toast message.
 #[derive(Debug, Clone)]
 pub struct ToastState {
@@ -1154,457 +871,6 @@ impl ToastState {
     pub fn is_active(&self) -> bool {
         Instant::now() < self.expires_at
     }
-}
-
-/// Minimal structured Settings overlay.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SettingsTab {
-    General,
-    Personalize,
-    Titlebar,
-    Keybinds,
-    Backup,
-}
-
-impl SettingsTab {
-    pub const ALL: [SettingsTab; 5] = [
-        SettingsTab::General,
-        SettingsTab::Personalize,
-        SettingsTab::Titlebar,
-        SettingsTab::Keybinds,
-        SettingsTab::Backup,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::General => "General",
-            Self::Personalize => "Personalize",
-            Self::Titlebar => "Titlebar",
-            Self::Keybinds => "Keybinds",
-            Self::Backup => "Backup",
-        }
-    }
-}
-
-pub const TITLEBAR_ROW_H_DIP: f32 = 30.0;
-pub const TITLEBAR_ROW_PITCH_DIP: f32 = 35.0;
-
-#[derive(Debug, Clone, Copy)]
-pub struct TitlebarDragState {
-    pub field: TitlebarField,
-    #[cfg_attr(not(windows), allow(dead_code))]
-    pub from_index: usize,
-    pub start_y_dip: f32,
-    pub current_y_dip: f32,
-    pub insert_index: usize,
-    pub active: bool,
-}
-
-#[derive(Debug, Clone)]
-pub struct SettingsState {
-    pub open: bool,
-    pub tab: SettingsTab,
-    pub scroll_y_dip: f32,
-    pub capturing_action: Option<Action>,
-    pub titlebar_drag: Option<TitlebarDragState>,
-}
-
-impl Default for SettingsState {
-    fn default() -> Self {
-        Self {
-            open: false,
-            tab: SettingsTab::General,
-            scroll_y_dip: 0.0,
-            capturing_action: None,
-            titlebar_drag: None,
-        }
-    }
-}
-
-pub fn titlebar_insert_index(y_dip: f32, list_top_dip: f32, count: usize) -> usize {
-    let rel = y_dip - list_top_dip;
-    if rel <= 0.0 {
-        0
-    } else {
-        ((rel / TITLEBAR_ROW_PITCH_DIP).round() as usize).min(count)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SettingsHit {
-    BackdropClose,
-    CloseButton,
-    Tab(SettingsTab),
-    ToggleSingleInstance,
-    ToggleGallery,
-    ToggleGalleryOverflow,
-    ToggleToolbar,
-    ToggleCheckerboard,
-    ToggleAcceptedBorder,
-    ToggleRejectedDim,
-    ToggleFlagDots,
-    ToggleStarBadges,
-    ToggleGalleryFilenames,
-    ToggleGalleryThumbnailFill,
-    ToggleShowToasts,
-    SetCanvasBackground(CanvasBackground),
-    SetAccentColor(AccentColor),
-    ToggleToolbarItem(ToolbarItem),
-    ResetToolbarItems,
-    ToggleSidecars,
-    TogglePreserveMtime,
-    ToggleAutoAdvance,
-    SetDoubleClick(DoubleClickAction),
-    SetWheelBehavior(WheelBehavior),
-    ToggleTrackpadPan,
-    SetTrackpadZoomModifier(TrackpadZoomModifier),
-    SetSlideshowInterval(u32),
-    #[cfg_attr(not(windows), allow(dead_code))]
-    SetFileManager(FileManagerPreference),
-    #[cfg_attr(not(windows), allow(dead_code))]
-    PickRustyFilesPath,
-    RegisterDefaultApp,
-    UnregisterDefaultApp,
-    TitlebarRow {
-        field: TitlebarField,
-        index: usize,
-    },
-    SetSeparator(&'static str),
-    CaptureKeybind(Action),
-    ResetKeybinds,
-    ExportConfig,
-    ImportConfig,
-    ResetAllSettings,
-}
-
-#[derive(Debug, Clone)]
-pub struct SettingsHitBox {
-    pub rect: DipRect,
-    pub hit: SettingsHit,
-}
-
-pub const SEPARATORS: &[(&str, &str)] = &[
-    ("  |  ", "Pipe ( | )"),
-    ("  •  ", "Dot ( • )"),
-    ("  -  ", "Dash ( - )"),
-    ("  /  ", "Slash ( / )"),
-];
-
-pub struct SettingsLayout {
-    pub card: DipRect,
-    pub close_rect: DipRect,
-    pub tab_rects: [(SettingsTab, DipRect); 5],
-    pub content_clip: DipRect,
-    pub titlebar_list_top_dip: f32,
-    pub toolbar_section_y: f32,
-    pub hits: Vec<SettingsHitBox>,
-    pub max_scroll: f32,
-}
-
-/// Computes the exact Settings modal layout & hitboxes in DIPs (shared between renderer & mouse click).
-pub fn compute_settings_layout(
-    client_w_dip: f32,
-    client_h_dip: f32,
-    settings: &SettingsState,
-    config: &AppConfig,
-) -> SettingsLayout {
-    let card_w = 640.0_f32.min((client_w_dip - 40.0).max(360.0));
-    let card_h = 510.0_f32.min((client_h_dip - 40.0).max(320.0));
-    let card_x = (client_w_dip - card_w) * 0.5;
-    let card_y = (client_h_dip - card_h) * 0.5;
-    let card = DipRect::new(card_x, card_y, card_w, card_h);
-
-    let close_rect = DipRect::new(card.right - 38.0, card.top + 10.0, 28.0, 28.0);
-    let mut tab_rects = [(SettingsTab::General, DipRect::new(0.0, 0.0, 0.0, 0.0)); 5];
-    let mut tx = card.left + 20.0;
-    for (idx, tab) in SettingsTab::ALL.into_iter().enumerate() {
-        let r = DipRect::new(tx, card.top + 48.0, 96.0, 28.0);
-        tab_rects[idx] = (tab, r);
-        tx += 102.0;
-    }
-
-    let content_clip = DipRect::new(card.left + 16.0, card.top + 88.0, card_w - 32.0, card_h - 104.0);
-    let mut hits = Vec::new();
-    hits.push(SettingsHitBox {
-        rect: close_rect,
-        hit: SettingsHit::CloseButton,
-    });
-    for (tab, rect) in tab_rects {
-        hits.push(SettingsHitBox {
-            rect,
-            hit: SettingsHit::Tab(tab),
-        });
-    }
-
-    let inner_x = content_clip.left + 6.0;
-    let inner_w = content_clip.width() - 12.0;
-    let mut y = content_clip.top + 6.0 - settings.scroll_y_dip;
-    let content_start_y = y;
-    let mut titlebar_list_top_dip = y;
-    let mut toolbar_section_y = y;
-
-    match settings.tab {
-        SettingsTab::General => {
-            let toggles = [
-                SettingsHit::ToggleSingleInstance,
-                SettingsHit::ToggleGallery,
-                SettingsHit::ToggleGalleryOverflow,
-                SettingsHit::ToggleToolbar,
-                SettingsHit::ToggleCheckerboard,
-                SettingsHit::ToggleSidecars,
-                SettingsHit::TogglePreserveMtime,
-                SettingsHit::ToggleAutoAdvance,
-            ];
-            for hit in toggles {
-                let row = DipRect::new(inner_x, y, inner_w, 34.0);
-                hits.push(SettingsHitBox { rect: row, hit });
-                y += 40.0;
-            }
-            y += 10.0;
-            let dbl_w = 128.0;
-            for (i, action) in [
-                DoubleClickAction::ToggleFullscreen,
-                DoubleClickAction::ToggleZoomFit100,
-                DoubleClickAction::None,
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                hits.push(SettingsHitBox {
-                    rect: DipRect::new(inner_x + (i as f32) * (dbl_w + 8.0), y + 22.0, dbl_w, 28.0),
-                    hit: SettingsHit::SetDoubleClick(action),
-                });
-            }
-            y += 60.0;
-            let wh_w = 148.0;
-            for (i, mode) in [WheelBehavior::Zoom, WheelBehavior::Navigate]
-                .into_iter()
-                .enumerate()
-            {
-                hits.push(SettingsHitBox {
-                    rect: DipRect::new(inner_x + (i as f32) * (wh_w + 8.0), y + 22.0, wh_w, 28.0),
-                    hit: SettingsHit::SetWheelBehavior(mode),
-                });
-            }
-            y += 60.0;
-            hits.push(SettingsHitBox {
-                rect: DipRect::new(inner_x, y, inner_w, 34.0),
-                hit: SettingsHit::ToggleTrackpadPan,
-            });
-            y += 44.0;
-            let mod_w = 92.0;
-            for (i, modifier) in [
-                TrackpadZoomModifier::Ctrl,
-                TrackpadZoomModifier::Alt,
-                TrackpadZoomModifier::Shift,
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                hits.push(SettingsHitBox {
-                    rect: DipRect::new(inner_x + (i as f32) * (mod_w + 8.0), y + 22.0, mod_w, 28.0),
-                    hit: SettingsHit::SetTrackpadZoomModifier(modifier),
-                });
-            }
-            y += 60.0;
-            let sl_w = 72.0;
-            for (i, ms) in [2000u32, 3000, 5000, 10000].into_iter().enumerate() {
-                hits.push(SettingsHitBox {
-                    rect: DipRect::new(inner_x + (i as f32) * (sl_w + 8.0), y + 22.0, sl_w, 28.0),
-                    hit: SettingsHit::SetSlideshowInterval(ms),
-                });
-            }
-            y += 60.0;
-            #[cfg(windows)]
-            {
-                let pill_w = 128.0;
-                let prefs = [
-                    FileManagerPreference::Auto,
-                    FileManagerPreference::RustyFiles,
-                    FileManagerPreference::WindowsExplorer,
-                ];
-                for (i, pref) in prefs.into_iter().enumerate() {
-                    let r = DipRect::new(inner_x + (i as f32) * (pill_w + 8.0), y + 22.0, pill_w, 28.0);
-                    hits.push(SettingsHitBox {
-                        rect: r,
-                        hit: SettingsHit::SetFileManager(pref),
-                    });
-                }
-                y += 62.0;
-                hits.push(SettingsHitBox {
-                    rect: DipRect::new(inner_x, y + 22.0, 210.0, 30.0),
-                    hit: SettingsHit::PickRustyFilesPath,
-                });
-                y += 66.0;
-            }
-            // Default Apps / desktop registration buttons
-            hits.push(SettingsHitBox {
-                rect: DipRect::new(inner_x, y + 22.0, 224.0, 30.0),
-                hit: SettingsHit::RegisterDefaultApp,
-            });
-            hits.push(SettingsHitBox {
-                rect: DipRect::new(inner_x + 234.0, y + 22.0, 120.0, 30.0),
-                hit: SettingsHit::UnregisterDefaultApp,
-            });
-            y += 64.0;
-        }
-        SettingsTab::Personalize => {
-            let toggles = [
-                SettingsHit::ToggleAcceptedBorder,
-                SettingsHit::ToggleRejectedDim,
-                SettingsHit::ToggleFlagDots,
-                SettingsHit::ToggleStarBadges,
-                SettingsHit::ToggleGalleryFilenames,
-                SettingsHit::ToggleGalleryThumbnailFill,
-                SettingsHit::ToggleShowToasts,
-            ];
-            for hit in toggles {
-                let row = DipRect::new(inner_x, y, inner_w, 34.0);
-                hits.push(SettingsHitBox { rect: row, hit });
-                y += 38.0;
-            }
-            y += 6.0;
-            let bg_w = 118.0;
-            for (i, bg) in CanvasBackground::ALL.into_iter().enumerate() {
-                hits.push(SettingsHitBox {
-                    rect: DipRect::new(inner_x + (i as f32) * (bg_w + 8.0), y + 20.0, bg_w, 28.0),
-                    hit: SettingsHit::SetCanvasBackground(bg),
-                });
-            }
-            y += 56.0;
-            let acc_w = 96.0;
-            for (i, acc) in AccentColor::ALL.into_iter().enumerate() {
-                hits.push(SettingsHitBox {
-                    rect: DipRect::new(inner_x + (i as f32) * (acc_w + 8.0), y + 20.0, acc_w, 28.0),
-                    hit: SettingsHit::SetAccentColor(acc),
-                });
-            }
-            y += 60.0;
-            toolbar_section_y = y;
-            hits.push(SettingsHitBox {
-                rect: DipRect::new(inner_x + inner_w - 86.0, y - 3.0, 86.0, 22.0),
-                hit: SettingsHit::ResetToolbarItems,
-            });
-            y += 24.0;
-            let col_gap = 8.0;
-            let col_w = (inner_w - col_gap) * 0.5;
-            let row_h = 28.0;
-            let row_gap = 6.0;
-            for (idx, item) in ToolbarItem::ALL.into_iter().enumerate() {
-                let col = (idx % 2) as f32;
-                let row = (idx / 2) as f32;
-                hits.push(SettingsHitBox {
-                    rect: DipRect::new(
-                        inner_x + col * (col_w + col_gap),
-                        y + row * (row_h + row_gap),
-                        col_w,
-                        row_h,
-                    ),
-                    hit: SettingsHit::ToggleToolbarItem(item),
-                });
-            }
-            let rows = ToolbarItem::ALL.len().div_ceil(2) as f32;
-            y += rows * (row_h + row_gap) + 4.0;
-        }
-        SettingsTab::Titlebar => {
-            let sep_w = 104.0;
-            for (i, &(sep, _)) in SEPARATORS.iter().enumerate() {
-                hits.push(SettingsHitBox {
-                    rect: DipRect::new(inner_x + (i as f32) * (sep_w + 8.0), y + 22.0, sep_w, 26.0),
-                    hit: SettingsHit::SetSeparator(sep),
-                });
-            }
-            y += 60.0;
-            y += 22.0;
-            titlebar_list_top_dip = y;
-
-            let ordered = ordered_titlebar_fields(config);
-            for (index, field) in ordered.into_iter().enumerate() {
-                let row_r = DipRect::new(inner_x, y, inner_w, TITLEBAR_ROW_H_DIP);
-                hits.push(SettingsHitBox {
-                    rect: row_r,
-                    hit: SettingsHit::TitlebarRow { field, index },
-                });
-                y += TITLEBAR_ROW_PITCH_DIP;
-            }
-        }
-        SettingsTab::Keybinds => {
-            hits.push(SettingsHitBox {
-                rect: DipRect::new(inner_x + inner_w - 170.0, y, 170.0, 28.0),
-                hit: SettingsHit::ResetKeybinds,
-            });
-            y += 38.0;
-
-            for &action in config.keybinds.keys() {
-                let badge = DipRect::new(inner_x + inner_w - 150.0, y + 2.0, 150.0, 26.0);
-                hits.push(SettingsHitBox {
-                    rect: badge,
-                    hit: SettingsHit::CaptureKeybind(action),
-                });
-                y += 33.0;
-            }
-        }
-        SettingsTab::Backup => {
-            hits.push(SettingsHitBox {
-                rect: DipRect::new(inner_x, y + 26.0, 180.0, 32.0),
-                hit: SettingsHit::ExportConfig,
-            });
-            hits.push(SettingsHitBox {
-                rect: DipRect::new(inner_x + 192.0, y + 26.0, 180.0, 32.0),
-                hit: SettingsHit::ImportConfig,
-            });
-            y += 84.0;
-            hits.push(SettingsHitBox {
-                rect: DipRect::new(inner_x, y + 26.0, 180.0, 32.0),
-                hit: SettingsHit::ResetAllSettings,
-            });
-            y += 70.0;
-        }
-    }
-
-    let total_content_h = (y - content_start_y) + 12.0;
-    let max_scroll = (total_content_h - content_clip.height()).max(0.0);
-
-    SettingsLayout {
-        card,
-        close_rect,
-        tab_rects,
-        content_clip,
-        titlebar_list_top_dip,
-        toolbar_section_y,
-        hits,
-        max_scroll,
-    }
-}
-
-pub fn ordered_titlebar_fields(config: &AppConfig) -> Vec<TitlebarField> {
-    let mut out = if config.titlebar_field_order.is_empty() {
-        config.titlebar_fields.clone()
-    } else {
-        config.titlebar_field_order.clone()
-    };
-    for &f in TitlebarField::all() {
-        if !out.contains(&f) {
-            out.push(f);
-        }
-    }
-    out
-}
-
-pub fn hit_test_settings(layout: &SettingsLayout, x_dip: f32, y_dip: f32) -> Option<SettingsHit> {
-    if !layout.card.contains(x_dip, y_dip) {
-        return Some(SettingsHit::BackdropClose);
-    }
-    for hb in &layout.hits {
-        let is_header = matches!(hb.hit, SettingsHit::CloseButton | SettingsHit::Tab(_));
-        if !is_header && !layout.content_clip.contains(x_dip, y_dip) {
-            continue;
-        }
-        if hb.rect.contains(x_dip, y_dip) {
-            return Some(hb.hit.clone());
-        }
-    }
-    None
 }
 
 /// Classifies Win32 `WM_MOUSEWHEEL` / `WM_MOUSEHWHEEL` events as coming from a laptop
@@ -1674,6 +940,24 @@ impl TrackpadScrollDetector {
     }
 }
 
+/// A key press meant for a text field, translated by the window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TextKey {
+    /// Typed or pasted text.
+    Insert(String),
+    Backspace { word: bool },
+    Delete,
+    Left,
+    Right,
+    Up,
+    Down,
+    Home,
+    End,
+    SelectAll,
+    Enter,
+    Escape,
+}
+
 /// Floating search bar state above the gallery strip (`Ctrl+F`).
 #[derive(Debug, Clone, Default)]
 pub struct SearchBarState {
@@ -1702,6 +986,27 @@ impl SearchBarState {
         self.close_hovered = false;
     }
 
+    /// Applies an editing key; `true` if the text changed.
+    pub fn edit(&mut self, key: &TextKey) -> bool {
+        match key {
+            TextKey::Insert(text) => {
+                let before = self.query.clone();
+                self.insert_str(text);
+                return self.query != before;
+            }
+            TextKey::Backspace { word: true } => return self.backspace_word(),
+            TextKey::Backspace { word: false } => return self.backspace(),
+            TextKey::Delete => return self.delete_forward(),
+            TextKey::Left => self.move_left(),
+            TextKey::Right => self.move_right(),
+            TextKey::Home => self.move_home(),
+            TextKey::End => self.move_end(),
+            TextKey::SelectAll => self.select_all = !self.query.is_empty(),
+            TextKey::Up | TextKey::Down | TextKey::Enter | TextKey::Escape => {}
+        }
+        false
+    }
+
     fn byte_index_at_char(&self, char_idx: usize) -> usize {
         self.query
             .char_indices()
@@ -1709,7 +1014,7 @@ impl SearchBarState {
             .map_or(self.query.len(), |(b, _)| b)
     }
 
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg(test)]
     pub fn insert_char(&mut self, ch: char) {
         if self.select_all {
             self.query.clear();
@@ -1904,6 +1209,7 @@ pub struct FilterMenuLayout {
     pub clear_rect: DipRect,
     pub status_header_y: f32,
     pub rating_header_y: f32,
+    pub label_header_y: f32,
     pub format_header_y: f32,
     pub footer_rect: DipRect,
     pub hits: Vec<FilterMenuHitbox>,
@@ -1911,7 +1217,7 @@ pub struct FilterMenuLayout {
 
 /// Left and top edge of a dropdown card: centered below its toolbar button, or at the top of the
 /// window while the toolbar is hidden.
-fn dropdown_origin(
+pub fn dropdown_origin(
     toolbar: &ToolbarLayout,
     icon: ToolbarIcon,
     card_w: f32,
@@ -1949,7 +1255,7 @@ pub fn compute_filter_menu_layout(
     let (x, top) =
         dropdown_origin(toolbar, ToolbarIcon::Filter, CARD_W, client_w_dip, show_toolbar);
 
-    let mut hits = Vec::with_capacity(16);
+    let mut hits = Vec::with_capacity(24);
     let mut y = top + 8.0;
 
     let header_rect = DipRect::new(x + PAD_X, y, inner_w - 64.0, 22.0);
@@ -2003,7 +1309,21 @@ pub fn compute_filter_menu_layout(
     }
     y += 2.0 * PILL_H + PILL_GAP + 10.0;
 
-    // Section 3: File Type / Format
+    // Section 3: Colour labels
+    let label_header_y = y;
+    y += 17.0;
+    let swatch_w = (inner_w - PILL_GAP * 5.0) / 6.0;
+    for n in 0..6u8 {
+        let rx = x + PAD_X + f32::from(n) * (swatch_w + PILL_GAP);
+        hits.push(FilterMenuHitbox {
+            rect: DipRect::new(rx, y, swatch_w, PILL_H),
+            hit: FilterMenuHit::Toggle(FilterOption::Label(n)),
+            is_pill: true,
+        });
+    }
+    y += PILL_H + 10.0;
+
+    // Section 4: File Type / Format
     let format_header_y = y;
     y += 16.0;
     for opt in [
@@ -2034,6 +1354,7 @@ pub fn compute_filter_menu_layout(
         clear_rect,
         status_header_y,
         rating_header_y,
+        label_header_y,
         format_header_y,
         footer_rect,
         hits,
@@ -2210,13 +1531,22 @@ mod tests {
         for pair in toolbar.buttons.windows(2) {
             assert!(pair[0].rect.right <= pair[1].rect.left + 0.01);
         }
-        assert!(toolbar.buttons.iter().any(|b| b.icon == ToolbarIcon::Sort));
+        for icon in [ToolbarIcon::Sort, ToolbarIcon::Overview, ToolbarIcon::Library] {
+            assert!(toolbar.buttons.iter().any(|b| b.icon == icon), "{icon:?} missing");
+        }
     }
 
     #[test]
     fn overview_toolbar_keeps_its_controls_in_the_smallest_window() {
-        let layout = compute_overview_toolbar_layout(320.0, true, false, &[]);
-        for icon in [ToolbarIcon::Overview, ToolbarIcon::Filter, ToolbarIcon::Sort, ToolbarIcon::Menu] {
+        let layout = compute_overview_toolbar_layout(320.0, false, true, false, &[]);
+        for icon in [
+            ToolbarIcon::Overview,
+            ToolbarIcon::Library,
+            ToolbarIcon::Browse,
+            ToolbarIcon::Filter,
+            ToolbarIcon::Sort,
+            ToolbarIcon::Menu,
+        ] {
             assert!(layout.buttons.iter().any(|b| b.icon == icon), "{icon:?} missing");
         }
         for (i, a) in layout.buttons.iter().enumerate() {
@@ -2240,7 +1570,7 @@ mod tests {
         let layout = compute_toolbar_layout(
             1280.0, true, true, true, false, true, true, false, true, false, false, &hidden,
         );
-        assert_eq!(layout.buttons.len(), 17 - 5);
+        assert_eq!(layout.buttons.len(), 19 - 5);
         assert_eq!(layout.separators_x.len(), 2);
         assert!(!layout.buttons.iter().any(|b| b.icon == ToolbarIcon::OpenFile));
         assert!(layout.buttons.iter().any(|b| b.icon == ToolbarIcon::Menu));
@@ -2262,7 +1592,7 @@ mod tests {
         let layout = compute_toolbar_layout(
             1280.0, true, true, true, false, true, true, false, true, false, false, &[],
         );
-        assert_eq!(layout.buttons.len(), 17);
+        assert_eq!(layout.buttons.len(), 19);
         for pair in layout.buttons.windows(2) {
             assert!(
                 pair[0].rect.right <= pair[1].rect.left + 0.01,
@@ -2350,68 +1680,7 @@ mod tests {
     }
 
     #[test]
-    fn settings_hit_test_detects_tabs_and_backdrop_close() {
-        let cfg = AppConfig::default();
-        let st = SettingsState {
-            open: true,
-            ..Default::default()
-        };
-        let layout = compute_settings_layout(1280.0, 800.0, &st, &cfg);
-        assert_eq!(hit_test_settings(&layout, 5.0, 5.0), Some(SettingsHit::BackdropClose));
-        let kb_tab = layout.tab_rects[3].1;
-        assert_eq!(
-            hit_test_settings(&layout, kb_tab.left + 10.0, kb_tab.top + 10.0),
-            Some(SettingsHit::Tab(SettingsTab::Keybinds))
-        );
-    }
-
-    #[test]
-    fn personalize_settings_controls_do_not_overlap() {
-        let cfg = AppConfig::default();
-        let st = SettingsState {
-            open: true,
-            tab: SettingsTab::Personalize,
-            ..Default::default()
-        };
-        let layout = compute_settings_layout(1280.0, 800.0, &st, &cfg);
-        assert!(layout.hits.iter().any(|hb| hb.hit == SettingsHit::ToggleAcceptedBorder));
-        assert!(layout.hits.iter().any(|hb| hb.hit == SettingsHit::ToggleRejectedDim));
-        assert!(layout.hits.iter().any(|hb| hb.hit == SettingsHit::ToggleGalleryThumbnailFill));
-        assert!(
-            layout
-                .hits
-                .iter()
-                .any(|hb| hb.hit == SettingsHit::SetCanvasBackground(CanvasBackground::PureBlack))
-        );
-        assert!(
-            layout
-                .hits
-                .iter()
-                .any(|hb| hb.hit == SettingsHit::SetAccentColor(AccentColor::Emerald))
-        );
-        assert!(layout.hits.iter().any(|hb| hb.hit == SettingsHit::ResetToolbarItems));
-        for item in ToolbarItem::ALL {
-            assert!(
-                layout
-                    .hits
-                    .iter()
-                    .any(|hb| hb.hit == SettingsHit::ToggleToolbarItem(item))
-            );
-        }
-        for (i, a) in layout.hits.iter().enumerate() {
-            for b in &layout.hits[i + 1..] {
-                let overlap_x = a.rect.left < b.rect.right && a.rect.right > b.rect.left;
-                let overlap_y = a.rect.top < b.rect.bottom && a.rect.bottom > b.rect.top;
-                assert!(
-                    !(overlap_x && overlap_y),
-                    "personalize hitboxes overlap: {:?} vs {:?}",
-                    a.hit,
-                    b.hit
-                );
-            }
-        }
-
-        // Verify center-crop aspect-fill math for both portrait and panoramic images
+    fn thumbnails_fill_their_box_without_distortion() {
         let box_r = DipRect::new(10.0, 20.0, 80.0, 60.0); // 4:3
         let (sl, st, sr, sb) = fill_src_rect_for_bounds(box_r, 120, 60); // 2:1 wide
         assert!((sl - 20.0).abs() < 0.01 && (sr - 100.0).abs() < 0.01);
@@ -2423,68 +1692,6 @@ mod tests {
 
         let cov = fill_rect_cover(box_r, 60, 120);
         assert!((cov.width() - 80.0).abs() < 0.01 && (cov.height() - 160.0).abs() < 0.01);
-    }
-
-    #[test]
-    fn general_settings_includes_gallery_overflow_toggle() {
-        let cfg = AppConfig::default();
-        let st = SettingsState {
-            open: true,
-            tab: SettingsTab::General,
-            ..Default::default()
-        };
-        let layout = compute_settings_layout(1280.0, 800.0, &st, &cfg);
-        assert!(
-            layout
-                .hits
-                .iter()
-                .any(|hb| hb.hit == SettingsHit::ToggleGalleryOverflow)
-        );
-    }
-
-    #[test]
-    fn general_settings_includes_trackpad_controls_without_overlap() {
-        let cfg = AppConfig::default();
-        let st = SettingsState {
-            open: true,
-            tab: SettingsTab::General,
-            ..Default::default()
-        };
-        let layout = compute_settings_layout(1280.0, 800.0, &st, &cfg);
-        assert!(
-            layout
-                .hits
-                .iter()
-                .any(|hb| hb.hit == SettingsHit::ToggleTrackpadPan)
-        );
-        for modifier in [
-            TrackpadZoomModifier::Ctrl,
-            TrackpadZoomModifier::Alt,
-            TrackpadZoomModifier::Shift,
-        ] {
-            assert!(
-                layout
-                    .hits
-                    .iter()
-                    .any(|hb| hb.hit == SettingsHit::SetTrackpadZoomModifier(modifier))
-            );
-        }
-
-        // Verify no two hitboxes overlap.
-        for (i, a) in layout.hits.iter().enumerate() {
-            for b in &layout.hits[i + 1..] {
-                let overlap_x = a.rect.left < b.rect.right && a.rect.right > b.rect.left;
-                let overlap_y = a.rect.top < b.rect.bottom && a.rect.bottom > b.rect.top;
-                assert!(
-                    !(overlap_x && overlap_y),
-                    "settings hitboxes overlap: {:?} ({:?}) vs {:?} ({:?})",
-                    a.hit,
-                    a.rect,
-                    b.hit,
-                    b.rect
-                );
-            }
-        }
     }
 
     #[test]

@@ -3,31 +3,42 @@
 //! batch edits, settings mutations, keybind capture, and file-op bookkeeping in one place ensures
 //! both platforms behave identically and fixes never drift between ports.
 
+use crate::core::browse::{BrowseState, CONTEXT_BAR_H};
 use crate::core::cache::{CacheKey, DecodedRamCache, DEFAULT_RAM_CACHE_BYTES};
 use crate::core::canvas::{CanvasCamera, ViewTransform, ViewportRect};
-use crate::core::config::{Action, AppConfig, KeyChord};
+use crate::core::compare::{CompareState, LABEL_H};
+use crate::core::config::{Action, AppConfig, KeyChord, StartView};
 use crate::core::decode::{is_raw_extension, DecodedAnimation, DecodeMode, ImageMeta};
+use crate::core::duplicates::DuplicateSearch;
+use crate::core::export::{ExportJob, ExportState};
 use crate::core::folder::FolderIndex;
 use crate::core::histogram::HistogramData;
+use crate::core::library::LibraryCore;
 use crate::core::metadata::{
     cached_or_read_rating, record_self_write, supports_embedded_metadata, ImageRatingMeta,
-    MetadataEvent, MetadataWorker, RecentSelfWrite, WriteOutcome, PICK_ACCEPTED, PICK_NONE,
-    PICK_REJECTED,
+    MetaEdit, MetadataEvent, MetadataWorker, RecentSelfWrite, UndoStep, WriteOutcome,
 };
 use crate::core::overview::{
-    status_text, FileOp, OverviewBar, OverviewFrame, OverviewGrid, OverviewState, RatingEdit,
+    status_text, FileOp, FileOpKind, OverviewBar, OverviewFrame, OverviewGrid, OverviewState, RatingEdit,
     MAX_BLOCKING_RATING_READS, OVERVIEW_BAR_HEIGHT_DIP, OVERVIEW_CARD_WIDTHS,
 };
+use crate::core::paint::{filter_menu_panel, sort_menu_panel, Panel};
+use crate::core::popup::TaskSender;
+use crate::core::rename::RenameState;
+use crate::core::settings::SettingsState;
+use crate::core::tag_picker::TagPickerState;
+use crate::core::tags::ColorLabel;
 use crate::core::thumbnails::ThumbnailScheduler;
 use crate::core::ui::{
-    compute_overview_toolbar_layout, compute_sort_menu_layout, compute_toolbar_layout,
-    format_titlebar, ContextMenuFlags, FilterMenuState, GalleryDragState, GalleryState,
-    HamburgerMenuFlags, OverviewMenuFlags, SearchBarState, SettingsHit, SettingsState,
-    SortMenuLayout, SortMenuState, TitlebarDragState, ToastState, ToolbarIcon, ToolbarLayout,
-    TooltipState, GALLERY_HEIGHT_DIP, TOOLBAR_HEIGHT_DIP,
+    compute_filter_menu_layout, compute_overview_toolbar_layout, compute_search_bar_layout,
+    compute_sort_menu_layout, compute_toolbar_layout, format_titlebar, hit_test_filter_menu,
+    hit_test_sort_menu, FilterMenuHit, FilterMenuLayout, FilterMenuState, GalleryDragState,
+    GalleryState, SearchBarState, SortMenuLayout, SortMenuState, TextKey, ToastState, ToolbarIcon,
+    ToolbarLayout, TooltipState, GALLERY_HEIGHT_DIP, TOOLBAR_HEIGHT_DIP,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub const SETTLE_HQ_DELAY_MS: u64 = 60;
@@ -56,19 +67,69 @@ pub struct OverviewCore {
     pub rebuild_due: bool,
 }
 
-/// Platform-specific side effects requested by a shared settings click.
-#[derive(Debug, Default)]
-pub struct SettingsOutcome {
-    pub sync_single_instance: bool,
-    pub refit: bool,
-    pub sync_gallery: bool,
-    pub relayout_overview: bool,
-    pub reschedule_prefetch: bool,
-    pub update_slideshow_timer: bool,
-    pub update_title: bool,
-    pub capture_mouse: bool,
-    pub toast: Option<&'static str>,
-    pub platform_hit: Option<SettingsHit>,
+impl OverviewCore {
+    fn remember_edit(&mut self, changed: Vec<PathBuf>) {
+        if self.undo.len() >= MAX_UNDO_PER_IMAGE {
+            self.undo.remove(0);
+        }
+        self.undo.push(changed);
+    }
+
+    /// The newest edit of `path` has been taken back on its own, on the light table.
+    fn forget_edit(&mut self, path: &Path) {
+        if let Some(changed) = self.undo.iter_mut().rev().find(|c| c.iter().any(|p| p == path)) {
+            changed.retain(|p| p != path);
+        }
+        self.undo.retain(|changed| !changed.is_empty());
+    }
+}
+
+/// What the window has to do after a key in the focused search bar.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SearchKeyOutcome {
+    Redraw,
+    RebuildFilter,
+    /// Enter: the results no longer contain the image on screen.
+    Open(PathBuf),
+    /// Up / Down step through the matching images without leaving the search.
+    Step(Action),
+    /// Up / Down in the overview: leave the text field for the results.
+    ToResults,
+}
+
+/// Confirmation of an edit of the image on screen.
+#[derive(Debug, PartialEq, Eq)]
+pub struct EditToast {
+    pub text: String,
+    /// The title bar already shows the new value (stars and flag).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub in_title: bool,
+}
+
+impl EditToast {
+    fn new(prefix: &str, from: &ImageRatingMeta, to: &ImageRatingMeta) -> Self {
+        let edit = MetaEdit::between(from, to);
+        if let Some(color) = edit.color {
+            let text = match color {
+                ColorLabel::None => format!("{prefix}No label"),
+                color => format!("{prefix}Label {}", color.name()),
+            };
+            return Self { text, in_title: false };
+        }
+        if !edit.add_tags.is_empty() || !edit.remove_tags.is_empty() {
+            let text = match (edit.add_tags.as_slice(), edit.remove_tags.as_slice()) {
+                ([], removed) => format!("{prefix}Removed tag {}", removed.join(", ")),
+                (added, _) => format!("{prefix}Added tag {}", added.join(", ")),
+            };
+            return Self { text, in_title: false };
+        }
+        let stars = match to.rating {
+            0 => "Unrated".to_string(),
+            n => "★".repeat(usize::from(n)),
+        };
+        let flag = to.format_flag().map(|f| format!(" · {f}")).unwrap_or_default();
+        Self { text: format!("{prefix}{stars}{flag}"), in_title: true }
+    }
 }
 
 /// Outcome of `AppCore::apply_single_rating_edit`.
@@ -78,7 +139,7 @@ pub enum SingleRatingOutcome {
     Toast(&'static str),
     Warning(&'static str),
     Applied {
-        next: ImageRatingMeta,
+        toast: EditToast,
         rebuild_filter: bool,
         auto_advance: bool,
     },
@@ -89,7 +150,7 @@ pub enum SingleRatingOutcome {
 pub enum UndoSingleOutcome {
     NoChange,
     Undone {
-        prev: ImageRatingMeta,
+        toast: EditToast,
         rebuild_filter: bool,
     },
 }
@@ -153,9 +214,11 @@ pub struct AppCore {
     /// so edits still refuse them and filters never misclassify them as unrated, while letting
     /// folder-wide rating scans finish instead of waiting on them forever.
     pub unreadable_ratings: HashSet<PathBuf>,
-    /// Per-image `Ctrl+Z` undo history.
-    pub undo_stacks: HashMap<PathBuf, Vec<ImageRatingMeta>>,
+    /// Per-image `Ctrl+Z` history: the edits that take the last ones back.
+    pub undo_stacks: HashMap<PathBuf, Vec<UndoStep>>,
     /// Per-image view-only rotations & flips remembered within this folder session.
+    /// See `UndoStep::id`.
+    pub(crate) last_edit_id: u64,
     pub user_transforms: HashMap<PathBuf, ViewTransform>,
     /// Per-image RAW direct demosaic toggles remembered within this folder session.
     pub raw_demosaic_toggled: HashSet<PathBuf>,
@@ -177,6 +240,20 @@ pub struct AppCore {
     pub filter_menu: FilterMenuState,
     pub sort_menu: SortMenuState,
     pub search_bar: SearchBarState,
+    pub tag_picker: TagPickerState,
+    pub browse: BrowseState,
+    pub rename: Option<Box<RenameState>>,
+    /// The renamed files, and `last_edit_id` at that time.
+    pub(crate) last_rename: Option<(u64, Vec<Vec<(PathBuf, PathBuf)>>)>,
+    pub duplicate_search: Option<DuplicateSearch>,
+    pub export: Option<Box<ExportState>>,
+    pub running_export: Option<Arc<ExportJob>>,
+    /// The light table; covers everything else while it is open.
+    pub compare: Option<Box<CompareState>>,
+    /// Files are being renamed, so what the disk looks like at the moment doesn't count.
+    pub renaming: bool,
+    /// Brings results of background work into the window's event queue.
+    pub tasks: Option<TaskSender>,
     pub settings: SettingsState,
     pub info_hud_visible: bool,
     pub cached_histogram: Option<(PathBuf, HistogramData)>,
@@ -201,9 +278,14 @@ pub struct AppCore {
     pub last_titlebar_update: Instant,
     pub titlebar_dirty: bool,
     pub overview: Option<Box<OverviewCore>>,
+    /// Replaces the folder as the source of images while it is open.
+    pub library: Option<Box<LibraryCore>>,
     /// Waits until changed ratings are saved before starting a batch file operation.
     pub pending_file_op: Option<Box<FileOp>>,
+    /// The folders of the library when this window was opened.
+    initial_library_folders: Vec<PathBuf>,
     pub last_transfer_dir: Option<PathBuf>,
+    pub last_export_dir: Option<PathBuf>,
 }
 
 impl AppCore {
@@ -215,8 +297,9 @@ impl AppCore {
     ) -> Self {
         Self {
             ram_cache: DecodedRamCache::new(DEFAULT_RAM_CACHE_BYTES),
-            folder_index: FolderIndex::default(),
+            folder_index: FolderIndex::new(&config),
             recent_self_write,
+            initial_library_folders: config.library_folders.clone(),
             config,
             camera: CanvasCamera::default(),
             current_path: initial_path,
@@ -224,6 +307,7 @@ impl AppCore {
             rating_cache: HashMap::new(),
             unreadable_ratings: HashSet::new(),
             undo_stacks: HashMap::new(),
+            last_edit_id: 0,
             user_transforms: HashMap::new(),
             raw_demosaic_toggled: HashSet::new(),
             demosaicing_current: false,
@@ -240,6 +324,16 @@ impl AppCore {
             filter_menu: FilterMenuState::default(),
             sort_menu: SortMenuState::default(),
             search_bar: SearchBarState::default(),
+            tag_picker: TagPickerState::default(),
+            browse: BrowseState::default(),
+            rename: None,
+            last_rename: None,
+            renaming: false,
+            duplicate_search: None,
+            export: None,
+            running_export: None,
+            compare: None,
+            tasks: None,
             settings: SettingsState::default(),
             info_hud_visible: false,
             cached_histogram: None,
@@ -263,17 +357,19 @@ impl AppCore {
             last_titlebar_update: Instant::now(),
             titlebar_dirty: false,
             overview: None,
+            library: None,
             pending_file_op: None,
             last_transfer_dir: None,
+            last_export_dir: None,
         }
     }
 
     pub fn is_toolbar_shown(&self) -> bool {
-        self.config.toolbar_visible && !self.fullscreen
+        self.config.toolbar_visible && !self.fullscreen && self.compare.is_none()
     }
 
     pub fn is_gallery_shown(&self) -> bool {
-        self.overview.is_none() && self.has_gallery_strip()
+        !self.is_image_covered() && self.has_gallery_strip()
     }
 
     /// Whether normal viewing shows the strip, even if the overview covers it right now.
@@ -291,7 +387,9 @@ impl AppCore {
 
     /// Height of whatever sits below the floating search bar.
     pub fn bottom_bar_h_dip(&self) -> f32 {
-        if self.overview.is_some() {
+        if self.compare.is_some() {
+            LABEL_H
+        } else if self.overview.is_some() {
             OVERVIEW_BAR_HEIGHT_DIP
         } else if self.is_gallery_shown() {
             GALLERY_HEIGHT_DIP
@@ -313,7 +411,7 @@ impl AppCore {
     pub fn current_rating_meta(&self) -> ImageRatingMeta {
         self.current_path
             .as_ref()
-            .and_then(|p| self.rating_cache.get(p).copied())
+            .and_then(|p| self.rating_cache.get(p).cloned())
             .unwrap_or_default()
     }
 
@@ -368,17 +466,28 @@ impl AppCore {
     }
 
     pub fn format_current_title(&self) -> String {
+        if let Some(compare) = &self.compare {
+            return format!("Comparing {} images", compare.count());
+        }
         if self.overview.is_some() {
-            let folder = self.folder_index.folder.as_deref().unwrap_or(Path::new(""));
-            let name = folder.file_name().map_or(folder.as_os_str(), |n| n);
-            return format!("{}  —  Folder Overview", name.to_string_lossy());
+            let title = self.library_title().unwrap_or_else(|| {
+                let folder = self.folder_index.folder.as_deref().unwrap_or(Path::new(""));
+                let name = folder.file_name().map_or(folder.as_os_str(), |n| n);
+                format!("{}  —  Folder Overview", name.to_string_lossy())
+            });
+            return match &self.folder_index.duplicates {
+                Some(view) if view.similar => format!("{title}  —  Similar Images"),
+                Some(_) => format!("{title}  —  Identical Files"),
+                None => title,
+            };
         }
         let mut title = format_titlebar(
             &self.config,
             self.current_path.as_deref(),
+            self.current_path.as_deref().and_then(|p| self.folder_index.partner(p)),
             self.folder_index.display_position(),
             self.current_meta.as_ref(),
-            self.current_rating_meta(),
+            &self.current_rating_meta(),
             self.combined_transform(),
             self.camera.zoom,
         );
@@ -389,12 +498,23 @@ impl AppCore {
     }
 
     pub fn toolbar_layout(&self, client_w_dip: f32) -> ToolbarLayout {
+        let mut layout = self.base_toolbar_layout(client_w_dip);
+        for button in layout.buttons.iter_mut().filter(|b| b.icon == ToolbarIcon::Browse) {
+            button.active = self.browse.open || self.is_browse_active();
+        }
+        layout
+    }
+
+    fn base_toolbar_layout(&self, client_w_dip: f32) -> ToolbarLayout {
+        let filter_active =
+            self.filter_menu.open || self.folder_index.filter.options().next().is_some();
         if self.overview.is_some() {
             return compute_overview_toolbar_layout(
                 client_w_dip,
-                self.filter_menu.open || self.folder_index.filter.is_active(),
+                self.library.is_some(),
+                filter_active,
                 self.sort_menu.open,
-                &self.config.hidden_toolbar_items,
+                &self.config.absent_toolbar_items(),
             );
         }
         let zoom_100 = !self.camera.fit_mode && (self.camera.zoom - 1.0).abs() < 0.005;
@@ -410,9 +530,9 @@ impl AppCore {
             self.current_is_raw(),
             self.current_raw_demosaiced(),
             self.config.gallery_visible,
-            self.filter_menu.open || self.folder_index.filter.is_active(),
+            filter_active,
             self.sort_menu.open,
-            &self.config.hidden_toolbar_items,
+            &self.config.absent_toolbar_items(),
         )
     }
 
@@ -425,56 +545,194 @@ impl AppCore {
         )
     }
 
-    pub fn context_menu_flags(&self) -> ContextMenuFlags {
-        let rating_meta = self.current_rating_meta();
-        let has_path = self.current_path.is_some();
-        ContextMenuFlags {
-            has_image: self.current_meta.is_some() || has_path,
-            has_path,
-            can_prev: has_path && self.folder_index.can_step(-1, self.config.gallery_overflow),
-            can_next: has_path && self.folder_index.can_step(1, self.config.gallery_overflow),
-            is_raw: self.current_is_raw(),
-            raw_demosaiced: self.current_raw_demosaiced(),
-            fit_mode: self.camera.fit_mode,
-            fullscreen: self.fullscreen,
-            always_on_top: self.always_on_top,
-            info_hud_visible: self.info_hud_visible,
-            slideshow_active: self.slideshow_active,
-            gallery_visible: self.is_gallery_shown(),
-            toolbar_visible: self.config.toolbar_visible,
-            checkerboard: self.config.checkerboard_transparency,
-            rating: rating_meta.rating,
-            pick_label: rating_meta.pick_label,
-            can_undo_meta: self.can_undo_current_meta(),
+    /// Closes the dropdowns and takes the focus from the search bar.
+    pub fn close_menus(&mut self) {
+        self.filter_menu.open = false;
+        self.filter_menu.hovered_hit = None;
+        self.sort_menu.close();
+        self.search_bar.focused = false;
+        self.search_bar.select_all = false;
+    }
+
+    pub fn filter_menu_layout(&self, client_w_dip: f32, client_h_dip: f32) -> FilterMenuLayout {
+        compute_filter_menu_layout(
+            &self.toolbar_layout(client_w_dip),
+            client_w_dip,
+            client_h_dip,
+            self.is_toolbar_shown(),
+        )
+    }
+
+    pub fn search_bar_key(&mut self, key: &TextKey) -> SearchKeyOutcome {
+        let leave = |bar: &mut SearchBarState| {
+            bar.focused = false;
+            bar.select_all = false;
+        };
+        match key {
+            TextKey::Escape => {
+                self.close_search();
+                SearchKeyOutcome::RebuildFilter
+            }
+            TextKey::Enter => {
+                leave(&mut self.search_bar);
+                match self.folder_index.items.first() {
+                    Some(first)
+                        if self.overview.is_none() && self.folder_index.current_index.is_none() =>
+                    {
+                        SearchKeyOutcome::Open(first.clone())
+                    }
+                    _ => SearchKeyOutcome::Redraw,
+                }
+            }
+            TextKey::Up | TextKey::Down if self.overview.is_some() => {
+                leave(&mut self.search_bar);
+                SearchKeyOutcome::ToResults
+            }
+            TextKey::Up => SearchKeyOutcome::Step(Action::PrevImage),
+            TextKey::Down => SearchKeyOutcome::Step(Action::NextImage),
+            _ => {
+                if !self.search_bar.edit(key) {
+                    return SearchKeyOutcome::Redraw;
+                }
+                self.folder_index.search_query = self.search_bar.query.clone();
+                SearchKeyOutcome::RebuildFilter
+            }
         }
     }
 
-    pub fn hamburger_menu_flags(&self) -> HamburgerMenuFlags {
-        HamburgerMenuFlags {
-            gallery_visible: self.is_gallery_shown(),
-            toolbar_visible: self.config.toolbar_visible,
-            fullscreen: self.fullscreen,
-            always_on_top: self.always_on_top,
-            info_hud_visible: self.info_hud_visible,
-            slideshow_active: self.slideshow_active,
-            overview_open: self.overview.is_some(),
-        }
+    /// Shows all images again. `false` if they were already; the list has to be rebuilt.
+    pub fn clear_filters(&mut self) -> bool {
+        let had_any = self.is_list_narrowed() || self.search_bar.open;
+        self.clear_library_choices();
+        self.folder_index.filter.clear();
+        self.folder_index.duplicates = None;
+        self.duplicate_search = None;
+        self.close_search();
+        had_any
     }
 
-    pub fn overview_menu_flags(&self) -> Option<OverviewMenuFlags> {
-        let ov = self.overview.as_ref()?;
-        let mut picks = self
-            .folder_index
-            .items
-            .iter()
-            .filter(|p| ov.ui.is_selected(p))
-            .map(|p| self.rating_cache.get(p).map_or(PICK_NONE, |m| m.pick_label));
-        let first = picks.next();
-        Some(OverviewMenuFlags {
-            selected: ov.ui.selected_count(),
-            pick_label: first.filter(|f| picks.all(|p| p == *f)),
-            can_undo: !ov.undo.is_empty(),
-        })
+    /// Whether some images are left out, apart from those of other folders.
+    pub fn is_list_narrowed(&self) -> bool {
+        self.folder_index.has_active_filter_or_search() || self.is_browse_active()
+    }
+
+    /// Changes the order. The folder has to be scanned again afterwards, or the library asked.
+    pub fn set_sort_order(&mut self, change: impl FnOnce(&mut AppConfig)) {
+        change(&mut self.config);
+        self.folder_index.follow_config(&self.config);
+        self.save_config();
+    }
+
+    /// Brings the visible list up to date after a setting has changed, or before a grid opens:
+    /// ratings changed in the meantime don't move an image while it is viewed.
+    pub fn resort_shown(&mut self) {
+        let active = self.current_path.clone();
+        self.folder_index.rebuild_filtered_items(&self.rating_cache, active.as_deref());
+    }
+
+    pub fn close_search(&mut self) {
+        self.search_bar.close_and_clear();
+        self.folder_index.search_query.clear();
+    }
+
+    /// The open popups, described for the renderer.
+    pub fn panels(&self, client_w_dip: f32, client_h_dip: f32) -> Vec<Panel> {
+        let mut panels = self.context_panels(client_w_dip, client_h_dip);
+        panels.extend(
+            self.compare_panel(client_w_dip, client_h_dip)
+                .or_else(|| self.sidebar_panel(client_w_dip, client_h_dip)),
+        );
+        if self.filter_menu.open {
+            panels.push(filter_menu_panel(
+                &self.filter_menu_layout(client_w_dip, client_h_dip),
+                &self.folder_index.filter,
+                &self.filter_menu,
+                &self.config,
+                (self.folder_index.items.len(), self.folder_index.total()),
+            ));
+        }
+        if self.sort_menu.open {
+            panels.push(sort_menu_panel(
+                &self.sort_menu_layout(client_w_dip, client_h_dip),
+                &self.sort_menu,
+                &self.config,
+            ));
+        }
+        if self.browse.open {
+            panels.push(self.browse_panel(client_w_dip, client_h_dip));
+        }
+        if self.tag_picker.open {
+            panels.push(self.tag_picker_panel(client_w_dip));
+        }
+        panels.extend(self.rename_panel(client_w_dip));
+        panels.extend(self.export_panel(client_w_dip));
+        if self.settings.open {
+            panels.extend(self.settings_view(client_w_dip, client_h_dip).panels);
+        }
+        panels
+    }
+
+    /// Whether the mouse belongs to a popup or the search bar instead of what is below.
+    pub fn is_over_popup(&self, client_w_dip: f32, client_h_dip: f32, x: f32, y: f32) -> bool {
+        self.filter_menu.open
+            || self.sort_menu.open
+            || self.is_popup_open()
+            || (self.search_bar.open
+                && compute_search_bar_layout(client_w_dip, client_h_dip, self.bottom_bar_h_dip())
+                    .bar_rect
+                    .contains(x, y))
+    }
+
+    /// Updates what the mouse points at in the open popups; `true` to redraw.
+    pub fn hover_popups(&mut self, client_w_dip: f32, client_h_dip: f32, x: f32, y: f32) -> bool {
+        let mut changed = false;
+        if self.sort_menu.open {
+            let hit = hit_test_sort_menu(&self.sort_menu_layout(client_w_dip, client_h_dip), x, y);
+            changed |= std::mem::replace(&mut self.sort_menu.hovered_hit, hit) != hit;
+        }
+        if self.filter_menu.open {
+            let hit =
+                hit_test_filter_menu(&self.filter_menu_layout(client_w_dip, client_h_dip), x, y);
+            changed |= std::mem::replace(&mut self.filter_menu.hovered_hit, hit) != hit;
+        }
+        if self.browse.open {
+            changed |= self.browse_hover(client_w_dip, client_h_dip, x, y);
+        }
+        if self.tag_picker.open {
+            changed |= self.tag_picker_hover(client_w_dip, x, y);
+        }
+        if self.export.is_some() {
+            changed |= self.export_hover(client_w_dip, x, y);
+        }
+        if self.search_bar.open {
+            let bar =
+                compute_search_bar_layout(client_w_dip, client_h_dip, self.bottom_bar_h_dip());
+            let over = bar.close_rect.contains(x, y);
+            changed |= std::mem::replace(&mut self.search_bar.close_hovered, over) != over;
+        }
+        changed
+    }
+
+    /// Handles a click while the filter dropdown is open; `true` if the visible images change.
+    pub fn filter_menu_click(
+        &mut self,
+        client_w_dip: f32,
+        client_h_dip: f32,
+        x: f32,
+        y: f32,
+    ) -> bool {
+        let layout = self.filter_menu_layout(client_w_dip, client_h_dip);
+        match hit_test_filter_menu(&layout, x, y) {
+            Some(FilterMenuHit::Toggle(option)) => self.folder_index.filter.toggle(option),
+            Some(FilterMenuHit::ClearAll) => self.folder_index.filter.clear_options(),
+            None => {
+                if !layout.card_rect.contains(x, y) {
+                    self.close_menus();
+                }
+                return false;
+            }
+        }
+        true
     }
 
     pub fn overview_grid(&self, client_w_dip: f32, client_h_dip: f32) -> OverviewGrid {
@@ -484,13 +742,28 @@ impl AppCore {
             0.0
         };
         OverviewGrid::new(
+            self.library_sidebar_w(client_w_dip),
             client_w_dip,
             client_h_dip,
-            toolbar_h,
+            toolbar_h + CONTEXT_BAR_H,
             self.config.overview_card_size,
             self.folder_index.items.len(),
             self.search_bar.open,
         )
+        .with_sections(&self.folder_index.sections)
+    }
+
+    /// Call after the list of shown images changed.
+    pub fn sync_overview_items(&mut self, client_w_dip: f32, client_h_dip: f32) {
+        let ratings_left =
+            if self.folder_index.wants_ratings() { self.unread_ratings() } else { 0 };
+        let grid = self.overview_grid(client_w_dip, client_h_dip);
+        let index = &self.folder_index;
+        if let Some(ov) = self.overview.as_mut() {
+            ov.ratings_left = ratings_left;
+            ov.ui.sync_items(&index.items, &index.filter, &index.search_query, ratings_left > 0);
+            ov.ui.go_to_awaited(&index.items, index.current_index, &grid);
+        }
     }
 
     pub fn overview_bar(&self, client_w_dip: f32, client_h_dip: f32, selected: usize) -> OverviewBar {
@@ -512,9 +785,11 @@ impl AppCore {
             status: status_text(
                 ov.ui.selected_count(),
                 self.folder_index.items.len(),
-                self.folder_index.all_items.len(),
+                self.folder_index.total(),
                 ov.ratings_left,
             ),
+            empty_text: self.overview_empty_text(),
+            show_names: self.config.grid_filenames(self.library.is_some()),
         })
     }
 
@@ -526,9 +801,30 @@ impl AppCore {
     }
 
     pub fn save_config(&self) {
-        if let Some(path) = AppConfig::default_config_path() {
-            let _ = self.config.save_to_path(&path);
+        // Tests must not touch the settings of the installed app.
+        if cfg!(test) {
+            return;
         }
+        if let Some(path) = AppConfig::default_config_path() {
+            let mut config = self.config.clone();
+            if let Some(latest) = AppConfig::try_load(&path) {
+                config.library_folders = self.library_folders_to_save(latest.library_folders);
+            }
+            let _ = config.save_to_path(&path);
+        }
+    }
+
+    /// Another window may have added folders to the library since this one was opened, so only
+    /// what was changed here is applied to the `saved` ones.
+    fn library_folders_to_save(&self, mut saved: Vec<PathBuf>) -> Vec<PathBuf> {
+        let (ours, before) = (&self.config.library_folders, &self.initial_library_folders);
+        saved.retain(|f| ours.contains(f) || !before.contains(f));
+        for folder in ours.iter().filter(|f| !before.contains(f)) {
+            if !saved.contains(folder) {
+                saved.push(folder.clone());
+            }
+        }
+        saved
     }
 
     /// Saves updated window bounds without clobbering settings edited in another instance.
@@ -556,7 +852,19 @@ impl AppCore {
             latest.window_width = w;
             latest.window_height = h;
             latest.window_maximized = maximized;
+            latest.last_folder = self.folder_to_remember(&latest);
             let _ = latest.save_to_path(&path);
+        }
+    }
+
+    /// The folder to come back to. Not worth recording for anyone who never asked for that.
+    fn folder_to_remember(&self, saved: &AppConfig) -> Option<PathBuf> {
+        if saved.start_view != StartView::Overview {
+            return None;
+        }
+        match &self.current_path {
+            Some(image) => image.parent().map(Path::to_path_buf),
+            None => self.folder_index.folder.clone().or_else(|| saved.last_folder.clone()),
         }
     }
 
@@ -616,12 +924,10 @@ impl AppCore {
         self.raw_demosaic_toggled.clear();
         self.recent_histograms.clear();
         self.ram_cache.clear_folder_history();
-        self.folder_index.filter.clear();
-        self.folder_index.search_query.clear();
-        self.search_bar.close_and_clear();
-        self.filter_menu.open = false;
-        self.filter_menu.hovered_hit = None;
-        self.sort_menu.close();
+        self.clear_filters();
+        self.close_menus();
+        self.close_popups();
+        self.last_rename = None;
         self.gallery_state.scroll_x_dip = 0.0;
         self.gallery_state.hovered_index = None;
         self.last_synced_gallery_index = None;
@@ -665,29 +971,90 @@ impl AppCore {
         }
     }
 
-    pub fn save_rating(&mut self, meta_worker: &MetadataWorker, path: &Path, meta: ImageRatingMeta) {
-        self.rating_cache.insert(path.to_path_buf(), meta);
+    /// Records `prev` -> `next` for `path` and gives a hidden RAW/JPEG partner the same metadata.
+    /// Returns the files that change.
+    fn commit_edit(
+        &mut self,
+        meta_worker: &MetadataWorker,
+        path: &Path,
+        prev: &ImageRatingMeta,
+        next: &ImageRatingMeta,
+    ) -> Vec<PathBuf> {
+        self.last_edit_id += 1;
+        let mut changed = vec![path.to_path_buf()];
+        if let Some((partner, partner_prev)) = self.partner_to_edit(path, prev)
+            && partner_prev != *next
+        {
+            self.commit_file_edit(meta_worker, &partner, &partner_prev, next);
+            changed.push(partner);
+        }
+        self.commit_file_edit(meta_worker, path, prev, next);
+        changed
+    }
+
+    /// Shown at once, undoable, written in the background.
+    fn commit_file_edit(
+        &mut self,
+        meta_worker: &MetadataWorker,
+        path: &Path,
+        prev: &ImageRatingMeta,
+        next: &ImageRatingMeta,
+    ) {
+        let stack = self.undo_stacks.entry(path.to_path_buf()).or_default();
+        if stack.len() >= MAX_UNDO_PER_IMAGE {
+            stack.remove(0);
+        }
+        stack.push(UndoStep { id: self.last_edit_id, edit: MetaEdit::between(next, prev) });
+        self.save_edit(meta_worker, path, MetaEdit::between(prev, next), next.clone());
+    }
+
+    fn save_edit(
+        &mut self,
+        meta_worker: &MetadataWorker,
+        path: &Path,
+        edit: MetaEdit,
+        next: ImageRatingMeta,
+    ) {
+        self.rating_cache.insert(path.to_path_buf(), next);
         if let Some(fname) = path.file_name().map(|n| n.to_string_lossy().into_owned()) {
             record_self_write(&self.recent_self_write, &fname);
         }
         meta_worker.enqueue_write(
             path.to_path_buf(),
-            meta,
+            edit,
             self.config.enable_xmp_sidecars,
             self.config.preserve_mtime_on_rate,
         );
     }
 
+    /// Takes back the last edit of `path`. Returns its metadata before and after that.
+    fn undo_edit(
+        &mut self,
+        meta_worker: &MetadataWorker,
+        path: &Path,
+    ) -> Option<(ImageRatingMeta, ImageRatingMeta)> {
+        let now = self.rating_cache.get(path)?.clone();
+        let edit = self.undo_stacks.get_mut(path)?.pop()?.edit;
+        let back = edit.apply(&now);
+        self.save_edit(meta_worker, path, edit, back.clone());
+        Some((now, back))
+    }
+
+    /// Whether the files must be left alone at the moment. An export only reads them.
+    fn edits_blocked(&self, file_op_busy: bool) -> bool {
+        (file_op_busy && self.running_export.is_none()) || self.pending_file_op.is_some()
+    }
+
     pub fn apply_single_rating_edit(
         &mut self,
         meta_worker: &MetadataWorker,
-        mutate: impl FnOnce(ImageRatingMeta) -> ImageRatingMeta,
+        edit: RatingEdit,
         file_op_busy: bool,
     ) -> SingleRatingOutcome {
-        let Some(path) = self.current_path.clone() else {
+        let Some(path) = self.edited_path() else {
             return SingleRatingOutcome::NoChange;
         };
-        if file_op_busy || self.pending_file_op.is_some() {
+        if self.edits_blocked(file_op_busy) {
             return SingleRatingOutcome::NoChange;
         }
         if !supports_embedded_metadata(&path) && !self.config.enable_xmp_sidecars {
@@ -699,20 +1066,23 @@ impl AppCore {
             return SingleRatingOutcome::Warning(UNREADABLE_RATING);
         };
         self.unreadable_ratings.remove(&path);
-        let next = mutate(prev);
+        let edit = edit.resolve(std::slice::from_ref(&prev));
+        let next = edit.apply(&prev);
         if next == prev {
             return SingleRatingOutcome::NoChange;
         }
-        let stack = self.undo_stacks.entry(path.clone()).or_default();
-        if stack.len() >= MAX_UNDO_PER_IMAGE {
-            stack.remove(0);
+        let changed = self.commit_edit(meta_worker, &path, &prev, &next);
+        if let Some(ov) = self.overview.as_mut() {
+            ov.remember_edit(changed);
         }
-        stack.push(prev);
-        self.save_rating(meta_worker, &path, next);
+        self.remember_tags(&edit);
+        self.refresh_tag_picker();
         SingleRatingOutcome::Applied {
-            next,
-            rebuild_filter: self.folder_index.filter.needs_metadata(),
-            auto_advance: self.config.auto_advance_on_rate,
+            toast: EditToast::new("", &prev, &next),
+            rebuild_filter: self.folder_index.needs_metadata(),
+            auto_advance: self.config.auto_advance_on_rate
+                && self.compare.is_none()
+                && matches!(edit, RatingEdit::Stars(_) | RatingEdit::Flag(_)),
         }
     }
 
@@ -721,38 +1091,33 @@ impl AppCore {
         meta_worker: &MetadataWorker,
         file_op_busy: bool,
     ) -> UndoSingleOutcome {
-        let Some(path) = self.current_path.clone() else {
+        let Some(path) = self.edited_path() else {
             return UndoSingleOutcome::NoChange;
         };
-        if file_op_busy || self.pending_file_op.is_some() {
+        if self.edits_blocked(file_op_busy) {
             return UndoSingleOutcome::NoChange;
         }
-        let Some(prev) = self.undo_stacks.get_mut(&path).and_then(Vec::pop) else {
+        let mut undone = None;
+        for file in self.edited_together(&path) {
+            let result = self.undo_edit(meta_worker, &file);
+            undone = undone.or(result);
+            if let Some(ov) = self.overview.as_mut() {
+                ov.forget_edit(&file);
+            }
+        }
+        let Some((before, after)) = undone else {
             return UndoSingleOutcome::NoChange;
         };
-        self.save_rating(meta_worker, &path, prev);
+        self.refresh_tag_picker();
         UndoSingleOutcome::Undone {
-            prev,
-            rebuild_filter: self.folder_index.filter.needs_metadata(),
+            toast: EditToast::new("Undone: ", &before, &after),
+            rebuild_filter: self.folder_index.needs_metadata(),
         }
-    }
-
-    pub fn format_rating_toast(prefix: &str, meta: ImageRatingMeta) -> String {
-        let stars = match meta.rating {
-            0 => "Unrated".to_string(),
-            n => "★".repeat(usize::from(n)),
-        };
-        let flag = match meta.pick_label {
-            PICK_ACCEPTED => " · Accepted",
-            PICK_REJECTED => " · Rejected",
-            _ => "",
-        };
-        format!("{prefix}{stars}{flag}")
     }
 
     /// Returns the overview selection once metadata filtering (if active) has finished reading.
     pub fn overview_targets_ready(&self) -> Result<Vec<PathBuf>, &'static str> {
-        if self.folder_index.filter.needs_metadata() && self.unread_ratings() > 0 {
+        if self.folder_index.needs_metadata() && self.unread_ratings() > 0 {
             return Err("Still reading ratings, try again in a moment");
         }
         let Some(ov) = self.overview.as_ref() else {
@@ -761,6 +1126,9 @@ impl AppCore {
         let paths = ov.ui.selected_paths(&self.folder_index.items);
         if paths.is_empty() {
             return Err("No images selected");
+        }
+        if self.is_library_choice_unsafe(&paths) {
+            return Err("Still checking these files for changes, try again in a moment");
         }
         Ok(paths)
     }
@@ -793,7 +1161,7 @@ impl AppCore {
         edit: RatingEdit,
         file_op_busy: bool,
     ) -> OverviewRatingOutcome {
-        if file_op_busy || self.pending_file_op.is_some() {
+        if self.edits_blocked(file_op_busy) {
             return OverviewRatingOutcome::NoChange;
         }
         let mut paths = match self.overview_targets_ready() {
@@ -811,6 +1179,8 @@ impl AppCore {
         }
         let unread = paths
             .iter()
+            .flat_map(|p| [Some(p.as_path()), self.folder_index.partner(p)])
+            .flatten()
             .filter(|p| !self.rating_cache.contains_key(*p))
             .count();
         if unread > MAX_BLOCKING_RATING_READS {
@@ -831,26 +1201,19 @@ impl AppCore {
         }
         let edit = edit.resolve(&before);
         let mut changed = Vec::new();
-        for (path, &prev) in paths.iter().zip(&before) {
+        for (path, prev) in paths.iter().zip(&before) {
             let next = edit.apply(prev);
-            if next == prev {
+            if next == *prev {
                 continue;
             }
-            let stack = self.undo_stacks.entry(path.clone()).or_default();
-            if stack.len() >= MAX_UNDO_PER_IMAGE {
-                stack.remove(0);
-            }
-            stack.push(prev);
-            self.save_rating(meta_worker, path, next);
-            changed.push(path.clone());
+            changed.extend(self.commit_edit(meta_worker, path, prev, &next));
         }
+        self.remember_tags(&edit);
+        self.refresh_tag_picker();
         if !changed.is_empty()
             && let Some(ov) = self.overview.as_mut()
         {
-            if ov.undo.len() >= MAX_UNDO_PER_IMAGE {
-                ov.undo.remove(0);
-            }
-            ov.undo.push(changed);
+            ov.remember_edit(changed);
         }
         let mut message = edit.describe(paths.len());
         if paths.len() < selected {
@@ -861,7 +1224,7 @@ impl AppCore {
         }
         OverviewRatingOutcome::Applied {
             message,
-            rebuild_filter: self.folder_index.filter.needs_metadata(),
+            rebuild_filter: self.folder_index.wants_ratings(),
         }
     }
 
@@ -870,7 +1233,7 @@ impl AppCore {
         meta_worker: &MetadataWorker,
         file_op_busy: bool,
     ) -> OverviewUndoOutcome {
-        if file_op_busy || self.pending_file_op.is_some() {
+        if self.edits_blocked(file_op_busy) {
             return OverviewUndoOutcome::NoChange;
         }
         let Some(paths) = self.overview.as_mut().and_then(|ov| ov.undo.pop()) else {
@@ -878,14 +1241,15 @@ impl AppCore {
         };
         let mut count = 0;
         for path in &paths {
-            if let Some(prev) = self.undo_stacks.get_mut(path).and_then(Vec::pop) {
-                self.save_rating(meta_worker, path, prev);
+            let is_hidden = self.folder_index.pairs.values().any(|hidden| hidden == path);
+            if self.undo_edit(meta_worker, path).is_some() && !is_hidden {
                 count += 1;
             }
         }
+        self.refresh_tag_picker();
         OverviewUndoOutcome::Undone {
             message: format!("Undone for {count} image{}", if count == 1 { "" } else { "s" }),
-            rebuild_filter: self.folder_index.filter.needs_metadata(),
+            rebuild_filter: self.folder_index.wants_ratings(),
         }
     }
 
@@ -900,19 +1264,27 @@ impl AppCore {
             MetadataEvent::Read { path, meta } => {
                 self.unreadable_ratings.remove(&path);
                 let inserted = !self.rating_cache.contains_key(&path);
+                let shown = meta != ImageRatingMeta::default();
                 self.rating_cache.entry(path.clone()).or_insert(meta);
+                if (self.tag_picker.open || self.browse.open)
+                    && meta_worker.pending_read_count() % 64 == 0
+                {
+                    self.refresh_tag_picker();
+                    self.refresh_browse();
+                    fx.redraw = true;
+                }
                 if let Some(ov) = self.overview.as_mut()
                     && inserted
                 {
                     if !std::mem::replace(&mut ov.rebuild_due, true) {
                         fx.schedule_overview_rebuild = true;
                     }
-                } else if self.folder_index.filter.needs_metadata() && inserted {
+                } else if self.folder_index.wants_ratings() && inserted {
                     fx.schedule_strip_rebuild = true;
                 }
                 if inserted
-                    && (meta.rating > 0 || meta.pick_label != 0)
-                    && (self.is_gallery_shown() || self.info_hud_visible)
+                    && shown
+                    && (self.is_gallery_shown() || self.info_hud_visible || self.compare.is_some())
                 {
                     fx.redraw = true;
                 }
@@ -929,7 +1301,7 @@ impl AppCore {
                         if !std::mem::replace(&mut ov.rebuild_due, true) {
                             fx.schedule_overview_rebuild = true;
                         }
-                    } else if self.folder_index.filter.needs_metadata() {
+                    } else if self.folder_index.wants_ratings() {
                         fx.schedule_strip_rebuild = true;
                     }
                 }
@@ -939,11 +1311,14 @@ impl AppCore {
                     outcome,
                     Ok(WriteOutcome::WrittenEmbedded | WriteOutcome::WrittenSidecar(_))
                 );
+                if saved {
+                    self.library_file_written(&path);
+                }
                 if !saved && !meta_worker.has_pending_write_for(&path) {
                     self.rating_cache.remove(&path);
                     self.undo_stacks.remove(&path);
                     meta_worker.request_read(path.clone());
-                    if self.folder_index.filter.needs_metadata() {
+                    if self.folder_index.needs_metadata() {
                         fx.rebuild_filter_now = true;
                     }
                     fx.redraw = true;
@@ -997,7 +1372,7 @@ impl AppCore {
         }
         let mut current_changed = false;
         let mut meta_to_reread: Vec<PathBuf> = Vec::new();
-        let want_bg_meta = self.overview.is_some() || self.folder_index.filter.needs_metadata();
+        let want_bg_meta = self.overview.is_some() || self.folder_index.wants_ratings();
 
         for path in changed {
             let is_xmp = path
@@ -1061,6 +1436,7 @@ impl AppCore {
     /// Removes moved/deleted paths from all in-memory caches and returns the next path to show
     /// if the currently viewed image was among them.
     pub fn apply_file_op_removals(&mut self, removed: &HashSet<PathBuf>) -> (bool, Option<PathBuf>) {
+        self.last_rename = None;
         for path in removed {
             self.ram_cache.remove_path(path);
             self.rating_cache.remove(path);
@@ -1124,196 +1500,53 @@ impl AppCore {
         msg
     }
 
-    /// Applies any platform-independent `SettingsHit` and reports which side effects the host
-    /// window needs to run. Platform-specific hits (dialogs, default-app registration) are
-    /// returned in `SettingsOutcome::platform_hit`.
-    pub fn apply_settings_hit(&mut self, hit: SettingsHit, y_dip: f32) -> SettingsOutcome {
-        let mut out = SettingsOutcome::default();
-        if !matches!(hit, SettingsHit::CaptureKeybind(_)) {
-            self.settings.capturing_action = None;
-        }
-        match hit {
-            SettingsHit::BackdropClose | SettingsHit::CloseButton => {
-                self.settings.open = false;
-                self.settings.capturing_action = None;
-                self.settings.titlebar_drag = None;
-            }
-            SettingsHit::Tab(tab) => {
-                self.settings.tab = tab;
-                self.settings.scroll_y_dip = 0.0;
-            }
-            SettingsHit::ToggleSingleInstance => {
-                self.config.single_instance = !self.config.single_instance;
-                self.save_config();
-                out.sync_single_instance = true;
-            }
-            SettingsHit::ToggleGallery => {
-                self.config.gallery_visible = !self.config.gallery_visible;
-                self.save_config();
-                out.refit = true;
-                out.sync_gallery = true;
-                out.update_title = true;
-            }
-            SettingsHit::ToggleGalleryOverflow => {
-                self.config.gallery_overflow = !self.config.gallery_overflow;
-                self.save_config();
-                out.reschedule_prefetch = true;
-            }
-            SettingsHit::ToggleToolbar => {
-                self.config.toolbar_visible = !self.config.toolbar_visible;
-                self.save_config();
-                out.refit = true;
-                out.relayout_overview = true;
-                out.update_title = true;
-            }
-            SettingsHit::ToggleCheckerboard => {
-                self.config.checkerboard_transparency = !self.config.checkerboard_transparency;
-                self.save_config();
-            }
-            SettingsHit::ToggleAcceptedBorder => {
-                self.config.gallery_accepted_border = !self.config.gallery_accepted_border;
-                self.save_config();
-            }
-            SettingsHit::ToggleRejectedDim => {
-                self.config.gallery_rejected_dim = !self.config.gallery_rejected_dim;
-                self.save_config();
-            }
-            SettingsHit::ToggleFlagDots => {
-                self.config.gallery_flag_dots = !self.config.gallery_flag_dots;
-                self.save_config();
-            }
-            SettingsHit::ToggleStarBadges => {
-                self.config.gallery_star_badges = !self.config.gallery_star_badges;
-                self.save_config();
-            }
-            SettingsHit::ToggleGalleryFilenames => {
-                self.config.gallery_filenames = !self.config.gallery_filenames;
-                self.save_config();
-            }
-            SettingsHit::ToggleGalleryThumbnailFill => {
-                self.config.gallery_thumbnail_fill = !self.config.gallery_thumbnail_fill;
-                self.save_config();
-            }
-            SettingsHit::ToggleShowToasts => {
-                self.config.show_toasts = !self.config.show_toasts;
-                if !self.config.show_toasts {
-                    self.toast = None;
-                }
-                self.save_config();
-            }
-            SettingsHit::SetCanvasBackground(bg) => {
-                self.config.canvas_background = bg;
-                self.save_config();
-            }
-            SettingsHit::SetAccentColor(acc) => {
-                self.config.accent_color = acc;
-                self.save_config();
-            }
-            SettingsHit::ToggleToolbarItem(item) => {
-                self.config.toggle_toolbar_item(item);
-                self.save_config();
-            }
-            SettingsHit::ResetToolbarItems => {
-                if !self.config.hidden_toolbar_items.is_empty() {
-                    self.config.hidden_toolbar_items.clear();
-                    self.save_config();
-                    out.toast = Some("Restored all toolbar buttons");
-                }
-            }
-            SettingsHit::ToggleSidecars => {
-                self.config.enable_xmp_sidecars = !self.config.enable_xmp_sidecars;
-                self.save_config();
-            }
-            SettingsHit::TogglePreserveMtime => {
-                self.config.preserve_mtime_on_rate = !self.config.preserve_mtime_on_rate;
-                self.save_config();
-            }
-            SettingsHit::ToggleAutoAdvance => {
-                self.config.auto_advance_on_rate = !self.config.auto_advance_on_rate;
-                self.save_config();
-            }
-            SettingsHit::SetDoubleClick(action) => {
-                self.config.double_click_action = action;
-                self.save_config();
-            }
-            SettingsHit::SetWheelBehavior(mode) => {
-                self.config.wheel_behavior = mode;
-                self.save_config();
-            }
-            SettingsHit::ToggleTrackpadPan => {
-                self.config.trackpad_pan = !self.config.trackpad_pan;
-                self.save_config();
-            }
-            SettingsHit::SetTrackpadZoomModifier(modifier) => {
-                self.config.trackpad_zoom_modifier = modifier;
-                self.save_config();
-            }
-            SettingsHit::SetSlideshowInterval(ms) => {
-                self.config.slideshow_interval_ms = ms;
-                self.save_config();
-                out.update_slideshow_timer = true;
-            }
-            SettingsHit::SetFileManager(pref) => {
-                self.config.file_manager = pref;
-                self.save_config();
-            }
-            SettingsHit::TitlebarRow { field, index } => {
-                self.settings.titlebar_drag = Some(TitlebarDragState {
-                    field,
-                    from_index: index,
-                    start_y_dip: y_dip,
-                    current_y_dip: y_dip,
-                    insert_index: index,
-                    active: false,
-                });
-                out.capture_mouse = true;
-            }
-            SettingsHit::SetSeparator(sep) => {
-                self.config.titlebar_separator = sep.to_string();
-                self.save_config();
-                out.update_title = true;
-            }
-            SettingsHit::CaptureKeybind(action) => {
-                self.settings.capturing_action = if self.settings.capturing_action == Some(action) {
-                    None
-                } else {
-                    Some(action)
-                };
-            }
-            SettingsHit::ResetKeybinds => {
-                self.config.reset_keybinds();
-                self.save_config();
-                out.toast = Some("Keybinds reset to defaults");
-            }
-            SettingsHit::ResetAllSettings => {
-                self.config = AppConfig::default();
-                self.save_config();
-                out.sync_single_instance = true;
-                out.update_slideshow_timer = true;
-                out.refit = true;
-                out.sync_gallery = true;
-                out.relayout_overview = true;
-                out.update_title = true;
-                out.toast = Some("All settings reset to defaults");
-            }
-            platform @ (SettingsHit::PickRustyFilesPath
-            | SettingsHit::RegisterDefaultApp
-            | SettingsHit::UnregisterDefaultApp
-            | SettingsHit::ExportConfig
-            | SettingsHit::ImportConfig) => {
-                out.platform_hit = Some(platform);
-            }
-        }
-        out
+    /// Where the dialog that asks for the destination of `op` starts.
+    pub fn destination_to_offer(&self, op: &FileOp) -> Option<PathBuf> {
+        let last = match op.kind {
+            FileOpKind::Export(_) => &self.last_export_dir,
+            _ => &self.last_transfer_dir,
+        };
+        last.clone().or_else(|| self.folder_index.folder.clone())
     }
 
-    pub fn same_transfer_folder(paths: &[PathBuf], dest: &Path) -> bool {
-        paths.first().is_some_and(|p| {
-            p.parent().is_some_and(|dir| {
-                dir == dest
-                    || matches!((dir.canonicalize(), dest.canonicalize()), (Ok(a), Ok(b)) if a == b)
+    /// `op` with the destination the user has chosen for it.
+    pub fn with_destination(&mut self, op: FileOp, dest: PathBuf) -> Result<FileOp, &'static str> {
+        let (kind, paths) = match op.kind {
+            FileOpKind::Export(job) => {
+                self.last_export_dir = Some(dest.clone());
+                return Ok(FileOp { kind: FileOpKind::Export(job.with_folder(dest)), ..op });
+            }
+            FileOpKind::Move(_) => {
+                (FileOpKind::Move(dest.clone()), Self::outside_folder(op.paths, &dest))
+            }
+            _ => (FileOpKind::Copy(dest.clone()), op.paths),
+        };
+        if paths.is_empty() {
+            return Err("The images already are in that folder");
+        }
+        self.last_transfer_dir = Some(dest);
+        Ok(self.file_op(kind, paths))
+    }
+
+    /// Call when `op` begins to run.
+    pub fn file_op_started(&mut self, op: &FileOp) {
+        self.renaming = matches!(op.kind, FileOpKind::Rename(_));
+        if let FileOpKind::Export(job) = &op.kind {
+            self.running_export = Some(Arc::clone(job));
+        }
+    }
+
+    /// Images that moving to `dest` would really move. The library may show some that are there.
+    fn outside_folder(mut paths: Vec<PathBuf>, dest: &Path) -> Vec<PathBuf> {
+        let real_dest = dest.canonicalize().ok();
+        let mut is_dest: HashMap<PathBuf, bool> = HashMap::new();
+        paths.retain(|p| {
+            let Some(dir) = p.parent() else { return true };
+            !*is_dest.entry(dir.to_path_buf()).or_insert_with(|| {
+                dir == dest || (real_dest.is_some() && dir.canonicalize().ok() == real_dest)
             })
-        })
+        });
+        paths
     }
 }
 
@@ -1338,6 +1571,36 @@ mod tests {
         assert!(msg.contains("swapped"));
         assert_eq!(core.config.keybinds.get(&Action::ZoomFit), Some(&KeyChord::new("Z")));
         assert_eq!(core.config.keybinds.get(&Action::Zoom100), Some(&KeyChord::new("F")));
+    }
+
+    #[test]
+    fn library_folders_added_in_another_window_are_kept() {
+        let folders = |names: &[&str]| names.iter().map(PathBuf::from).collect::<Vec<_>>();
+        let config = AppConfig { library_folders: folders(&["a", "b"]), ..Default::default() };
+        let mut core = AppCore::new(config, RecentSelfWrite::default(), None, false);
+        // Any other setting was changed here.
+        assert_eq!(core.library_folders_to_save(folders(&["a", "b", "new"])), folders(&["a", "b", "new"]));
+        assert_eq!(core.library_folders_to_save(folders(&["b"])), folders(&["b"]));
+        core.config.library_folders = folders(&["b", "mine"]);
+        assert_eq!(core.library_folders_to_save(folders(&["a", "b", "new"])), folders(&["b", "new", "mine"]));
+        assert_eq!(core.library_folders_to_save(folders(&["b", "mine"])), folders(&["b", "mine"]));
+    }
+
+    #[test]
+    fn last_folder_is_only_recorded_for_those_who_start_there() {
+        let mut core = AppCore::new(AppConfig::default(), RecentSelfWrite::default(), None, false);
+        let mut saved = AppConfig { last_folder: Some("old".into()), ..Default::default() };
+        core.current_path = Some(Path::new("photos").join("a.jpg"));
+        for view in [StartView::Image, StartView::Library] {
+            saved.start_view = view;
+            assert_eq!(core.folder_to_remember(&saved), None);
+        }
+        saved.start_view = StartView::Overview;
+        assert_eq!(core.folder_to_remember(&saved), Some("photos".into()));
+        core.current_path = None;
+        assert_eq!(core.folder_to_remember(&saved), Some("old".into()), "nothing was opened");
+        core.folder_index.folder = Some("empty".into());
+        assert_eq!(core.folder_to_remember(&saved), Some("empty".into()));
     }
 
     #[test]

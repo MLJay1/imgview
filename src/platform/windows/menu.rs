@@ -1,9 +1,5 @@
-use crate::core::config::AppConfig;
 use crate::core::decode::{RAW_EXTENSIONS, STANDARD_EXTENSIONS};
-pub use crate::core::ui::{
-    build_canvas_menu_entries, build_hamburger_menu_entries, build_overview_menu_entries,
-    ContextMenuFlags, HamburgerMenuFlags, MenuCommand, MenuEntry, OverviewMenuFlags,
-};
+use crate::core::menu::{MenuCommand, MenuEntry};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HWND};
@@ -30,7 +26,7 @@ const CF_UNICODETEXT_ID: u32 = 13;
 
 /// Displays a native Win32 popup menu built from platform-agnostic `MenuEntry` items.
 /// Must be invoked OUTSIDE any `RefCell<WindowState>` borrow.
-fn show_win32_popup_menu(
+pub fn show_popup_menu(
     hwnd: HWND,
     screen_x: i32,
     screen_y: i32,
@@ -62,8 +58,10 @@ fn show_win32_popup_menu(
                     if !*enabled {
                         fl |= MF_GRAYED;
                     }
+                    // A single one would underline the next letter instead.
+                    let label = label.replace('&', "&&");
                     let text = if shortcut.is_empty() {
-                        label.clone()
+                        label
                     } else {
                         format!("{label}\t{shortcut}")
                     };
@@ -90,54 +88,6 @@ fn show_win32_popup_menu(
         let _ = DestroyMenu(hmenu);
         (cmd.0 as usize).checked_sub(1).and_then(|idx| commands.get(idx).copied())
     }
-}
-
-pub fn show_canvas_context_menu(
-    hwnd: HWND,
-    screen_x: i32,
-    screen_y: i32,
-    config: &AppConfig,
-    flags: &ContextMenuFlags,
-) -> Option<MenuCommand> {
-    show_win32_popup_menu(
-        hwnd,
-        screen_x,
-        screen_y,
-        false,
-        &build_canvas_menu_entries(config, flags),
-    )
-}
-
-pub fn show_overview_context_menu(
-    hwnd: HWND,
-    screen_x: i32,
-    screen_y: i32,
-    config: &AppConfig,
-    flags: &OverviewMenuFlags,
-) -> Option<MenuCommand> {
-    show_win32_popup_menu(
-        hwnd,
-        screen_x,
-        screen_y,
-        false,
-        &build_overview_menu_entries(config, flags),
-    )
-}
-
-pub fn show_hamburger_menu(
-    hwnd: HWND,
-    screen_x: i32,
-    screen_y: i32,
-    config: &AppConfig,
-    flags: &HamburgerMenuFlags,
-) -> Option<MenuCommand> {
-    show_win32_popup_menu(
-        hwnd,
-        screen_x,
-        screen_y,
-        true,
-        &build_hamburger_menu_entries(config, flags),
-    )
 }
 
 pub fn copy_path_to_clipboard(hwnd: HWND, path: &Path) -> bool {

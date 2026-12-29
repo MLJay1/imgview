@@ -1,3 +1,6 @@
+use crate::core::export::ExportOptions;
+use crate::core::menu::{MenuItem, HIDDEN_BY_DEFAULT};
+use crate::core::theme::{CustomColor, InterfaceTheme};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
@@ -69,15 +72,17 @@ pub enum ToolbarItem {
     Checkerboard,
     RawDemosaic,
     Gallery,
+    Browse,
     Filter,
     Sort,
     Overview,
+    Library,
     Reveal,
     OpenFile,
 }
 
 impl ToolbarItem {
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 18] = [
         Self::Prev,
         Self::Next,
         Self::RotateCcw,
@@ -89,9 +94,11 @@ impl ToolbarItem {
         Self::Checkerboard,
         Self::RawDemosaic,
         Self::Gallery,
+        Self::Browse,
         Self::Filter,
         Self::Sort,
         Self::Overview,
+        Self::Library,
         Self::Reveal,
         Self::OpenFile,
     ];
@@ -109,9 +116,11 @@ impl ToolbarItem {
             Self::Checkerboard => "Checkerboard",
             Self::RawDemosaic => "RAW Demosaic",
             Self::Gallery => "Gallery Strip",
+            Self::Browse => "Browse Tags, Dates and Cameras",
             Self::Filter => "Filter Gallery",
             Self::Sort => "Sort Gallery",
             Self::Overview => "Folder Overview",
+            Self::Library => "Library",
             Self::Reveal => "Reveal in File Manager",
             Self::OpenFile => "Open File",
         }
@@ -148,6 +157,7 @@ pub enum Action {
     ToggleToolbar,
     ToggleSearch,
     ToggleFilterMenu,
+    ToggleBrowse,
     ClearFilters,
     ToggleCheckerboard,
     ToggleFullscreen,
@@ -170,7 +180,21 @@ pub enum Action {
     ToggleSortMenu,
     ReverseSort,
     ToggleOverview,
+    ToggleLibrary,
     MoveToFolder,
+    EditTags,
+    LabelRed,
+    LabelYellow,
+    LabelGreen,
+    LabelBlue,
+    LabelPurple,
+    TogglePairs,
+    RenameFiles,
+    FindIdentical,
+    FindSimilar,
+    SelectExtraCopies,
+    Compare,
+    Export,
 }
 
 impl Action {
@@ -203,6 +227,7 @@ impl Action {
             Self::ToggleToolbar => "Show / Hide Top Toolbar",
             Self::ToggleSearch => "Search Files in Folder",
             Self::ToggleFilterMenu => "Toggle Filter Dropdown",
+            Self::ToggleBrowse => "Browse Tags, Dates and Cameras",
             Self::ClearFilters => "Clear All Filters",
             Self::ToggleCheckerboard => "Toggle Transparency Checkerboard",
             Self::ToggleFullscreen => "Toggle Fullscreen",
@@ -222,7 +247,46 @@ impl Action {
             Self::ToggleSortMenu => "Toggle Sort Dropdown",
             Self::ReverseSort => "Reverse Sort Order",
             Self::ToggleOverview => "Toggle Folder Overview",
+            Self::ToggleLibrary => "Toggle Library",
             Self::MoveToFolder => "Move to Folder",
+            Self::EditTags => "Edit Tags",
+            Self::LabelRed => "Label Red",
+            Self::LabelYellow => "Label Yellow",
+            Self::LabelGreen => "Label Green",
+            Self::LabelBlue => "Label Blue",
+            Self::LabelPurple => "Label Purple",
+            Self::TogglePairs => "Combine RAW+JPEG Pairs",
+            Self::RenameFiles => "Rename Files",
+            Self::FindIdentical => "Find Identical Files",
+            Self::Compare => "Compare Side by Side",
+            Self::Export => "Export Images",
+            Self::FindSimilar => "Find Similar Images",
+            Self::SelectExtraCopies => "Select Extra Copies",
+        }
+    }
+}
+
+impl Action {
+    /// Sections of the shortcut settings.
+    pub const GROUPS: [&'static str; 5] =
+        ["Browsing", "Image", "Rating and tags", "Files", "Views and window"];
+
+    pub fn group(self) -> &'static str {
+        use Action::*;
+        match self {
+            NextImage | PrevImage | FirstImage | LastImage | StepBackBatch | StepForwardBatch
+            | ToggleSearch | ToggleBrowse | ToggleFilterMenu | ClearFilters | ToggleSortMenu | ReverseSort
+            | TogglePairs | FindIdentical | FindSimilar | SelectExtraCopies => Self::GROUPS[0],
+            ZoomFit | Zoom100 | ZoomIn | ZoomOut | RotateCcw | RotateCw | FlipHorizontal
+            | FlipVertical | ToggleRawDemosaic | ToggleCheckerboard | ToggleInfoHud
+            | ToggleSlideshow | TogglePlayPause => Self::GROUPS[1],
+            Rate1 | Rate2 | Rate3 | Rate4 | Rate5 | ClearRating | ToggleAccept | ToggleReject
+            | EditTags | LabelRed | LabelYellow | LabelGreen | LabelBlue | LabelPurple
+            | UndoMetadata => Self::GROUPS[2],
+            CopyImage | CopyPath | DeleteToRecycleBin | FileProperties | RevealInExplorer
+            | OpenFile | MoveToFolder | RenameFiles | Export => Self::GROUPS[3],
+            ToggleGallery | ToggleToolbar | ToggleOverview | ToggleLibrary | Compare
+            | ToggleFullscreen | ToggleAlwaysOnTop | OpenSettings | CloseWindow => Self::GROUPS[4],
         }
     }
 }
@@ -328,18 +392,23 @@ impl TrackpadZoomModifier {
 pub enum SortKey {
     #[default]
     Name,
+    DateTaken,
     DateModified,
     Size,
+    Rating,
 }
 
 impl SortKey {
-    pub const ALL: [Self; 3] = [Self::Name, Self::DateModified, Self::Size];
+    pub const ALL: [Self; 5] =
+        [Self::Name, Self::DateTaken, Self::DateModified, Self::Size, Self::Rating];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Name => "Name",
+            Self::DateTaken => "Date taken",
             Self::DateModified => "Date modified",
             Self::Size => "Size",
+            Self::Rating => "Rating",
         }
     }
 
@@ -347,10 +416,12 @@ impl SortKey {
         match (self, descending) {
             (Self::Name, false) => "A–Z",
             (Self::Name, true) => "Z–A",
-            (Self::DateModified, false) => "Oldest first",
-            (Self::DateModified, true) => "Newest first",
+            (Self::DateTaken | Self::DateModified, false) => "Oldest first",
+            (Self::DateTaken | Self::DateModified, true) => "Newest first",
             (Self::Size, false) => "Smallest first",
             (Self::Size, true) => "Largest first",
+            (Self::Rating, false) => "Lowest first",
+            (Self::Rating, true) => "Highest first",
         }
     }
 }
@@ -367,12 +438,53 @@ impl SortOrder {
         match (self.key, self.descending) {
             (SortKey::Name, false) => "Name (A–Z)",
             (SortKey::Name, true) => "Name (Z–A)",
+            (SortKey::DateTaken, false) => "Date taken (oldest first)",
+            (SortKey::DateTaken, true) => "Date taken (newest first)",
             (SortKey::DateModified, false) => "Date modified (oldest first)",
             (SortKey::DateModified, true) => "Date modified (newest first)",
             (SortKey::Size, false) => "Size (smallest first)",
             (SortKey::Size, true) => "Size (largest first)",
+            (SortKey::Rating, false) => "Rating (lowest first)",
+            (SortKey::Rating, true) => "Rating (highest first)",
         }
     }
+}
+
+/// Headings in the grids while they are sorted by date.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum DateHeadings {
+    Off,
+    #[default]
+    Day,
+    Month,
+}
+
+/// Which of the two grids are offered. The shortcut of the other one opens the one that is left.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum GridViews {
+    #[default]
+    Both,
+    OverviewOnly,
+    LibraryOnly,
+}
+
+impl GridViews {
+    pub fn has_overview(self) -> bool {
+        self != Self::LibraryOnly
+    }
+
+    pub fn has_library(self) -> bool {
+        self != Self::OverviewOnly
+    }
+}
+
+/// What the window shows first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum StartView {
+    #[default]
+    Image,
+    Overview,
+    Library,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -382,22 +494,53 @@ pub enum CanvasBackground {
     Dark,
     NeutralGray,
     MidGray,
+    LightGray,
+    White,
+    Paper,
+    Slate,
+    Midnight,
+    Forest,
+    Burgundy,
+    Aubergine,
+    Espresso,
+    /// `AppConfig::custom_background`.
+    Custom,
 }
 
 impl CanvasBackground {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 14] = [
         Self::PureBlack,
         Self::Dark,
         Self::NeutralGray,
         Self::MidGray,
+        Self::LightGray,
+        Self::White,
+        Self::Paper,
+        Self::Slate,
+        Self::Midnight,
+        Self::Forest,
+        Self::Burgundy,
+        Self::Aubergine,
+        Self::Espresso,
+        Self::Custom,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::PureBlack => "Pure Black",
+            Self::PureBlack => "Black",
             Self::Dark => "Dark",
-            Self::NeutralGray => "Neutral Gray",
-            Self::MidGray => "Mid Gray",
+            Self::NeutralGray => "Dark gray",
+            Self::MidGray => "Mid gray",
+            Self::LightGray => "Light gray",
+            Self::White => "White",
+            Self::Paper => "Paper",
+            Self::Slate => "Slate",
+            Self::Midnight => "Midnight",
+            Self::Forest => "Forest",
+            Self::Burgundy => "Burgundy",
+            Self::Aubergine => "Aubergine",
+            Self::Espresso => "Espresso",
+            Self::Custom => "Custom",
         }
     }
 
@@ -407,6 +550,16 @@ impl CanvasBackground {
             Self::Dark => [0.118, 0.120, 0.135, 1.0],
             Self::NeutralGray => [0.22, 0.22, 0.23, 1.0],
             Self::MidGray => [0.46, 0.46, 0.46, 1.0],
+            Self::LightGray => [0.80, 0.80, 0.81, 1.0],
+            Self::White => [1.0, 1.0, 1.0, 1.0],
+            Self::Paper => [0.955, 0.935, 0.89, 1.0],
+            Self::Slate => [0.165, 0.195, 0.235, 1.0],
+            Self::Midnight => [0.055, 0.078, 0.150, 1.0],
+            Self::Forest => [0.055, 0.120, 0.090, 1.0],
+            Self::Burgundy => [0.160, 0.060, 0.080, 1.0],
+            Self::Aubergine => [0.120, 0.075, 0.160, 1.0],
+            Self::Espresso => [0.135, 0.105, 0.085, 1.0],
+            Self::Custom => [0.0, 0.0, 0.0, 1.0],
         }
     }
 }
@@ -419,16 +572,32 @@ pub enum AccentColor {
     Amber,
     Violet,
     Rose,
+    Teal,
+    Orange,
+    Red,
+    Silver,
+    /// `AppConfig::custom_accent`.
+    Custom,
 }
 
 impl AccentColor {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 10] = [
         Self::Blue,
+        Self::Teal,
         Self::Emerald,
         Self::Amber,
-        Self::Violet,
+        Self::Orange,
+        Self::Red,
         Self::Rose,
+        Self::Violet,
+        Self::Silver,
+        Self::Custom,
     ];
+
+    /// Background of selected things for an accent colour, for dark themes.
+    pub fn fill_for(border: [f32; 4]) -> [f32; 4] {
+        [border[0] * 0.48, border[1] * 0.48, border[2] * 0.48, 0.85]
+    }
 
     pub fn label(self) -> &'static str {
         match self {
@@ -437,6 +606,11 @@ impl AccentColor {
             Self::Amber => "Amber",
             Self::Violet => "Violet",
             Self::Rose => "Rose",
+            Self::Teal => "Teal",
+            Self::Orange => "Orange",
+            Self::Red => "Red",
+            Self::Silver => "Silver",
+            Self::Custom => "Custom",
         }
     }
 
@@ -447,6 +621,7 @@ impl AccentColor {
             Self::Amber => [0.46, 0.32, 0.10, 0.85],
             Self::Violet => [0.30, 0.20, 0.50, 0.85],
             Self::Rose => [0.48, 0.16, 0.26, 0.85],
+            other => Self::fill_for(other.border_rgba()),
         }
     }
 
@@ -457,6 +632,11 @@ impl AccentColor {
             Self::Amber => [0.92, 0.66, 0.20, 1.0],
             Self::Violet => [0.62, 0.44, 0.94, 1.0],
             Self::Rose => [0.92, 0.34, 0.48, 1.0],
+            Self::Teal => [0.16, 0.72, 0.74, 1.0],
+            Self::Orange => [0.95, 0.50, 0.20, 1.0],
+            Self::Red => [0.90, 0.26, 0.24, 1.0],
+            Self::Silver => [0.66, 0.69, 0.74, 1.0],
+            Self::Custom => [0.5, 0.5, 0.5, 1.0],
         }
     }
 }
@@ -485,22 +665,35 @@ pub fn default_rustyfiles_path() -> String {
 #[serde(default)]
 pub struct AppConfig {
     pub single_instance: bool,
+    pub grid_views: GridViews,
+    pub start_view: StartView,
+    /// Use `start_view` even if imgview was started to show an image.
+    pub start_view_for_images: bool,
+    /// Folder viewed last. Only kept for starting with the folder overview.
+    pub last_folder: Option<PathBuf>,
     pub gallery_visible: bool,
     pub gallery_overflow: bool,
     pub toolbar_visible: bool,
     pub hidden_toolbar_items: Vec<ToolbarItem>,
+    pub hidden_menu_items: Vec<MenuItem>,
     pub checkerboard_transparency: bool,
     pub gallery_accepted_border: bool,
     pub gallery_rejected_dim: bool,
     pub gallery_flag_dots: bool,
     pub gallery_star_badges: bool,
     pub gallery_filenames: bool,
+    /// Like in the strip until the user chooses.
+    pub overview_filenames: Option<bool>,
+    pub library_filenames: Option<bool>,
     pub gallery_thumbnail_fill: bool,
     /// Card size step of the folder overview (index into `OVERVIEW_CARD_WIDTHS`).
     pub overview_card_size: u8,
     pub show_toasts: bool,
+    pub interface_theme: InterfaceTheme,
     pub canvas_background: CanvasBackground,
+    pub custom_background: CustomColor,
     pub accent_color: AccentColor,
+    pub custom_accent: CustomColor,
     pub enable_xmp_sidecars: bool,
     pub preserve_mtime_on_rate: bool,
     pub auto_advance_on_rate: bool,
@@ -511,6 +704,17 @@ pub struct AppConfig {
     pub slideshow_interval_ms: u32,
     pub sort_key: SortKey,
     pub sort_descending: bool,
+    pub date_headings: DateHeadings,
+    /// Show a RAW file and the JPEG next to it as one image.
+    pub stack_pairs: bool,
+    /// Used last for renaming.
+    pub rename_pattern: String,
+    /// Used last for exporting.
+    pub export: ExportOptions,
+    /// Tags assigned last, newest first; offered in every folder.
+    pub recent_tags: Vec<String>,
+    /// Folders shown in the library, including everything below them.
+    pub library_folders: Vec<PathBuf>,
     pub window_x: Option<i32>,
     pub window_y: Option<i32>,
     pub window_width: u32,
@@ -529,21 +733,31 @@ impl Default for AppConfig {
         let all_fields = TitlebarField::all().to_vec();
         Self {
             single_instance: false,
+            grid_views: GridViews::Both,
+            start_view: StartView::Image,
+            start_view_for_images: false,
+            last_folder: None,
             gallery_visible: true,
             gallery_overflow: true,
             toolbar_visible: true,
             hidden_toolbar_items: Vec::new(),
+            hidden_menu_items: HIDDEN_BY_DEFAULT.to_vec(),
             checkerboard_transparency: true,
             gallery_accepted_border: true,
             gallery_rejected_dim: true,
             gallery_flag_dots: true,
             gallery_star_badges: true,
             gallery_filenames: true,
+            overview_filenames: None,
+            library_filenames: None,
             gallery_thumbnail_fill: false,
             overview_card_size: 1,
             show_toasts: true,
+            interface_theme: InterfaceTheme::Dark,
             canvas_background: CanvasBackground::Dark,
+            custom_background: CustomColor::new(210, 30, 20),
             accent_color: AccentColor::Blue,
+            custom_accent: CustomColor::new(280, 60, 60),
             enable_xmp_sidecars: false,
             preserve_mtime_on_rate: true,
             auto_advance_on_rate: false,
@@ -554,6 +768,12 @@ impl Default for AppConfig {
             slideshow_interval_ms: 3000,
             sort_key: SortKey::Name,
             sort_descending: false,
+            date_headings: DateHeadings::Day,
+            stack_pairs: false,
+            rename_pattern: crate::core::rename::DEFAULT_RENAME_PATTERN.to_string(),
+            export: ExportOptions::default(),
+            recent_tags: Vec::new(),
+            library_folders: Vec::new(),
             window_x: None,
             window_y: None,
             window_width: 1280,
@@ -566,6 +786,33 @@ impl Default for AppConfig {
             titlebar_field_order: all_fields,
             keybinds: default_keybinds(),
         }
+    }
+}
+
+/// Adds `item` to the list or takes it out.
+pub fn toggle_in<T: PartialEq>(list: &mut Vec<T>, item: T) {
+    match list.iter().position(|x| *x == item) {
+        Some(pos) => {
+            list.remove(pos);
+        }
+        None => list.push(item),
+    }
+}
+
+fn remove_repeated<T: PartialEq + Copy>(list: &mut Vec<T>) {
+    let mut kept: Vec<T> = Vec::with_capacity(list.len());
+    for &item in list.iter() {
+        if !kept.contains(&item) {
+            kept.push(item);
+        }
+    }
+    *list = kept;
+}
+
+/// The entries of a saved list that this version knows.
+fn keep_known<T: serde::de::DeserializeOwned>(saved: Option<&serde_json::Value>, list: &mut Vec<T>) {
+    if let Some(saved) = saved.and_then(|v| v.as_array()) {
+        *list = saved.iter().filter_map(|v| serde_json::from_value(v.clone()).ok()).collect();
     }
 }
 
@@ -597,6 +844,8 @@ pub fn default_keybinds() -> BTreeMap<Action, KeyChord> {
     map.insert(Action::ToggleGallery, KeyChord::new("G"));
     map.insert(Action::ToggleToolbar, KeyChord::ctrl("T"));
     map.insert(Action::ToggleSearch, KeyChord::ctrl("F"));
+    map.insert(Action::ToggleLibrary, KeyChord::ctrl("L"));
+    map.insert(Action::ToggleBrowse, KeyChord::ctrl("B"));
     map.insert(Action::ToggleFilterMenu, KeyChord::ctrl_shift("F"));
     map.insert(Action::ClearFilters, KeyChord::ctrl_shift("X"));
     map.insert(Action::ToggleCheckerboard, KeyChord::new("B"));
@@ -650,10 +899,36 @@ pub fn default_keybinds() -> BTreeMap<Action, KeyChord> {
         },
     );
     map.insert(Action::MoveToFolder, KeyChord::new("M"));
+    map.insert(Action::EditTags, KeyChord::new("K"));
+    map.insert(Action::RenameFiles, KeyChord::new("F2"));
+    map.insert(Action::TogglePairs, KeyChord::ctrl("J"));
+    map.insert(Action::Compare, KeyChord::new("C"));
+    map.insert(Action::Export, KeyChord::ctrl("E"));
+    map.insert(Action::FindIdentical, KeyChord::ctrl("D"));
+    map.insert(Action::FindSimilar, KeyChord::ctrl_shift("D"));
+    map.insert(Action::SelectExtraCopies, KeyChord::ctrl_shift("A"));
+    // The digits after the star ratings, like in Lightroom.
+    map.insert(Action::LabelRed, KeyChord::new("6"));
+    map.insert(Action::LabelYellow, KeyChord::new("7"));
+    map.insert(Action::LabelGreen, KeyChord::new("8"));
+    map.insert(Action::LabelBlue, KeyChord::new("9"));
+    map.insert(Action::LabelPurple, KeyChord::new("P"));
     map
 }
 
 impl AppConfig {
+    /// What to show first when starting with or without an image to open.
+    pub fn start_view_for(&self, has_image: bool) -> StartView {
+        if has_image && !self.start_view_for_images {
+            return StartView::Image;
+        }
+        match self.start_view {
+            StartView::Overview if !self.grid_views.has_overview() => StartView::Library,
+            StartView::Library if !self.grid_views.has_library() => StartView::Overview,
+            view => view,
+        }
+    }
+
     pub fn sort_order(&self) -> SortOrder {
         SortOrder {
             key: self.sort_key,
@@ -665,16 +940,22 @@ impl AppConfig {
         self.keybinds = default_keybinds();
     }
 
-    pub fn is_toolbar_item_visible(&self, item: ToolbarItem) -> bool {
-        !self.hidden_toolbar_items.contains(&item)
+    /// Whether the images of a grid have their names below them.
+    pub fn grid_filenames(&self, library: bool) -> bool {
+        let own = if library { self.library_filenames } else { self.overview_filenames };
+        own.unwrap_or(self.gallery_filenames)
     }
 
-    pub fn toggle_toolbar_item(&mut self, item: ToolbarItem) {
-        if let Some(pos) = self.hidden_toolbar_items.iter().position(|&x| x == item) {
-            self.hidden_toolbar_items.remove(pos);
-        } else {
-            self.hidden_toolbar_items.push(item);
+    /// Toolbar buttons that are not shown, including those of a view that is switched off.
+    pub fn absent_toolbar_items(&self) -> Vec<ToolbarItem> {
+        let mut absent = self.hidden_toolbar_items.clone();
+        if !self.grid_views.has_overview() {
+            absent.push(ToolbarItem::Overview);
         }
+        if !self.grid_views.has_library() {
+            absent.push(ToolbarItem::Library);
+        }
+        absent
     }
 
     /// Ensures `titlebar_field_order` contains every field exactly once (migrating older configs
@@ -799,13 +1080,8 @@ impl AppConfig {
         if self.rustyfiles_path.is_empty() {
             self.rustyfiles_path = default_rustyfiles_path();
         }
-        let mut dedup_hidden = Vec::with_capacity(self.hidden_toolbar_items.len());
-        for &item in &self.hidden_toolbar_items {
-            if !dedup_hidden.contains(&item) {
-                dedup_hidden.push(item);
-            }
-        }
-        self.hidden_toolbar_items = dedup_hidden;
+        remove_repeated(&mut self.hidden_toolbar_items);
+        remove_repeated(&mut self.hidden_menu_items);
         self.normalize_titlebar_order();
     }
 
@@ -844,24 +1120,10 @@ impl AppConfig {
         let mut cfg: Self =
             serde_json::from_value(merged).map_err(|e| format!("Invalid config: {e}"))?;
 
-        if let Some(arr) = map.get("hidden_toolbar_items").and_then(|v| v.as_array()) {
-            cfg.hidden_toolbar_items = arr
-                .iter()
-                .filter_map(|v| serde_json::from_value::<ToolbarItem>(v.clone()).ok())
-                .collect();
-        }
-        if let Some(arr) = map.get("titlebar_fields").and_then(|v| v.as_array()) {
-            cfg.titlebar_fields = arr
-                .iter()
-                .filter_map(|v| serde_json::from_value::<TitlebarField>(v.clone()).ok())
-                .collect();
-        }
-        if let Some(arr) = map.get("titlebar_field_order").and_then(|v| v.as_array()) {
-            cfg.titlebar_field_order = arr
-                .iter()
-                .filter_map(|v| serde_json::from_value::<TitlebarField>(v.clone()).ok())
-                .collect();
-        }
+        keep_known(map.get("hidden_toolbar_items"), &mut cfg.hidden_toolbar_items);
+        keep_known(map.get("hidden_menu_items"), &mut cfg.hidden_menu_items);
+        keep_known(map.get("titlebar_fields"), &mut cfg.titlebar_fields);
+        keep_known(map.get("titlebar_field_order"), &mut cfg.titlebar_field_order);
         if let Some(obj) = map.get("keybinds").and_then(|v| v.as_object()) {
             let mut parsed_binds = BTreeMap::new();
             for (k, v) in obj {
@@ -1114,7 +1376,7 @@ mod tests {
         let cfg = AppConfig::default();
         assert_eq!(cfg.action_for_chord(&KeyChord::new("Numpad3")), Some(Action::Rate3));
         assert_eq!(cfg.action_for_chord(&KeyChord::new("Numpad0")), Some(Action::ClearRating));
-        assert_eq!(cfg.action_for_chord(&KeyChord::new("Numpad9")), None);
+        assert_eq!(cfg.action_for_chord(&KeyChord::new("Numpad9")), Some(Action::LabelBlue));
     }
 
     #[test]
@@ -1160,11 +1422,8 @@ mod tests {
     #[test]
     fn hidden_toolbar_items_toggle_round_trip_and_resilient_parse() {
         let mut cfg = AppConfig::default();
-        assert!(cfg.is_toolbar_item_visible(ToolbarItem::FlipH));
-        cfg.toggle_toolbar_item(ToolbarItem::FlipH);
-        cfg.toggle_toolbar_item(ToolbarItem::Reveal);
-        assert!(!cfg.is_toolbar_item_visible(ToolbarItem::FlipH));
-        assert!(!cfg.is_toolbar_item_visible(ToolbarItem::Reveal));
+        toggle_in(&mut cfg.hidden_toolbar_items, ToolbarItem::FlipH);
+        toggle_in(&mut cfg.hidden_toolbar_items, ToolbarItem::Reveal);
 
         let json = serde_json::to_string_pretty(&cfg).unwrap();
         let parsed = AppConfig::parse_resilient(&json).unwrap();
@@ -1172,9 +1431,10 @@ mod tests {
 
         // Toggle back restores visibility.
         let mut toggled = parsed;
-        toggled.toggle_toolbar_item(ToolbarItem::FlipH);
-        assert!(toggled.is_toolbar_item_visible(ToolbarItem::FlipH));
-        assert!(!toggled.is_toolbar_item_visible(ToolbarItem::Reveal));
+        toggle_in(&mut toggled.hidden_toolbar_items, ToolbarItem::FlipH);
+        assert_eq!(toggled.hidden_toolbar_items, vec![ToolbarItem::Reveal]);
+        toggled.grid_views = GridViews::OverviewOnly;
+        assert_eq!(toggled.absent_toolbar_items(), [ToolbarItem::Reveal, ToolbarItem::Library]);
 
         // Unknown future/removed toolbar items are ignored without losing valid ones.
         let resilient = AppConfig::parse_resilient(

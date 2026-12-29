@@ -1,36 +1,47 @@
-# AGENTS.md — Engineering Guidelines for `imgview`
+# imgview
 
-## 1. Speed & Snappiness Are Always Top Priority
-`imgview` exists to feel instantaneous. Every change must protect the two core hot paths:
-- **Standard double-click open (cold launch → first rendered frame):**
-  - Never add blocking I/O, database opens, directory walks, thread-pool spin-ups, or heavy allocations before the initial image decodes and presents.
-  - Keep `start_early_decode` running immediately at the start of `main()` in parallel with window/GPU initialization.
-  - Any optional or heavyweight feature (folder overview, future catalogue/library index, histogram readback, search/filter metadata scans, settings modal) **must be lazily initialized only when opened/invoked** and dropped or kept idle when not in use.
-- **Scrubbing a folder (Prev/Next navigation & rapid key repeat):**
-  - Frame-to-frame navigation must stay in the low single-digit millisecond range.
-  - Do not allocate per-frame heap buffers unnecessarily, do not run synchronous disk/metadata reads on the UI thread during scrubbing, and keep idle CPU usage at 0%.
-  - Measure or reason carefully about startup time, scrubbing latency, RAM/VRAM budgets, and background thread count whenever adding new features.
+Rust image viewer. Shared code in `src/core`, thin backends in `src/platform/{windows,linux}`.
 
-## 2. Do Not Write Unnecessary Duplicate Code
-`imgview` ships on both Windows (`src/platform/windows/`) and Linux (`src/platform/linux/`). Do **not** maintain two parallel copies of the same business logic, state transitions, or UI definitions:
-- **Put shared logic in `src/core/` first:**
-  - `src/core/app.rs` (`AppCore`, `OverviewCore`): shared viewer state, camera transitions, per-folder cache resets, metadata/rating edits & undo, `MetadataEvent` handling, external file-change processing, file-op removal bookkeeping, keybind conflict resolution, and settings mutations.
-  - `src/core/ui.rs`: shared UI layouts, hit-testing, toolbar/gallery/filter/sort/settings geometry, tooltips, and menu entry builders (`build_*_menu_entries`).
-  - `src/core/folder.rs`, `src/core/metadata.rs`, `src/core/overview.rs`, `src/core/cache.rs`, `src/core/decode.rs`, `src/core/thumbnails.rs`: all format decoding, caching, filtering, sorting, metadata reading/writing, and batch transfer rules.
-- **Keep platform backends thin:** `src/platform/windows/` and `src/platform/linux/` should only contain OS-specific windowing, native dialogs, shell integration, clipboard, file watchers, and GPU drawing (`D2DRenderer` / `WgpuRenderer`).
-- Whenever you fix a bug or add a feature in a window handler or menu, check whether it belongs in `AppCore` or `core::ui` so both platforms stay in lockstep automatically.
+## Speed: the reason this app exists
+- Before the first image is shown: no added disk access, threads or large allocations.
+  Create optional features when they are opened.
+- Stepping through images: no disk access on the UI thread. It takes about 2 ms; keep it there.
+- Idle means 0% CPU: no polling.
 
-## 3. Non-Destructive Data Safety
-Photos are irreplaceable user data:
-- **Atomic metadata writes only:** Never modify an image or `.xmp` sidecar in place without writing to a temporary file, verifying image payload integrity and unchanged external mtime/size, preserving NTFS streams/attributes/timestamps when configured, and replacing atomically.
-- **Never destroy unknown metadata:** If an XMP packet or file structure is unrecognized, or a file is locked/unreadable, refuse the write safely rather than guessing defaults or overwriting.
-- **Safe file operations:** Never silently overwrite on name conflicts (auto-rename while keeping RAW+JPEG+XMP groups together), verify cross-drive copies before removing originals, never silently permanently delete when a drive lacks a Recycle Bin/Trash, and drain pending rating writes before moving/copying/closing.
+## One implementation
+- Logic, layout and hit-testing go in `core`; backends only do OS calls and drawing.
+  Two copies drift apart.
+- Describe new panels as shapes (`core/paint.rs`), so both renderers draw them.
 
-## 4. Verification Before Finishing
-Always verify **both** targets compile with zero errors and zero warnings, and run the test suite:
-- Windows check: `cargo check --all-targets --locked`
-- Linux cross-check: `cargo check --target x86_64-unknown-linux-gnu --all-targets --locked`
-- Tests: `cargo test --locked` (on Windows, ensure MSVC `vcvars64.bat` is loaded if `link.exe` is not on `PATH`).
+## Photos can't be replaced
+- Write metadata to a temp file, verify it, then swap it in. If a file is locked or its
+  metadata isn't understood, refuse.
+- Never overwrite on a name clash. Keep RAW, JPEG and XMP together. Verify copies before
+  deleting originals. Never delete permanently without asking.
+- Start every move and delete through `start_file_op`: it waits for unsaved ratings
+  and checks for files changed by other programs.
+- Identify files by full path, not name. Cameras reuse names, and the library shows
+  many folders.
+- Several windows can be open. When saving settings, don't undo another window's
+  library folders.
 
-## 5. Local Planning Notes
-- If `CATALOG_PLAN.local.md` is present in the repository root (gitignored, local-only), consult it for the agreed architectural plan before implementing photography catalogue, library indexing, or image tagging features. Do not commit `*.local.md` files.
+## Checks: the cheapest that can fail
+- While working: `cargo check` and the tests of the module (`cargo test --locked core::library`).
+- Once at the end, if code changed: `cargo check --all-targets --locked`, the same with
+  `--target x86_64-unknown-linux-gnu`, and `cargo test --locked`. No warnings.
+- Docs or text only: no checks.
+- Release build and real app: once, at the end, only for changes to startup, windows, input
+  or file operations that tests can't cover.
+- Speed comparison: only if startup, stepping, decoding or drawing changed.
+- Screenshots: only for visual changes, one per changed screen.
+- Bug fixes and data-safety code get a test. Don't test trivial code, and don't repeat a
+  check that passed if nothing changed since.
+- Never open windows, take focus, or use the clipboard or Recycle Bin on the user's
+  desktop. Use tests or a hidden desktop.
+- Say what wasn't tested. Linux is only compiled here, never run.
+
+## Changing this file
+- Add a rule only if it prevents a mistake that happened or saves measurable time.
+  Give the reason, and delete rules that no longer apply.
+
+Library or tagging work: read `CATALOG_PLAN.local.md` first, if present.

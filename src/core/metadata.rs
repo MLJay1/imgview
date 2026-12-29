@@ -1,5 +1,6 @@
 use crate::core::cr3::{read_tiff_u16 as read_u16_e, read_tiff_u32 as read_u32_e};
 use crate::core::decode::contain_decoder_panic;
+use crate::core::tags::{read_label, read_tags, write_label, write_tags, ColorLabel, KeepRule, TagSet};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -27,18 +28,88 @@ use windows::core::PCWSTR;
 /// PickLabel values following the digiKam / XMP-digiKam standard.
 pub const PICK_NONE: u8 = 0;
 pub const PICK_REJECTED: u8 = 1;
+/// digiKam's "pending". Treated like no flag, but kept until the flag itself is edited.
+const PICK_PENDING: u8 = 2;
 pub const PICK_ACCEPTED: u8 = 3;
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ImageRatingMeta {
     /// 0 = unrated, 1..=5 = stars.
     pub rating: u8,
     /// 0 = none, 1 = rejected, 3 = accepted (`XMP-digiKam:PickLabel`).
     pub pick_label: u8,
+    pub color: ColorLabel,
+    pub tags: TagSet,
+}
+
+/// A change to an image's metadata, applied to whatever the file holds when it is written. Fields
+/// and tags that weren't edited are therefore never overwritten with an outdated value.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MetaEdit {
+    pub rating: Option<u8>,
+    pub pick_label: Option<u8>,
+    pub color: Option<ColorLabel>,
+    pub add_tags: Vec<String>,
+    pub remove_tags: Vec<String>,
+}
+
+/// How to take back an edit. Files changed together share the `id`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UndoStep {
+    pub id: u64,
+    pub edit: MetaEdit,
+}
+
+impl MetaEdit {
+    /// The edit that turns `from` into `to`.
+    pub fn between(from: &ImageRatingMeta, to: &ImageRatingMeta) -> Self {
+        let missing_in = |have: &TagSet, all: &TagSet| -> Vec<String> {
+            all.iter().filter(|t| !have.contains(t)).cloned().collect()
+        };
+        Self {
+            rating: (from.rating != to.rating).then_some(to.rating),
+            pick_label: (from.pick_label != to.pick_label).then_some(to.pick_label),
+            color: (from.color != to.color).then(|| to.color.clone()),
+            add_tags: missing_in(&from.tags, &to.tags),
+            remove_tags: missing_in(&to.tags, &from.tags),
+        }
+    }
+
+    pub fn apply(&self, meta: &ImageRatingMeta) -> ImageRatingMeta {
+        ImageRatingMeta {
+            rating: self.rating.unwrap_or(meta.rating),
+            pick_label: self.pick_label.unwrap_or(meta.pick_label),
+            color: self.color.clone().unwrap_or_else(|| meta.color.clone()),
+            tags: if self.add_tags.is_empty() && self.remove_tags.is_empty() {
+                meta.tags.clone()
+            } else {
+                meta.tags.edited(&self.add_tags, &self.remove_tags)
+            },
+        }
+    }
+
+    /// Combines two edits that follow each other.
+    fn then(mut self, next: Self) -> Self {
+        fn same(a: &str, b: &str) -> bool {
+            a.to_lowercase() == b.to_lowercase()
+        }
+        // Removals are applied before additions, so only the older additions can clash.
+        let (add, remove) = (next.add_tags, next.remove_tags);
+        self.add_tags.retain(|t| !remove.iter().chain(&add).any(|o| same(o, t)));
+        self.remove_tags.retain(|t| !remove.iter().any(|o| same(o, t)));
+        self.add_tags.extend(add);
+        self.remove_tags.extend(remove);
+        Self {
+            rating: next.rating.or(self.rating),
+            pick_label: next.pick_label.or(self.pick_label),
+            color: next.color.or(self.color),
+            ..self
+        }
+    }
 }
 
 impl ImageRatingMeta {
-    pub fn format_stars(self) -> Option<String> {
+    pub fn format_stars(&self) -> Option<String> {
         let r = self.rating.min(5) as usize;
         if r == 0 {
             None
@@ -54,7 +125,7 @@ impl ImageRatingMeta {
         }
     }
 
-    pub fn format_flag(self) -> Option<&'static str> {
+    pub fn format_flag(&self) -> Option<&'static str> {
         match self.pick_label {
             PICK_ACCEPTED => Some("Accepted"),
             PICK_REJECTED => Some("Rejected"),
@@ -216,17 +287,23 @@ pub fn parse_xmp_meta(xmp: &str) -> ImageRatingMeta {
         && let Ok(v) = p_str.parse::<u8>()
     {
         meta.pick_label = match v {
-            PICK_REJECTED => PICK_REJECTED,
-            PICK_ACCEPTED => PICK_ACCEPTED,
+            PICK_REJECTED | PICK_PENDING | PICK_ACCEPTED => v,
             _ => PICK_NONE,
         };
     }
+    meta.color = read_label(xmp);
+    meta.tags = read_tags(Some(xmp), Vec::new());
     meta
+}
+
+fn has_explicit_rating(xmp: &str) -> bool {
+    extract_xml_value(xmp, "xmp:Rating").is_some()
+        || extract_xml_value(xmp, "MicrosoftPhoto:Rating").is_some()
 }
 
 /// Byte length of the tag starting at `xml[0] == '<'`, including its closing `>`.
 /// Quote-aware, because a literal `>` is legal inside an attribute value.
-fn xml_tag_len(xml: &str) -> Option<usize> {
+pub(crate) fn xml_tag_len(xml: &str) -> Option<usize> {
     let mut quote: Option<u8> = None;
     for (i, b) in xml.bytes().enumerate() {
         match (quote, b) {
@@ -272,7 +349,7 @@ fn strip_xml_element(xml: &str, tag: &str) -> String {
     out
 }
 
-fn strip_xml_attr(tag_head: &str, attr: &str) -> String {
+pub(crate) fn strip_xml_attr(tag_head: &str, attr: &str) -> String {
     let mut out = tag_head.to_string();
     loop {
         let mut found = None;
@@ -372,16 +449,30 @@ fn fresh_xmp_packet(r: u8, pct: u16, pick: u8) -> String {
     )
 }
 
+/// Brings an XMP packet to `meta`, touching only the fields that differ from it.
+fn try_patch_xmp_packet(existing: Option<&str>, meta: &ImageRatingMeta) -> Result<String, String> {
+    let unchanged = existing.filter(|raw| {
+        let old = parse_xmp_meta(raw);
+        has_explicit_rating(raw)
+            && find_rdf_description_tag(raw, 0).is_some()
+            && (old.rating, old.pick_label) == (meta.rating, meta.pick_label)
+    });
+    let xml = match unchanged {
+        Some(raw) => raw.to_string(),
+        None => patch_xmp_rating(existing, meta)?,
+    };
+    write_tags(&write_label(&xml, &meta.color)?, &meta.tags)
+}
+
 /// Non-destructively patches `xmp:Rating`, `MicrosoftPhoto:Rating`, and `digiKam:PickLabel`
 /// inside an existing XMP packet while preserving all other namespaces and tags (Lightroom,
 /// Camera Raw, EXIF, IPTC, keywords, etc.). Refuses to overwrite unreadable or unrecognized
 /// non-empty XMP packets.
-fn try_patch_xmp_packet(existing: Option<&str>, meta: ImageRatingMeta) -> Result<String, String> {
+fn patch_xmp_rating(existing: Option<&str>, meta: &ImageRatingMeta) -> Result<String, String> {
     let r = meta.rating.min(5);
     let pct = rating_to_percent(r);
     let pick = match meta.pick_label {
-        PICK_REJECTED => PICK_REJECTED,
-        PICK_ACCEPTED => PICK_ACCEPTED,
+        PICK_REJECTED | PICK_PENDING | PICK_ACCEPTED => meta.pick_label,
         _ => PICK_NONE,
     };
 
@@ -446,7 +537,7 @@ fn try_patch_xmp_packet(existing: Option<&str>, meta: ImageRatingMeta) -> Result
 
 #[cfg(test)]
 pub fn patch_xmp_packet(existing: Option<&str>, meta: ImageRatingMeta) -> String {
-    try_patch_xmp_packet(existing, meta).expect("test XMP packet should be patchable")
+    try_patch_xmp_packet(existing, &meta).expect("test XMP packet should be patchable")
 }
 
 // ============================================================================
@@ -455,6 +546,7 @@ pub fn patch_xmp_packet(existing: Option<&str>, meta: ImageRatingMeta) -> String
 
 const TAG_EXIF_RATING: u16 = 0x4746;
 const TAG_EXIF_RATING_PERCENT: u16 = 0x4749;
+const TAG_EXIF_XP_KEYWORDS: u16 = 0x9C9E;
 const TIFF_TYPE_SHORT: u16 = 3;
 
 #[inline]
@@ -529,6 +621,85 @@ pub fn read_exif_rating(tiff: &[u8]) -> Option<u8> {
         }
     }
     rating.or_else(|| percent.map(percent_to_rating))
+}
+
+/// Position and byte length of the keywords Windows Explorer stores in IFD0 as `XPKeywords`:
+/// `;`-separated UTF-16LE text.
+fn find_xp_keywords(tiff: &[u8]) -> Option<(usize, usize, usize)> {
+    let le = match tiff.get(..4)? {
+        [b'I', b'I', 0x2A, 0x00] => true,
+        [b'M', b'M', 0x00, 0x2A] => false,
+        _ => return None,
+    };
+    let ifd0 = read_u32_e(tiff.get(..8)?, 4, le) as usize;
+    let count = usize::from(read_u16_e(tiff.get(ifd0..ifd0.checked_add(2)?)?, 0, le));
+    let entry = (0..count).map(|i| ifd0 + 2 + i * 12).find_map(|off| {
+        let raw = tiff.get(off..off + 12)?;
+        (read_u16_e(raw, 0, le) == TAG_EXIF_XP_KEYWORDS && read_u16_e(raw, 2, le) == 1)
+            .then_some(off)
+    })?;
+    let len = read_u32_e(tiff, entry + 4, le) as usize;
+    let start = if len <= 4 { entry + 8 } else { read_u32_e(tiff, entry + 8, le) as usize };
+    tiff.get(start..start.checked_add(len)?)?;
+    Some((entry, start, len))
+}
+
+fn read_xp_keywords(tiff: &[u8]) -> Vec<String> {
+    let Some((_, start, len)) = find_xp_keywords(tiff) else {
+        return Vec::new();
+    };
+    let units: Vec<u16> =
+        tiff[start..start + len].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    String::from_utf16_lossy(&units)
+        .trim_end_matches('\0')
+        .split(';')
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .collect()
+}
+
+/// The EXIF block for `meta`: rating fields updated, and tags that are gone also taken out of
+/// Explorer's own list, which it would otherwise keep showing.
+fn patch_exif(existing: Option<&[u8]>, meta: &ImageRatingMeta) -> Vec<u8> {
+    let mut tiff = match existing {
+        // Tag and label edits need no new directory for a rating that hasn't changed.
+        Some(old) if read_exif_rating(old).unwrap_or(0) == meta.rating => old.to_vec(),
+        _ => patch_exif_tiff(existing, meta.rating),
+    };
+    drop_xp_keywords(&mut tiff, &meta.tags);
+    tiff
+}
+
+fn drop_xp_keywords(tiff: &mut [u8], tags: &TagSet) {
+    let Some((entry, start, len)) = find_xp_keywords(tiff) else {
+        return;
+    };
+    let keep = KeepRule::new(tags);
+    let mut words = read_xp_keywords(tiff);
+    let before = words.len();
+    words.retain(|w| keep.keeps(w));
+    if words.len() == before {
+        return;
+    }
+    let text: Vec<u8> = words
+        .join(";")
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    // Shorter than before, so it fits where the old text was.
+    if text.len() > len {
+        return;
+    }
+    let le = tiff.starts_with(b"II");
+    tiff[start..start + len].fill(0);
+    write_u32_e(tiff, entry + 4, text.len() as u32, le);
+    if text.len() <= 4 {
+        tiff[entry + 8..entry + 12].fill(0);
+        tiff[entry + 8..entry + 8 + text.len()].copy_from_slice(&text);
+    } else {
+        tiff[start..start + text.len()].copy_from_slice(&text);
+    }
 }
 
 /// Patches `EXIF:Rating` (`0x4746`) and `EXIF:RatingPercent` (`0x4749`) into an EXIF TIFF blob
@@ -641,7 +812,7 @@ pub fn patch_exif_tiff(existing: Option<&[u8]>, rating: u8) -> Vec<u8> {
 // Container Readers & Lossless Writers (JPEG, PNG, WebP, JPEG XL)
 // ============================================================================
 
-const UNREADABLE_XMP: &str = "Existing XMP metadata is unreadable; left the file unchanged";
+pub(crate) const UNREADABLE_XMP: &str = "Existing XMP metadata is unreadable; left the file unchanged";
 
 const JPEG_EXIF_PREFIX: &[u8] = b"Exif\0\0";
 const JPEG_XMP_PREFIX: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
@@ -691,17 +862,19 @@ fn read_jpeg_exif_xmp(bytes: &[u8]) -> (Option<Vec<u8>>, Option<String>) {
     (exif, xmp)
 }
 
-fn write_jpeg_metadata(bytes: &[u8], meta: ImageRatingMeta) -> Result<Vec<u8>, String> {
+fn write_jpeg_metadata(bytes: &[u8], meta: &ImageRatingMeta) -> Result<Vec<u8>, String> {
     if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
         return Err("Invalid JPEG header".into());
     }
     let (old_exif, old_xmp) = read_jpeg_exif_xmp(bytes);
-    let new_tiff = patch_exif_tiff(old_exif.as_deref(), meta.rating);
+    let new_tiff = patch_exif(old_exif.as_deref(), meta);
     let new_xmp = try_patch_xmp_packet(old_xmp.as_deref(), meta)?;
 
     // No room left in the 64 KiB segment for a new IFD0: at least keep the existing tags in step.
     let new_tiff = if JPEG_EXIF_PREFIX.len() + new_tiff.len() + 2 > 65_535 {
-        patch_exif_rating_inline(old_exif.unwrap_or_default(), meta.rating)
+        let mut tiff = patch_exif_rating_inline(old_exif.unwrap_or_default(), meta.rating);
+        drop_xp_keywords(&mut tiff, &meta.tags);
+        tiff
     } else {
         new_tiff
     };
@@ -942,12 +1115,12 @@ fn read_png_exif_xmp(bytes: &[u8]) -> (Option<Vec<u8>>, Option<String>) {
     (exif, xmp)
 }
 
-fn write_png_metadata(bytes: &[u8], meta: ImageRatingMeta) -> Result<Vec<u8>, String> {
+fn write_png_metadata(bytes: &[u8], meta: &ImageRatingMeta) -> Result<Vec<u8>, String> {
     if bytes.len() < 8 || &bytes[0..8] != b"\x89PNG\r\n\x1a\n" {
         return Err("Invalid PNG signature".into());
     }
     let (old_exif, old_xmp) = read_png_exif_xmp(bytes);
-    let new_tiff = patch_exif_tiff(old_exif.as_deref(), meta.rating);
+    let new_tiff = patch_exif(old_exif.as_deref(), meta);
     let new_xmp = try_patch_xmp_packet(old_xmp.as_deref(), meta)?;
 
     let mut itxt_data = Vec::with_capacity(PNG_XMP_KEYWORD.len() + 5 + new_xmp.len());
@@ -1060,12 +1233,12 @@ fn push_riff_chunk(out: &mut Vec<u8>, fourcc: &[u8; 4], data: &[u8]) {
     }
 }
 
-fn write_webp_metadata(bytes: &[u8], meta: ImageRatingMeta) -> Result<Vec<u8>, String> {
+fn write_webp_metadata(bytes: &[u8], meta: &ImageRatingMeta) -> Result<Vec<u8>, String> {
     if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
         return Err("Invalid WebP header".into());
     }
     let (old_exif, old_xmp) = read_webp_exif_xmp(bytes);
-    let new_tiff = patch_exif_tiff(old_exif.as_deref(), meta.rating);
+    let new_tiff = patch_exif(old_exif.as_deref(), meta);
     let new_xmp = try_patch_xmp_packet(old_xmp.as_deref(), meta)?;
 
     let mut chunks: Vec<([u8; 4], Vec<u8>)> = Vec::new();
@@ -1287,11 +1460,15 @@ fn read_jxl_exif_xmp(bytes: &[u8]) -> (Option<Vec<u8>>, Option<String>) {
     (exif, xmp)
 }
 
-fn write_jxl_metadata(bytes: &[u8], kind: ContainerKind, meta: ImageRatingMeta) -> Result<Vec<u8>, String> {
+fn write_jxl_metadata(
+    bytes: &[u8],
+    kind: ContainerKind,
+    meta: &ImageRatingMeta,
+) -> Result<Vec<u8>, String> {
     match kind {
         ContainerKind::JxlBare => {
             // Losslessly wrap the bare JXL codestream into a standard ISOBMFF JXL container.
-            let new_tiff = patch_exif_tiff(None, meta.rating);
+            let new_tiff = patch_exif(None, meta);
             let new_xmp = try_patch_xmp_packet(None, meta)?;
 
             let mut exif_box_payload = Vec::with_capacity(4 + new_tiff.len());
@@ -1308,7 +1485,7 @@ fn write_jxl_metadata(bytes: &[u8], kind: ContainerKind, meta: ImageRatingMeta) 
         }
         ContainerKind::JxlContainer => {
             let (old_exif, old_xmp) = read_jxl_exif_xmp(bytes);
-            let new_tiff = patch_exif_tiff(old_exif.as_deref(), meta.rating);
+            let new_tiff = patch_exif(old_exif.as_deref(), meta);
             let new_xmp = try_patch_xmp_packet(old_xmp.as_deref(), meta)?;
 
             let mut exif_box_payload = Vec::with_capacity(4 + new_tiff.len());
@@ -1593,6 +1770,11 @@ fn read_jxl_exif_xmp_stream<R: Read + Seek>(r: &mut R) -> (Option<Vec<u8>>, Opti
 ///
 /// An error means "unknown", which must never be mistaken for "unrated".
 pub fn read_image_metadata(path: &Path) -> std::io::Result<ImageRatingMeta> {
+    read_metadata_and_exif(path).map(|(meta, _)| meta)
+}
+
+/// Also returns the embedded EXIF block of the formats whose header is read anyway.
+pub fn read_metadata_and_exif(path: &Path) -> std::io::Result<(ImageRatingMeta, Option<Vec<u8>>)> {
     // Prefer embedded metadata for supported containers via streaming header reads.
     if supports_embedded_metadata(path) {
         let mut file = fs::File::open(path)?;
@@ -1605,33 +1787,60 @@ pub fn read_image_metadata(path: &Path) -> std::io::Result<ImageRatingMeta> {
             ContainerKind::JxlContainer => read_jxl_exif_xmp_stream(&mut file),
             _ => (None, None),
         };
-        let mut meta = xmp
-            .as_deref()
-            .map(parse_xmp_meta)
-            .unwrap_or_default();
-        // An explicit `xmp:Rating="0"` or `MicrosoftPhoto:Rating="0"` means "cleared": do not
-        // resurrect an older rating from EXIF or from a sidecar that belongs to a RAW sibling.
-        let xmp_is_explicit = xmp.as_deref().is_some_and(|x| {
-            extract_xml_value(x, "xmp:Rating").is_some()
-                || extract_xml_value(x, "MicrosoftPhoto:Rating").is_some()
-        });
-        if !xmp_is_explicit
-            && meta.rating == 0
-            && let Some(ref tiff) = exif
-            && let Some(r) = read_exif_rating(tiff)
-        {
-            meta.rating = r;
-        }
-        if xmp_is_explicit || meta != ImageRatingMeta::default() {
-            return Ok(meta);
-        }
+        return Ok((with_sidecar_fallback(path, exif.as_deref(), xmp.as_deref())?, exif));
     }
+    Ok((read_sidecar(path)?, None))
+}
 
+fn read_sidecar(path: &Path) -> std::io::Result<ImageRatingMeta> {
     match find_existing_sidecar(path).map(fs::read) {
         Some(Ok(raw)) => Ok(parse_xmp_meta(&String::from_utf8_lossy(&raw))),
         Some(Err(e)) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
         _ => Ok(ImageRatingMeta::default()),
     }
+}
+
+/// What the EXIF and XMP blocks embedded in an image say.
+fn embedded_meta(exif: Option<&[u8]>, xmp: Option<&str>) -> ImageRatingMeta {
+    let mut meta = xmp.map(parse_xmp_meta).unwrap_or_default();
+    let Some(tiff) = exif else { return meta };
+    // An explicit `xmp:Rating="0"` or `MicrosoftPhoto:Rating="0"` means "cleared": do not
+    // resurrect an older rating from EXIF.
+    if meta.rating == 0
+        && !xmp.is_some_and(has_explicit_rating)
+        && let Some(r) = read_exif_rating(tiff)
+    {
+        meta.rating = r;
+    }
+    // Explorer shows the keywords from both places, and so do we.
+    let words = read_xp_keywords(tiff);
+    if !words.is_empty() {
+        meta.tags = read_tags(xmp, words);
+    }
+    meta
+}
+
+/// Embedded metadata, completed from an existing sidecar as long as nothing has been rated in the
+/// image itself (every edit stores a rating, and a sidecar may belong to a RAW sibling).
+fn with_sidecar_fallback(
+    path: &Path,
+    exif: Option<&[u8]>,
+    xmp: Option<&str>,
+) -> std::io::Result<ImageRatingMeta> {
+    let mut meta = embedded_meta(exif, xmp);
+    if (meta.rating, meta.pick_label) != (0, PICK_NONE) || xmp.is_some_and(has_explicit_rating) {
+        return Ok(meta);
+    }
+    let side = read_sidecar(path)?;
+    meta.rating = side.rating;
+    meta.pick_label = side.pick_label;
+    if meta.color.is_none() {
+        meta.color = side.color;
+    }
+    if meta.tags.is_empty() {
+        meta.tags = side.tags;
+    }
+    Ok(meta)
 }
 
 fn read_metadata_contained(path: &Path) -> Option<ImageRatingMeta> {
@@ -1996,7 +2205,7 @@ pub fn remove_stale_temp_files(files: Vec<PathBuf>) {
 /// Crash-safe POSIX atomic file write:
 /// 1. Capture existing mtime & permissions (if target exists)
 /// 2. Write full bytes to a sibling temp file & `sync_all()`
-/// 3. Restore original permissions and optional `mtime` via `set_modified()`
+/// 3. Restore extended attributes, original permissions and optional `mtime` via `set_modified()`
 /// 4. Atomically `fs::rename()` over target and best-effort fsync parent dir
 #[cfg(not(windows))]
 fn atomic_write_file(
@@ -2044,6 +2253,13 @@ fn atomic_write_file(
         if let Err(e) = f.write_all(new_bytes).and_then(|()| f.sync_all()) {
             let _ = fs::remove_file(&tmp_path);
             return Err(format!("Failed to flush temp file: {e}"));
+        }
+        #[cfg(target_os = "linux")]
+        if existing_meta.is_some()
+            && let Err(e) = crate::core::xattr::copy_user_xattrs(target, &tmp_path)
+        {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("Extended attributes could not be kept: {e}"));
         }
         if let Some(perms) = saved_perms {
             let _ = f.set_permissions(perms);
@@ -2162,13 +2378,23 @@ fn untouched_parts(kind: ContainerKind, bytes: &[u8]) -> Option<Vec<&[u8]>> {
     Some(parts)
 }
 
+fn read_exif_xmp(kind: ContainerKind, bytes: &[u8]) -> (Option<Vec<u8>>, Option<String>) {
+    match kind {
+        ContainerKind::Jpeg => read_jpeg_exif_xmp(bytes),
+        ContainerKind::Png => read_png_exif_xmp(bytes),
+        ContainerKind::Webp => read_webp_exif_xmp(bytes),
+        ContainerKind::JxlContainer => read_jxl_exif_xmp(bytes),
+        ContainerKind::JxlBare | ContainerKind::Unsupported => (None, None),
+    }
+}
+
 /// Last line of defence against bugs in the code that rebuilds image files: the original is only
-/// replaced if the new file still contains the same image data and holds the wanted rating.
+/// replaced if the new file still contains the same image data and holds the wanted metadata.
 fn check_rewritten(
     kind: ContainerKind,
     old: &[u8],
     new: &[u8],
-    meta: ImageRatingMeta,
+    meta: &ImageRatingMeta,
 ) -> Result<(), String> {
     let new_kind = detect_container(new);
     let same_image = match (untouched_parts(kind, old), untouched_parts(new_kind, new)) {
@@ -2177,19 +2403,12 @@ fn check_rewritten(
         (Some(a), Some(b)) => kind == new_kind && a == b,
         _ => false,
     };
-    let read = match new_kind {
-        ContainerKind::Jpeg => read_jpeg_exif_xmp,
-        ContainerKind::Png => read_png_exif_xmp,
-        ContainerKind::Webp => read_webp_exif_xmp,
-        _ => read_jxl_exif_xmp,
-    };
-    let (old_exif_len, stored) = (
-        if kind == ContainerKind::JxlBare { 0 } else { read(old).0.map_or(0, |e| e.len()) },
-        read(new),
-    );
+    let old_exif_len = read_exif_xmp(kind, old).0.map_or(0, |e| e.len());
+    let (exif, xmp) = read_exif_xmp(new_kind, new);
     if same_image
-        && stored.0.is_some_and(|e| e.len() >= old_exif_len)
-        && stored.1.is_some_and(|x| parse_xmp_meta(&x) == meta)
+        && xmp.is_some()
+        && exif.as_ref().is_some_and(|e| e.len() >= old_exif_len)
+        && embedded_meta(exif.as_deref(), xmp.as_deref()) == *meta
     {
         Ok(())
     } else {
@@ -2197,16 +2416,39 @@ fn check_rewritten(
     }
 }
 
-/// Writes star rating & accept/reject flag cleanly to disk.
+fn rewrite_metadata(
+    kind: ContainerKind,
+    bytes: &[u8],
+    meta: &ImageRatingMeta,
+) -> Result<Vec<u8>, String> {
+    let updated = match kind {
+        ContainerKind::Jpeg => write_jpeg_metadata(bytes, meta)?,
+        ContainerKind::Png => write_png_metadata(bytes, meta)?,
+        ContainerKind::Webp => write_webp_metadata(bytes, meta)?,
+        _ => write_jxl_metadata(bytes, kind, meta)?,
+    };
+    check_rewritten(kind, bytes, &updated, meta)?;
+    Ok(updated)
+}
+
+/// `bytes`, an image that isn't saved yet, with `meta` in it.
+pub fn embed_metadata(bytes: &[u8], meta: &ImageRatingMeta) -> Result<Vec<u8>, String> {
+    match detect_container(bytes) {
+        ContainerKind::Unsupported => Err("This format can't hold ratings and tags".into()),
+        kind => rewrite_metadata(kind, bytes, meta),
+    }
+}
+
+/// Applies `edit` to the metadata the file holds right now.
 pub fn write_image_metadata(
     path: &Path,
-    meta: ImageRatingMeta,
+    edit: &MetaEdit,
     enable_sidecars: bool,
     preserve_mtime: bool,
 ) -> Result<WriteOutcome, String> {
     let mut result = Err(CHANGED_MEANWHILE.to_string());
     for _ in 0..3 {
-        result = try_write_image_metadata(path, meta, enable_sidecars, preserve_mtime);
+        result = try_write_image_metadata(path, edit, enable_sidecars, preserve_mtime);
         // Start over from what the other program has written.
         if !result.as_ref().is_err_and(|e| e == CHANGED_MEANWHILE) || !path.exists() {
             break;
@@ -2217,7 +2459,7 @@ pub fn write_image_metadata(
 
 fn try_write_image_metadata(
     path: &Path,
-    meta: ImageRatingMeta,
+    edit: &MetaEdit,
     enable_sidecars: bool,
     preserve_mtime: bool,
 ) -> Result<WriteOutcome, String> {
@@ -2229,28 +2471,24 @@ fn try_write_image_metadata(
     if supports_embedded_metadata(path) {
         let bytes = fs::read(path).map_err(|e| format!("Failed to read file for metadata: {e}"))?;
         let kind = detect_container(&bytes);
-        let updated = match kind {
-            ContainerKind::Jpeg => write_jpeg_metadata(&bytes, meta)?,
-            ContainerKind::Png => write_png_metadata(&bytes, meta)?,
-            ContainerKind::Webp => write_webp_metadata(&bytes, meta)?,
-            ContainerKind::JxlBare | ContainerKind::JxlContainer => {
-                write_jxl_metadata(&bytes, kind, meta)?
-            }
-            ContainerKind::Unsupported => {
-                return write_sidecar_or_skip(path, meta, enable_sidecars, preserve_mtime);
-            }
-        };
-        check_rewritten(kind, &bytes, &updated, meta)?;
+        if kind == ContainerKind::Unsupported {
+            return write_sidecar_or_skip(path, edit, enable_sidecars, preserve_mtime);
+        }
+        let (exif, xmp) = read_exif_xmp(kind, &bytes);
+        let stored = with_sidecar_fallback(path, exif.as_deref(), xmp.as_deref())
+            .map_err(|e| format!("Cannot read existing XMP sidecar: {e}"))?;
+        let meta = &edit.apply(&stored);
+        let updated = rewrite_metadata(kind, &bytes, meta)?;
         atomic_write_file(path, &updated, preserve_mtime, before)?;
         return Ok(WriteOutcome::WrittenEmbedded);
     }
 
-    write_sidecar_or_skip(path, meta, enable_sidecars, preserve_mtime)
+    write_sidecar_or_skip(path, edit, enable_sidecars, preserve_mtime)
 }
 
 fn write_sidecar_or_skip(
     path: &Path,
-    meta: ImageRatingMeta,
+    edit: &MetaEdit,
     enable_sidecars: bool,
     preserve_mtime: bool,
 ) -> Result<WriteOutcome, String> {
@@ -2265,7 +2503,8 @@ fn write_sidecar_or_skip(
         // Unreadable or non-UTF-8 sidecar: it may hold RAW develop settings, never overwrite it.
         Err(e) => return Err(format!("Cannot read existing XMP sidecar: {e}")),
     };
-    let xmp = try_patch_xmp_packet(existing.as_deref(), meta)?;
+    let meta = edit.apply(&existing.as_deref().map(parse_xmp_meta).unwrap_or_default());
+    let xmp = try_patch_xmp_packet(existing.as_deref(), &meta)?;
     if parse_xmp_meta(&xmp) != meta {
         return Err(UNREADABLE_XMP.into());
     }
@@ -2297,18 +2536,18 @@ pub enum MetadataEvent {
 
 /// Rating of `path` from `cache`, reading the file's header right now if it isn't cached yet.
 ///
-/// Edits rewrite rating and flag together, so they must start from what the file really holds:
-/// treating a not-yet-loaded image as unrated would erase its existing rating on disk. For the
-/// same reason `None` (the file can't be read right now) must stop the edit.
+/// Edits toggle, so they must start from what the file really holds: treating a not-yet-loaded
+/// image as unrated would do the opposite of what is asked. For the same reason `None` (the file
+/// can't be read right now) must stop the edit.
 pub fn cached_or_read_rating(
     cache: &mut HashMap<PathBuf, ImageRatingMeta>,
     path: &Path,
 ) -> Option<ImageRatingMeta> {
     if let Some(meta) = cache.get(path) {
-        return Some(*meta);
+        return Some(meta.clone());
     }
     let meta = read_metadata_contained(path)?;
-    cache.insert(path.to_path_buf(), meta);
+    cache.insert(path.to_path_buf(), meta.clone());
     Some(meta)
 }
 
@@ -2316,7 +2555,7 @@ pub fn cached_or_read_rating(
 const MAX_QUEUED_READS: usize = 4096;
 
 struct WriteJob {
-    meta: ImageRatingMeta,
+    edit: MetaEdit,
     enable_sidecars: bool,
     preserve_mtime: bool,
 }
@@ -2464,7 +2703,7 @@ impl MetadataWorker {
                                 || {
                                     write_image_metadata(
                                         &path,
-                                        job.meta,
+                                        &job.edit,
                                         job.enable_sidecars,
                                         job.preserve_mtime,
                                     )
@@ -2571,19 +2810,23 @@ impl MetadataWorker {
     pub fn enqueue_write(
         &self,
         path: PathBuf,
-        meta: ImageRatingMeta,
+        edit: MetaEdit,
         enable_sidecars: bool,
         preserve_mtime: bool,
     ) {
         let (lock, cv) = &*self.inner;
         let mut guard = lock.lock().unwrap();
-        if !guard.write_jobs.contains_key(&path) {
-            guard.write_order.push_back(path.clone());
-        }
+        let edit = match guard.write_jobs.remove(&path) {
+            Some(waiting) => waiting.edit.then(edit),
+            None => {
+                guard.write_order.push_back(path.clone());
+                edit
+            }
+        };
         guard.write_jobs.insert(
             path,
             WriteJob {
-                meta,
+                edit,
                 enable_sidecars,
                 preserve_mtime,
             },
@@ -2626,7 +2869,7 @@ mod tests {
         for i in 0..5 {
             let path = dir.join(format!("{i}.jpg"));
             image::RgbImage::new(8, 8).save(&path).unwrap();
-            worker.enqueue_write(path, meta, false, false);
+            worker.enqueue_write(path, set(&meta), false, false);
         }
         assert!(worker.has_pending_writes());
         for _ in 0..5 {
@@ -2664,24 +2907,17 @@ mod tests {
 </x:xmpmeta>
 <?xpacket end="w"?>"#;
 
-        let patched = patch_xmp_packet(
-            Some(existing),
-            ImageRatingMeta {
-                rating: 4,
-                pick_label: PICK_ACCEPTED,
-            },
-        );
+        let wanted = ImageRatingMeta {
+            rating: 4,
+            pick_label: PICK_ACCEPTED,
+            tags: TagSet::new(["wildlife".to_string()]),
+            ..Default::default()
+        };
+        let patched = patch_xmp_packet(Some(existing), wanted.clone());
         assert!(patched.contains(r#"crs:Exposure2012="+0.50""#));
-        assert!(patched.contains("<rdf:li>wildlife</rdf:li>"));
+        assert!(patched.contains("wildlife"));
         assert!(!patched.contains(r#"xmp:Rating="2""#));
-        let parsed = parse_xmp_meta(&patched);
-        assert_eq!(
-            parsed,
-            ImageRatingMeta {
-                rating: 4,
-                pick_label: PICK_ACCEPTED
-            }
-        );
+        assert_eq!(parse_xmp_meta(&patched), wanted);
 
         // Regression test: prefix-colliding element/attribute names must NOT shadow real xmp:Rating!
         let tricky = r#"<rdf:Description custom:xmp:Rating="1" xmp:Rating="5">
@@ -2703,7 +2939,7 @@ mod tests {
 </rdf:RDF></x:xmpmeta>"#;
         let patched = patch_xmp_packet(
             Some(existing),
-            ImageRatingMeta { rating: 4, pick_label: PICK_NONE },
+            ImageRatingMeta { rating: 4, color: ColorLabel::Red, ..Default::default() },
         );
         let start = patched.find("<rdf:Description").unwrap();
         let head = &patched[start..start + xml_tag_len(&patched[start..]).unwrap()];
@@ -2722,10 +2958,10 @@ mod tests {
         image::RgbImage::from_pixel(8, 8, image::Rgb([9, 9, 9]))
             .save_with_format(&path, ImageFormat::Jpeg)
             .unwrap();
-        let rated = ImageRatingMeta { rating: 4, pick_label: PICK_NONE };
-        write_image_metadata(&path, rated, false, false).unwrap();
+        let rated = ImageRatingMeta { rating: 4, pick_label: PICK_NONE, ..Default::default() };
+        write_image_metadata(&path, &set(&rated), false, false).unwrap();
         let mut cache = HashMap::new();
-        assert_eq!(cached_or_read_rating(&mut cache, &path), Some(rated));
+        assert_eq!(cached_or_read_rating(&mut cache, &path), Some(rated.clone()));
         assert_eq!(cache.get(&path), Some(&rated));
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2737,7 +2973,20 @@ mod tests {
         fs::read(path).unwrap()
     }
 
-    const FOUR: ImageRatingMeta = ImageRatingMeta { rating: 4, pick_label: PICK_NONE };
+    fn four() -> ImageRatingMeta {
+        ImageRatingMeta { rating: 4, ..Default::default() }
+    }
+
+    /// Edit that writes every field of `meta`.
+    fn set(meta: &ImageRatingMeta) -> MetaEdit {
+        MetaEdit {
+            rating: Some(meta.rating),
+            pick_label: Some(meta.pick_label),
+            color: Some(meta.color.clone()),
+            add_tags: meta.tags.as_slice().to_vec(),
+            remove_tags: Vec::new(),
+        }
+    }
 
     #[test]
     fn damaged_output_never_replaces_an_image() {
@@ -2750,19 +2999,19 @@ mod tests {
             let old = fs::read(&path).unwrap();
             let kind = detect_container(&old);
             let new = match kind {
-                ContainerKind::Jpeg => write_jpeg_metadata(&old, FOUR),
-                ContainerKind::Png => write_png_metadata(&old, FOUR),
-                _ => write_webp_metadata(&old, FOUR),
+                ContainerKind::Jpeg => write_jpeg_metadata(&old, &four()),
+                ContainerKind::Png => write_png_metadata(&old, &four()),
+                _ => write_webp_metadata(&old, &four()),
             }
             .unwrap();
-            check_rewritten(kind, &old, &new, FOUR).unwrap();
-            let wrong = ImageRatingMeta { rating: 3, ..FOUR };
-            assert!(check_rewritten(kind, &old, &new, wrong).is_err());
-            assert!(check_rewritten(kind, &old, &old, FOUR).is_err());
-            assert!(check_rewritten(kind, &old, &[], FOUR).is_err());
-            assert!(check_rewritten(kind, &old, &new[..new.len() - 2], FOUR).is_err());
+            check_rewritten(kind, &old, &new, &four()).unwrap();
+            let wrong = ImageRatingMeta { rating: 3, ..four() };
+            assert!(check_rewritten(kind, &old, &new, &wrong).is_err());
+            assert!(check_rewritten(kind, &old, &old, &four()).is_err());
+            assert!(check_rewritten(kind, &old, &[], &four()).is_err());
+            assert!(check_rewritten(kind, &old, &new[..new.len() - 2], &four()).is_err());
             let half = new.len() / 2;
-            assert!(check_rewritten(kind, &old, &new[..half], FOUR).is_err());
+            assert!(check_rewritten(kind, &old, &new[..half], &four()).is_err());
             // Every flipped byte of the image data is noticed.
             let data = untouched_parts(kind, &old).unwrap().into_iter().max_by_key(|p| p.len());
             let data = data.unwrap();
@@ -2770,7 +3019,7 @@ mod tests {
             for i in (at..at + data.len()).step_by(7) {
                 let mut bad = new.clone();
                 bad[i] ^= 1;
-                assert!(check_rewritten(kind, &old, &bad, FOUR).is_err(), "{format:?} {i}");
+                assert!(check_rewritten(kind, &old, &bad, &four()).is_err(), "{format:?} {i}");
             }
         }
         let _ = fs::remove_dir_all(&dir);
@@ -2787,8 +3036,8 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"edited by someone else");
         fs::remove_file(&path).unwrap();
         assert_eq!(atomic_write_file(&path, b"x", false, before), Err(CHANGED_MEANWHILE.into()));
-        assert!(write_image_metadata(&path, FOUR, true, false).is_err());
-        assert!(write_image_metadata(&dir.join("gone.cr3"), FOUR, true, false).is_err());
+        assert!(write_image_metadata(&path, &set(&four()), true, false).is_err());
+        assert!(write_image_metadata(&dir.join("gone.cr3"), &set(&four()), true, false).is_err());
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 0, "no file comes back, nothing is left");
 
         // A new sidecar never replaces one that appeared in the meantime.
@@ -2811,7 +3060,7 @@ mod tests {
             "my notes",
         ] {
             fs::write(&xmp, text).unwrap();
-            assert!(write_image_metadata(&raw, FOUR, true, false).is_err(), "must refuse: {text}");
+            assert!(write_image_metadata(&raw, &set(&four()), true, false).is_err(), "must refuse: {text}");
             assert_eq!(fs::read_to_string(&xmp).unwrap(), text);
         }
         for text in [
@@ -2821,8 +3070,8 @@ mod tests {
             "<x:xmpmeta><rdf:RDF/></x:xmpmeta>",
         ] {
             fs::write(&xmp, text).unwrap();
-            write_image_metadata(&raw, FOUR, true, false).unwrap();
-            assert_eq!(read_image_metadata(&raw).unwrap(), FOUR);
+            write_image_metadata(&raw, &set(&four()), true, false).unwrap();
+            assert_eq!(read_image_metadata(&raw).unwrap(), four());
         }
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2878,8 +3127,8 @@ mod tests {
             crafted.extend_from_slice(&orig_png[pos..chunk_end]);
             pos = chunk_end;
         }
-        let patched = write_png_metadata(&crafted, FOUR).unwrap();
-        check_rewritten(ContainerKind::Png, &crafted, &patched, FOUR).unwrap();
+        let patched = write_png_metadata(&crafted, &four()).unwrap();
+        check_rewritten(ContainerKind::Png, &crafted, &patched, &four()).unwrap();
         assert!(patched.windows(7).any(|w| w == b"keep-me"));
         let fctl_pos = patched.windows(4).position(|w| w == b"fcTL").unwrap();
         let idat_pos = patched.windows(4).position(|w| w == b"IDAT").unwrap();
@@ -2911,17 +3160,17 @@ mod tests {
         let dir = temp_test_dir("locked");
         let path = dir.join("a.jpg");
         small_jpeg(&path);
-        write_image_metadata(&path, FOUR, false, false).unwrap();
+        write_image_metadata(&path, &set(&four()), false, false).unwrap();
         let bytes = fs::read(&path).unwrap();
         let mut cache = HashMap::new();
         let lock = fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
         assert_eq!(cached_or_read_rating(&mut cache, &path), None);
         assert!(cache.is_empty());
-        assert!(write_image_metadata(&path, ImageRatingMeta::default(), false, false).is_err());
+        assert!(write_image_metadata(&path, &set(&ImageRatingMeta::default()), false, false).is_err());
         drop(lock);
         // Readable, but not replaceable.
         let lock = fs::OpenOptions::new().read(true).share_mode(1).open(&path).unwrap();
-        assert!(write_image_metadata(&path, ImageRatingMeta::default(), false, false).is_err());
+        assert!(write_image_metadata(&path, &set(&ImageRatingMeta::default()), false, false).is_err());
         drop(lock);
         let set_read_only = |on| {
             let mut p = fs::metadata(&path).unwrap().permissions();
@@ -2929,7 +3178,7 @@ mod tests {
             fs::set_permissions(&path, p).unwrap();
         };
         set_read_only(true);
-        assert!(write_image_metadata(&path, ImageRatingMeta::default(), false, false).is_err());
+        assert!(write_image_metadata(&path, &set(&ImageRatingMeta::default()), false, false).is_err());
         set_read_only(false);
         assert_eq!(fs::read(&path).unwrap(), bytes);
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "no temp file stays behind");
@@ -2962,7 +3211,7 @@ mod tests {
                 .unwrap();
             }
             for preserve in [true, false] {
-                write_image_metadata(&path, FOUR, false, preserve).unwrap();
+                write_image_metadata(&path, &set(&four()), false, preserve).unwrap();
                 let m = fs::metadata(&path).unwrap();
                 assert_eq!(m.created().unwrap(), old);
                 assert_eq!(m.modified().unwrap() == old, preserve);
@@ -2970,7 +3219,7 @@ mod tests {
                 if with_stream {
                     assert_eq!(fs::read(&stream).unwrap(), b"[ZoneTransfer]");
                 }
-                assert_eq!(read_image_metadata(&path).unwrap(), FOUR);
+                assert_eq!(read_image_metadata(&path).unwrap(), four());
             }
         }
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
@@ -3046,7 +3295,7 @@ mod tests {
         let entry = mpf_header + 26 + 16 + 8;
         jpg[entry..entry + 4].copy_from_slice(&((preview_at - mpf_header) as u32).to_le_bytes());
 
-        let out = write_jpeg_metadata(&jpg, ImageRatingMeta { rating: 3, pick_label: PICK_NONE })
+        let out = write_jpeg_metadata(&jpg, &ImageRatingMeta { rating: 3, pick_label: PICK_NONE, ..Default::default() })
             .unwrap();
         let find = |needle: &[u8]| out.windows(needle.len()).position(|w| w == needle);
         let header = find(b"MPF\0").unwrap() + 4;
@@ -3063,8 +3312,8 @@ mod tests {
         jxl.extend_from_slice(&JXL_FTYP_BOX);
         push_isom_box(&mut jxl, b"xml ", b"<project>notes</project>");
         push_isom_box(&mut jxl, b"jxlc", &[0xFF, 0x0A]);
-        let meta = ImageRatingMeta { rating: 2, pick_label: PICK_NONE };
-        let out = write_jxl_metadata(&jxl, ContainerKind::JxlContainer, meta).unwrap();
+        let meta = ImageRatingMeta { rating: 2, pick_label: PICK_NONE, ..Default::default() };
+        let out = write_jxl_metadata(&jxl, ContainerKind::JxlContainer, &meta).unwrap();
         assert!(out.windows(24).any(|w| w == b"<project>notes</project>"));
         assert_eq!(parse_xmp_meta(&read_jxl_exif_xmp(&out).1.unwrap()).rating, 2);
 
@@ -3072,7 +3321,7 @@ mod tests {
         let compressed = [PNG_XMP_KEYWORD, &[0, 1, 0, 0, 0, 0x78, 0x9C]].concat();
         push_png_chunk(&mut png, b"iTXt", &compressed);
         push_png_chunk(&mut png, b"IEND", &[]);
-        assert!(write_png_metadata(&png, meta).is_err());
+        assert!(write_png_metadata(&png, &meta).is_err());
     }
 
     #[test]
@@ -3087,15 +3336,15 @@ mod tests {
         jpg.extend_from_slice(&((payload.len() + 2) as u16).to_be_bytes());
         jpg.extend_from_slice(&payload);
         jpg.extend_from_slice(&[0xFF, 0xD9]);
-        assert!(write_jpeg_metadata(&jpg, ImageRatingMeta::default()).is_err());
+        assert!(write_jpeg_metadata(&jpg, &ImageRatingMeta::default()).is_err());
 
         let dir = temp_test_dir("bad_sidecar");
         let raw = dir.join("a.cr3");
         let sidecar = dir.join("a.xmp");
         fs::write(&raw, b"raw").unwrap();
         fs::write(&sidecar, [0xFF, 0xFE, b'<', 0]).unwrap();
-        let meta = ImageRatingMeta { rating: 3, pick_label: PICK_NONE };
-        assert!(write_image_metadata(&raw, meta, true, false).is_err());
+        let meta = ImageRatingMeta { rating: 3, pick_label: PICK_NONE, ..Default::default() };
+        assert!(write_image_metadata(&raw, &set(&meta), true, false).is_err());
         assert_eq!(fs::read(&sidecar).unwrap(), [0xFF, 0xFE, b'<', 0]);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -3110,7 +3359,7 @@ mod tests {
         fs::write(&png, &bytes).unwrap();
         fs::write(dir.join("a.xmp"), r#"<rdf:Description xmp:Rating="5"/>"#).unwrap();
 
-        write_image_metadata(&png, ImageRatingMeta::default(), false, false).unwrap();
+        write_image_metadata(&png, &set(&ImageRatingMeta::default()), false, false).unwrap();
         assert!(fs::read(&png).unwrap().ends_with(b"APPENDED-DATA"));
         assert_eq!(read_image_metadata(&png).unwrap(), ImageRatingMeta::default());
         let _ = fs::remove_dir_all(&dir);
@@ -3175,8 +3424,9 @@ mod tests {
             let wanted = ImageRatingMeta {
                 rating: 4,
                 pick_label: PICK_ACCEPTED,
+                ..Default::default()
             };
-            let outcome = write_image_metadata(&p, wanted, false, true).unwrap();
+            let outcome = write_image_metadata(&p, &set(&wanted), false, true).unwrap();
             assert_eq!(outcome, WriteOutcome::WrittenEmbedded);
             assert_eq!(read_image_metadata(&p).unwrap(), wanted);
 
@@ -3193,8 +3443,9 @@ mod tests {
             let cleared = ImageRatingMeta {
                 rating: 0,
                 pick_label: PICK_NONE,
+                ..Default::default()
             };
-            write_image_metadata(&p, cleared, false, true).unwrap();
+            write_image_metadata(&p, &set(&cleared), false, true).unwrap();
             assert_eq!(read_image_metadata(&p).unwrap(), cleared);
         }
         let _ = fs::remove_dir_all(&dir);
@@ -3225,8 +3476,9 @@ mod tests {
             let wanted = ImageRatingMeta {
                 rating: 5,
                 pick_label: PICK_REJECTED,
+                ..Default::default()
             };
-            let outcome = write_image_metadata(&dst, wanted, false, true).unwrap();
+            let outcome = write_image_metadata(&dst, &set(&wanted), false, true).unwrap();
             assert_eq!(outcome, WriteOutcome::WrittenEmbedded);
             assert_eq!(read_image_metadata(&dst).unwrap(), wanted);
 
@@ -3245,14 +3497,15 @@ mod tests {
             let wanted = ImageRatingMeta {
                 rating: 3,
                 pick_label: PICK_ACCEPTED,
+                ..Default::default()
             };
             assert_eq!(
-                write_image_metadata(&raw_dst, wanted, false, true).unwrap(),
+                write_image_metadata(&raw_dst, &set(&wanted), false, true).unwrap(),
                 WriteOutcome::SkippedSidecarsDisabled
             );
             assert!(!raw_dst.with_extension("xmp").exists());
 
-            let out = write_image_metadata(&raw_dst, wanted, true, true).unwrap();
+            let out = write_image_metadata(&raw_dst, &set(&wanted), true, true).unwrap();
             assert!(matches!(out, WriteOutcome::WrittenSidecar(_)));
             assert_eq!(read_image_metadata(&raw_dst).unwrap(), wanted);
         }
@@ -3273,6 +3526,7 @@ mod tests {
         let meta = ImageRatingMeta {
             rating: 4,
             pick_label: PICK_ACCEPTED,
+            ..Default::default()
         };
         for name in [
             "DSC05828.JPG",
@@ -3283,18 +3537,18 @@ mod tests {
             if src.is_file() {
                 let dst = out_dir.join(name);
                 fs::copy(&src, &dst).unwrap();
-                write_image_metadata(&dst, meta, false, true).unwrap();
+                write_image_metadata(&dst, &set(&meta), false, true).unwrap();
             }
         }
         // Synthetic PNG and WebP
         let img = RgbaImage::from_pixel(16, 16, Rgba([20, 140, 220, 255]));
         let png_p = out_dir.join("sample.png");
         img.save_with_format(&png_p, ImageFormat::Png).unwrap();
-        write_image_metadata(&png_p, meta, false, true).unwrap();
+        write_image_metadata(&png_p, &set(&meta), false, true).unwrap();
 
         let webp_p = out_dir.join("sample.webp");
         img.save_with_format(&webp_p, ImageFormat::WebP).unwrap();
-        write_image_metadata(&webp_p, meta, false, true).unwrap();
+        write_image_metadata(&webp_p, &set(&meta), false, true).unwrap();
 
         // CR3 sidecar sample
         let cr3_src = assets.join("1L3A0089.CR3");
@@ -3303,14 +3557,95 @@ mod tests {
             fs::copy(&cr3_src, &cr3_dst).unwrap();
             write_image_metadata(
                 &cr3_dst,
-                ImageRatingMeta {
+                &set(&ImageRatingMeta {
                     rating: 5,
                     pick_label: PICK_REJECTED,
-                },
+                    ..Default::default()
+                }),
                 true,
                 true,
             )
             .unwrap();
         }
+    }
+
+    #[test]
+    fn edits_combine_and_touch_only_their_fields() {
+        let tags = |t: &[&str]| TagSet::new(t.iter().map(|t| t.to_string()));
+        let a = ImageRatingMeta { rating: 2, tags: tags(&["A", "B"]), ..Default::default() };
+        let b = ImageRatingMeta { rating: 2, color: ColorLabel::Red, tags: tags(&["B", "C"]), ..Default::default() };
+        let c = ImageRatingMeta { rating: 5, tags: tags(&["a", "B"]), ..Default::default() };
+        let (ab, bc) = (MetaEdit::between(&a, &b), MetaEdit::between(&b, &c));
+        assert_eq!((ab.rating, ab.pick_label), (None, None));
+        assert_eq!(ab.apply(&a), b);
+        // Another program has changed other fields in the meantime.
+        let meanwhile = ImageRatingMeta { rating: 4, pick_label: PICK_ACCEPTED, tags: tags(&["A", "X"]), ..Default::default() };
+        let merged = ab.apply(&meanwhile);
+        assert_eq!((merged.rating, merged.pick_label), (4, PICK_ACCEPTED));
+        assert_eq!(merged.tags, tags(&["C", "X"]));
+        assert_eq!(ab.clone().then(bc.clone()).apply(&a), bc.apply(&ab.apply(&a)));
+        assert_eq!(ab.then(bc).add_tags, ["a"]);
+    }
+
+    #[test]
+    fn tags_and_labels_round_trip_in_every_container() {
+        let dir = temp_test_dir("tags");
+        let edit = MetaEdit {
+            color: Some(ColorLabel::Green),
+            add_tags: vec!["Places/Österreich".into(), "Owl".into()],
+            ..Default::default()
+        };
+        for name in ["a.jpg", "a.png", "a.webp", "b.tif"] {
+            let path = dir.join(name);
+            image::DynamicImage::new_rgb8(8, 8).save(&path).unwrap();
+            let pixels = decode_file(&path).unwrap();
+            let before = fs::read(&path).unwrap();
+            write_image_metadata(&path, &edit, true, false).unwrap();
+            let meta = read_image_metadata(&path).unwrap();
+            assert_eq!((meta.rating, meta.color.clone()), (0, ColorLabel::Green), "{name}");
+            assert_eq!(meta.tags.as_slice(), ["Owl", "Places/Österreich"]);
+            assert!(decode_file(&path).unwrap().bgra == pixels.bgra);
+            if name.ends_with("tif") {
+                assert_eq!(fs::read(&path).unwrap(), before, "tags of TIFF files go into a sidecar");
+            }
+            // Stars leave tags alone, and the other way round.
+            write_image_metadata(&path, &MetaEdit { rating: Some(3), ..Default::default() }, true, false).unwrap();
+            let gone = MetaEdit { remove_tags: vec!["owl".into()], ..Default::default() };
+            write_image_metadata(&path, &gone, true, false).unwrap();
+            let meta = read_image_metadata(&path).unwrap();
+            assert_eq!((meta.rating, meta.tags.as_slice()), (3, &["Places/Österreich".to_string()][..]));
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pending_flag_survives_a_star_edit() {
+        let xmp = r#"<rdf:RDF xmlns:rdf="r"><rdf:Description xmp:Rating="2" digiKam:PickLabel="2"/></rdf:RDF>"#;
+        let meta = parse_xmp_meta(xmp);
+        assert_eq!(meta.format_flag(), None);
+        let out = patch_xmp_packet(Some(xmp), ImageRatingMeta { rating: 5, ..meta });
+        assert!(out.contains(r#"digiKam:PickLabel="2""#) && out.contains(r#"xmp:Rating="5""#));
+    }
+
+    #[test]
+    fn explorer_keywords_are_read_and_removed_in_place() {
+        // One IFD0 entry `XPKeywords` = "Old;Owl", with a value elsewhere in the file.
+        let text: Vec<u8> =
+            "Old;Owl\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let mut tiff = b"II\x2a\0\x08\0\0\0\x01\0".to_vec();
+        tiff.extend([0x9E, 0x9C, 1, 0, text.len() as u8, 0, 0, 0, 26, 0, 0, 0, 0, 0, 0, 0]);
+        tiff.extend(&text);
+        tiff.extend(b"rest");
+        assert_eq!(read_xp_keywords(&tiff), ["Old", "Owl"]);
+        assert_eq!(embedded_meta(Some(&tiff), None).tags.as_slice(), ["Old", "Owl"]);
+        let keep = |t: &[&str]| ImageRatingMeta {
+            tags: TagSet::new(t.iter().map(|t| t.to_string())),
+            ..Default::default()
+        };
+        assert_eq!(patch_exif(Some(&tiff), &keep(&["Old", "Animals/Owl"])), tiff);
+        let one = patch_exif(Some(&tiff), &keep(&["Animals/Owl"]));
+        assert_eq!(read_xp_keywords(&one), ["Owl"]);
+        assert!(one.len() == tiff.len() && one.ends_with(b"rest"));
+        assert!(read_xp_keywords(&patch_exif(Some(&tiff), &keep(&[]))).is_empty());
     }
 }

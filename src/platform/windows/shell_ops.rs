@@ -79,6 +79,11 @@ pub fn run_file_op(
     sidecars: &[PathBuf],
     on_check: &mut dyn FnMut(usize, usize),
 ) -> Result<bool, String> {
+    if let Some(job) = op.job() {
+        let mut result = Ok(());
+        run_while_pumping(|| result = job(), || {});
+        return result.map(|()| true);
+    }
     let files: Vec<PathBuf> = op
         .paths
         .iter()
@@ -92,6 +97,7 @@ pub fn run_file_op(
     let missing = files.len() < op.paths.len() + sidecars.len();
     let done = match &op.kind {
         FileOpKind::Recycle => recycle(hwnd, &files)?,
+        FileOpKind::Rename(_) | FileOpKind::Export(_) => true,
         FileOpKind::Move(dest) => transfer(hwnd, &files, dest, false, on_check)?,
         FileOpKind::Copy(dest) => transfer(hwnd, &files, dest, true, on_check)?,
     };

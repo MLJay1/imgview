@@ -13,11 +13,16 @@ where
     F: FnOnce(FileOp, Result<(), String>) + Send + 'static,
 {
     std::thread::spawn(move || {
+        if let Some(result) = op.job().map(|job| job()) {
+            on_done(op, result);
+            return;
+        }
         let mut files = op.paths.clone();
         files.extend(op.sidecars());
         let result = match &op.kind {
             FileOpKind::Move(dest) => summarize(transfer_files(&files, dest, false)),
             FileOpKind::Copy(dest) => summarize(transfer_files(&files, dest, true)),
+            FileOpKind::Rename(_) | FileOpKind::Export(_) => Ok(()),
             FileOpKind::Recycle => {
                 // One missing file would make the whole batch fail.
                 files.retain(|f| f.symlink_metadata().is_ok());

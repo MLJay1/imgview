@@ -1,23 +1,20 @@
 use crate::core::cache::CacheKey;
-use crate::core::canvas::{CanvasCamera, ViewTransform, ViewportRect};
-use crate::core::config::{
-    AccentColor, AppConfig, CanvasBackground, DoubleClickAction, FileManagerPreference,
-    TrackpadZoomModifier, WheelBehavior,
-};
+use crate::core::canvas::{CanvasCamera, ImageView, ViewTransform, ViewportRect};
+use crate::core::compare::{PaneFrame, LABEL_H};
+use crate::core::config::AppConfig;
 use crate::core::decode::{DecodeMode, ImageMeta};
-use crate::core::folder::{FilterOption, GalleryFilter};
+use crate::core::folder::{FolderIndex, GalleryFilter};
 use crate::core::histogram::HistogramData;
 use crate::core::metadata::{ImageRatingMeta, PICK_ACCEPTED, PICK_REJECTED};
 use crate::core::overview::{check_rect, OverviewFrame, OverviewHit, OVERVIEW_BAR_HEIGHT_DIP};
+use crate::core::paint::{Ink, Panel, Shape, TextStyle};
+use crate::core::theme::{Rgba, Theme, ThemeCache};
 use crate::core::thumbnails::DecodedThumbnail;
 use crate::core::ui::{
-    compute_filter_menu_layout, compute_search_bar_layout, compute_settings_layout,
-    compute_sort_menu_layout, sort_menu_footer,
-    fill_src_rect_for_bounds, fit_rect_inside, format_exposure_summary, format_file_size,
-    ordered_titlebar_fields, truncate_middle, DipRect, FilterMenuHit, FilterMenuState,
-    GalleryItemLayout, GalleryState, SearchBarState, SortMenuState, SettingsHit, SettingsState, SettingsTab, ToolbarIcon, ToolbarLayout,
-    TooltipState, GALLERY_HEIGHT_DIP, SEARCH_BAR_HEIGHT_DIP, SEPARATORS, TITLEBAR_ROW_H_DIP,
-    TITLEBAR_ROW_PITCH_DIP, TOOLBAR_HEIGHT_DIP,
+    compute_search_bar_layout, empty_canvas_hint, fill_src_rect_for_bounds, fit_rect_inside,
+    format_exposure_summary, format_file_size, format_label_and_tags, truncate_middle, DipRect,
+    GalleryItemLayout, GalleryState, SearchBarState, ToolbarIcon, ToolbarLayout, TooltipState,
+    GALLERY_HEIGHT_DIP, SEARCH_BAR_HEIGHT_DIP, TOOLBAR_HEIGHT_DIP,
 };
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -27,7 +24,7 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, D2D1_ANTIALIAS_MODE_ALIASED, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+    D2D1CreateFactory, D2D1_ANTIALIAS_MODE_ALIASED,
     D2D1_BITMAP_BRUSH_PROPERTIES1, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_CPU_READ,
     D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
     D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_NONE,
@@ -138,16 +135,8 @@ struct LazyTextResources {
     small_left: IDWriteTextFormat,
 }
 
-struct DeviceResources {
-    d3d_device: ID3D11Device,
-    dxgi_device3: Option<IDXGIDevice3>,
-    _d2d_factory: ID2D1Factory1,
-    d2d_device: ID2D1Device,
-    d2d_context: ID2D1DeviceContext,
-    swap_chain: Option<IDXGISwapChain1>,
-    /// Allocated back buffer size; larger than the window while it is being resized.
-    buffer_px: (u32, u32),
-    target_bitmap: Option<ID2D1Bitmap1>,
+/// All but the last five are recoloured by `set_theme`.
+struct Brushes {
     bar_brush: ID2D1SolidColorBrush,
     border_brush: ID2D1SolidColorBrush,
     text_brush: ID2D1SolidColorBrush,
@@ -165,10 +154,80 @@ struct DeviceResources {
     pick_green_brush: ID2D1SolidColorBrush,
     reject_red_brush: ID2D1SolidColorBrush,
     star_gold_brush: ID2D1SolidColorBrush,
+    /// Recoloured for every use; for the few colours that aren't part of the theme.
+    any_brush: ID2D1SolidColorBrush,
     hist_r_brush: ID2D1SolidColorBrush,
     hist_g_brush: ID2D1SolidColorBrush,
     hist_b_brush: ID2D1SolidColorBrush,
     hist_luma_brush: ID2D1SolidColorBrush,
+}
+
+impl Brushes {
+    unsafe fn new(ctx: &ID2D1DeviceContext) -> Result<Self> {
+        let colored = |r, g, b, a| unsafe { ctx.CreateSolidColorBrush(&rgba(r, g, b, a), None) };
+        let brush = || colored(1.0, 1.0, 1.0, 1.0);
+        Ok(Self {
+            bar_brush: brush()?,
+            border_brush: brush()?,
+            text_brush: brush()?,
+            text_muted_brush: brush()?,
+            icon_brush: brush()?,
+            icon_dim_brush: brush()?,
+            hover_brush: brush()?,
+            accent_fill_brush: brush()?,
+            accent_border_brush: brush()?,
+            modal_backdrop_brush: brush()?,
+            modal_card_brush: brush()?,
+            pill_bg_brush: brush()?,
+            toast_bg_brush: brush()?,
+            badge_bg_brush: brush()?,
+            pick_green_brush: brush()?,
+            reject_red_brush: brush()?,
+            star_gold_brush: brush()?,
+            any_brush: brush()?,
+            hist_r_brush: colored(0.95, 0.34, 0.34, 0.85)?,
+            hist_g_brush: colored(0.32, 0.85, 0.44, 0.85)?,
+            hist_b_brush: colored(0.34, 0.62, 0.98, 0.85)?,
+            hist_luma_brush: colored(0.92, 0.93, 0.96, 0.68)?,
+        })
+    }
+
+    fn set_theme(&self, t: &Theme) {
+        for (brush, [r, g, b, a]) in [
+            (&self.bar_brush, t.bar),
+            (&self.border_brush, t.border),
+            (&self.text_brush, t.text),
+            (&self.text_muted_brush, t.muted),
+            (&self.icon_brush, t.icon),
+            (&self.icon_dim_brush, t.dim),
+            (&self.hover_brush, t.hover),
+            (&self.accent_fill_brush, t.accent_fill),
+            (&self.accent_border_brush, t.accent_border),
+            (&self.modal_backdrop_brush, t.backdrop),
+            (&self.modal_card_brush, t.card),
+            (&self.pill_bg_brush, t.pill),
+            (&self.toast_bg_brush, t.toast),
+            (&self.badge_bg_brush, t.badge),
+            (&self.pick_green_brush, t.green),
+            (&self.reject_red_brush, t.red),
+            (&self.star_gold_brush, t.gold),
+        ] {
+            unsafe { brush.SetColor(&rgba(r, g, b, a)) };
+        }
+    }
+}
+
+struct DeviceResources {
+    d3d_device: ID3D11Device,
+    dxgi_device3: Option<IDXGIDevice3>,
+    _d2d_factory: ID2D1Factory1,
+    d2d_device: ID2D1Device,
+    d2d_context: ID2D1DeviceContext,
+    swap_chain: Option<IDXGISwapChain1>,
+    /// Allocated back buffer size; larger than the window while it is being resized.
+    buffer_px: (u32, u32),
+    target_bitmap: Option<ID2D1Bitmap1>,
+    brushes: Brushes,
     checker_brush: Option<ID2D1BitmapBrush1>,
 }
 
@@ -184,14 +243,13 @@ pub struct RenderFrameParams<'a> {
     pub hovered_toolbar: Option<ToolbarIcon>,
     pub gallery_items: &'a [PathBuf],
     pub gallery_total_count: usize,
+    pub index: &'a FolderIndex,
     pub gallery_filter: &'a GalleryFilter,
-    pub filter_menu: &'a FilterMenuState,
-    pub sort_menu: &'a SortMenuState,
+    pub panels: &'a [Panel],
     pub search_bar: &'a SearchBarState,
     pub active_folder_index: Option<usize>,
     pub ratings: &'a HashMap<PathBuf, ImageRatingMeta>,
     pub gallery_state: &'a GalleryState,
-    pub settings: &'a SettingsState,
     pub info_hud_visible: bool,
     pub current_path: Option<&'a Path>,
     pub current_meta: Option<&'a ImageMeta>,
@@ -204,6 +262,8 @@ pub struct RenderFrameParams<'a> {
     pub suppress_empty_prompt: bool,
     /// Set while the folder overview covers the canvas and gallery strip.
     pub overview: Option<OverviewFrame<'a>>,
+    /// Set while the light table covers everything.
+    pub compared: Option<&'a [PaneFrame<'a>]>,
 }
 
 pub struct D2DRenderer {
@@ -218,8 +278,12 @@ pub struct D2DRenderer {
     thumb_cache: HashMap<PathBuf, CachedThumbEntry>,
     thumb_use_tick: std::cell::Cell<u64>,
     overview_thumbs: HashMap<PathBuf, OverviewThumb>,
+    /// The images on the light table.
+    compared_images: HashMap<PathBuf, ID2D1Bitmap1>,
     overview_thumb_bytes: usize,
     text_res: Option<LazyTextResources>,
+    themes: ThemeCache,
+    theme: Theme,
     width_px: u32,
     height_px: u32,
     dpi: f32,
@@ -437,28 +501,7 @@ impl DeviceResources {
             let d2d_context = d2d_device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
             d2d_context.SetDpi(dpi, dpi);
 
-            let bar_brush = d2d_context.CreateSolidColorBrush(&rgba(0.145, 0.148, 0.168, 1.0), None)?;
-            let border_brush = d2d_context.CreateSolidColorBrush(&rgba(0.225, 0.230, 0.260, 1.0), None)?;
-            let text_brush = d2d_context.CreateSolidColorBrush(&rgba(0.90, 0.92, 0.95, 1.0), None)?;
-            let text_muted_brush = d2d_context.CreateSolidColorBrush(&rgba(0.62, 0.65, 0.70, 1.0), None)?;
-            let icon_brush = d2d_context.CreateSolidColorBrush(&rgba(0.86, 0.88, 0.92, 1.0), None)?;
-            let icon_dim_brush = d2d_context.CreateSolidColorBrush(&rgba(0.42, 0.44, 0.49, 1.0), None)?;
-            let hover_brush = d2d_context.CreateSolidColorBrush(&rgba(0.24, 0.25, 0.29, 1.0), None)?;
-            // Windows 11 Fluent dark accent blue (matching your ImageGlass screenshot!)
-            let accent_fill_brush = d2d_context.CreateSolidColorBrush(&rgba(0.14, 0.33, 0.52, 0.85), None)?;
-            let accent_border_brush = d2d_context.CreateSolidColorBrush(&rgba(0.28, 0.58, 0.88, 1.0), None)?;
-            let modal_backdrop_brush = d2d_context.CreateSolidColorBrush(&rgba(0.0, 0.0, 0.0, 0.52), None)?;
-            let modal_card_brush = d2d_context.CreateSolidColorBrush(&rgba(0.155, 0.158, 0.180, 1.0), None)?;
-            let pill_bg_brush = d2d_context.CreateSolidColorBrush(&rgba(0.20, 0.21, 0.24, 1.0), None)?;
-            let toast_bg_brush = d2d_context.CreateSolidColorBrush(&rgba(0.12, 0.13, 0.15, 0.94), None)?;
-            let badge_bg_brush = d2d_context.CreateSolidColorBrush(&rgba(0.06, 0.06, 0.08, 0.80), None)?;
-            let pick_green_brush = d2d_context.CreateSolidColorBrush(&rgba(0.20, 0.78, 0.46, 0.95), None)?;
-            let reject_red_brush = d2d_context.CreateSolidColorBrush(&rgba(0.90, 0.30, 0.32, 0.95), None)?;
-            let star_gold_brush = d2d_context.CreateSolidColorBrush(&rgba(0.98, 0.78, 0.22, 0.95), None)?;
-            let hist_r_brush = d2d_context.CreateSolidColorBrush(&rgba(0.95, 0.34, 0.34, 0.85), None)?;
-            let hist_g_brush = d2d_context.CreateSolidColorBrush(&rgba(0.32, 0.85, 0.44, 0.85), None)?;
-            let hist_b_brush = d2d_context.CreateSolidColorBrush(&rgba(0.34, 0.62, 0.98, 0.85), None)?;
-            let hist_luma_brush = d2d_context.CreateSolidColorBrush(&rgba(0.92, 0.93, 0.96, 0.68), None)?;
+            let brushes = Brushes::new(&d2d_context)?;
 
             let mut res = Self {
                 d3d_device,
@@ -469,27 +512,7 @@ impl DeviceResources {
                 swap_chain: Some(swap_chain),
                 buffer_px: (width_px, height_px),
                 target_bitmap: None,
-                bar_brush,
-                border_brush,
-                text_brush,
-                text_muted_brush,
-                icon_brush,
-                icon_dim_brush,
-                hover_brush,
-                accent_fill_brush,
-                accent_border_brush,
-                modal_backdrop_brush,
-                modal_card_brush,
-                pill_bg_brush,
-                toast_bg_brush,
-                badge_bg_brush,
-                pick_green_brush,
-                reject_red_brush,
-                star_gold_brush,
-                hist_r_brush,
-                hist_g_brush,
-                hist_b_brush,
-                hist_luma_brush,
+                brushes,
                 checker_brush: None,
             };
             res.bind_backbuffer(dpi)?;
@@ -581,8 +604,11 @@ impl D2DRenderer {
                 thumb_cache: HashMap::new(),
                 thumb_use_tick: std::cell::Cell::new(0),
                 overview_thumbs: HashMap::new(),
+                compared_images: HashMap::new(),
                 overview_thumb_bytes: 0,
                 text_res: None,
+                themes: ThemeCache::default(),
+                theme: Theme::new(&AppConfig::default()),
                 width_px,
                 height_px,
                 dpi,
@@ -600,8 +626,10 @@ impl D2DRenderer {
         self.thumb_cache.clear();
         self.overview_thumbs.clear();
         self.overview_thumb_bytes = 0;
+        self.compared_images.clear();
         // Drop the old flip-model IDXGISwapChain1 and D3D/D2D devices BEFORE recreating on `self.hwnd`!
         self.dev.0 = None;
+        self.themes = ThemeCache::default();
         unsafe {
             self.dev.0 = Some(DeviceResources::new(
                 self.hwnd,
@@ -620,6 +648,11 @@ impl D2DRenderer {
         } else {
             Err(Error::from(DXGI_ERROR_DEVICE_REMOVED))
         }
+    }
+
+    /// The colours of the last frame.
+    pub fn theme(&self) -> &Theme {
+        &self.theme
     }
 
     pub fn clear_thumbnails(&mut self) {
@@ -1304,6 +1337,71 @@ impl D2DRenderer {
         Ok(())
     }
 
+    /// Keeps exactly the images of the open light table on the graphics card.
+    fn sync_compared_images(&mut self, panes: &[PaneFrame<'_>]) {
+        self.compared_images.retain(|path, _| panes.iter().any(|pane| pane.path == path));
+        for pane in panes {
+            let Some(image) = pane.pixels else { continue };
+            let uploaded = unsafe {
+                upload_bgra_to_d2d_bitmap(
+                    &self.dev.d3d_device,
+                    &self.dev.d2d_context,
+                    pane.view.size.0,
+                    pane.view.size.1,
+                    &image.bgra,
+                    pane.view.has_alpha,
+                )
+            };
+            if let Ok(bitmap) = uploaded {
+                self.compared_images.insert(pane.path.to_path_buf(), bitmap);
+            }
+        }
+    }
+
+    /// Draws an image into a part of the canvas, in physical pixels.
+    unsafe fn draw_image(&self, bitmap: &ID2D1Bitmap1, view: &ImageView, p: &RenderFrameParams<'_>) {
+        let ctx = &self.dev.d2d_context;
+        let &ImageView { viewport: viewport_px, camera, transform, size: (tex_w, tex_h), has_alpha } = view;
+        let checkered = has_alpha && p.config.checkerboard_transparency;
+        let clip_px = D2D_RECT_F {
+            left: viewport_px.x,
+            top: viewport_px.y,
+            right: viewport_px.x + viewport_px.width,
+            bottom: viewport_px.y + viewport_px.height,
+        };
+        let dst_rect = D2D_RECT_F {
+            left: -(tex_w as f32) * 0.5,
+            top: -(tex_h as f32) * 0.5,
+            right: (tex_w as f32) * 0.5,
+            bottom: (tex_h as f32) * 0.5,
+        };
+        let src_rect = D2D_RECT_F {
+            left: 0.0,
+            top: 0.0,
+            right: tex_w as f32,
+            bottom: tex_h as f32,
+        };
+        let interp = if camera.zoom > 2.0 {
+            D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR
+        } else if camera.zoom < 1.0 && !p.interactive_motion {
+            D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC
+        } else {
+            D2D1_INTERPOLATION_MODE_LINEAR
+        };
+        unsafe {
+            ctx.SetTransform(&Matrix3x2::identity());
+            ctx.PushAxisAlignedClip(&clip_px, D2D1_ANTIALIAS_MODE_ALIASED);
+            if checkered && let Some(checker) = &self.dev.checker_brush {
+                let (ew, eh) = transform.effective_dimensions(tex_w, tex_h);
+                let (l, t, r, b) = camera.image_screen_bounds(ew, eh, viewport_px);
+                ctx.FillRectangle(&D2D_RECT_F { left: l, top: t, right: r, bottom: b }, checker);
+            }
+            ctx.SetTransform(&build_canvas_matrix(&camera, transform, viewport_px));
+            ctx.DrawBitmap(bitmap, Some(&dst_rect), 1.0, interp, Some(&src_rect), None);
+            ctx.PopAxisAlignedClip();
+        }
+    }
+
     pub fn render(&mut self, p: &RenderFrameParams<'_>) -> Result<RenderOutcome> {
         if self.ensure_device().is_err() {
             return Ok(RenderOutcome::DeviceLost);
@@ -1311,17 +1409,20 @@ impl D2DRenderer {
         let show_gallery = p.show_gallery;
         let show_toolbar = p.show_toolbar;
         let viewport_px = self.canvas_viewport_px(show_toolbar, show_gallery);
+        self.sync_compared_images(p.compared.unwrap_or_default());
         let needs_checker = self.current_image.is_some()
             && p.img_has_alpha
             && p.config.checkerboard_transparency;
-        if needs_checker {
+        if needs_checker || p.compared.is_some() {
             let _ = unsafe { self.dev.ensure_checker_brush() };
         }
         let show_empty_text =
             self.current_image.is_none() && (p.status_hint.is_some() || !p.suppress_empty_prompt);
         let show_filter_badge =
-            p.gallery_filter.is_active() && !p.filter_menu.open && p.overview.is_none();
-        let bottom_bar_h = if p.overview.is_some() {
+            p.gallery_filter.is_active() && p.panels.is_empty() && p.overview.is_none();
+        let bottom_bar_h = if p.compared.is_some() {
+            LABEL_H
+        } else if p.overview.is_some() {
             OVERVIEW_BAR_HEIGHT_DIP
         } else if show_gallery {
             GALLERY_HEIGHT_DIP
@@ -1331,13 +1432,11 @@ impl D2DRenderer {
         if show_empty_text
             || show_gallery
             || show_filter_badge
-            || p.filter_menu.open
-            || p.sort_menu.open
+            || !p.panels.is_empty()
             || p.search_bar.open
             || p.info_hud_visible
             || p.toast_message.is_some()
             || p.tooltip.is_some()
-            || p.settings.open
             || p.overview.is_some()
         {
             let _ = self.ensure_text_resources();
@@ -1345,87 +1444,47 @@ impl D2DRenderer {
 
         let (client_w_dip, client_h_dip) = self.client_size_dip();
 
+        let (theme, is_new) = self.themes.update(p.config);
+        if is_new {
+            self.theme = theme;
+            self.dev.brushes.set_theme(&theme);
+        }
+
         unsafe {
             let ctx = &self.dev.d2d_context;
-            let acc_fill = p.config.accent_color.fill_rgba();
-            let acc_border = p.config.accent_color.border_rgba();
-            self.dev
-                .accent_fill_brush
-                .SetColor(&rgba(acc_fill[0], acc_fill[1], acc_fill[2], acc_fill[3]));
-            self.dev.accent_border_brush.SetColor(&rgba(
-                acc_border[0],
-                acc_border[1],
-                acc_border[2],
-                acc_border[3],
-            ));
-
             ctx.BeginDraw();
 
             // --- Pass 1: Physical-pixel space for razor-sharp 1:1 image canvas ---
             ctx.SetDpi(96.0, 96.0);
             ctx.SetTransform(&Matrix3x2::identity());
-            let bg = p.config.canvas_background.rgba();
+            let bg = self.theme.canvas;
             ctx.Clear(Some(&rgba(bg[0], bg[1], bg[2], bg[3])));
 
-            let clip_px = D2D_RECT_F {
-                left: viewport_px.x,
-                top: viewport_px.y,
-                right: viewport_px.x + viewport_px.width,
-                bottom: viewport_px.y + viewport_px.height,
-            };
-            ctx.PushAxisAlignedClip(&clip_px, D2D1_ANTIALIAS_MODE_ALIASED);
-
-            if let (Some(bitmap), Some((tex_w, tex_h))) = (&self.current_image, p.img_tex_size) {
-                let mat = build_canvas_matrix(p.camera, p.transform, viewport_px);
-                let dst_rect = D2D_RECT_F {
-                    left: -(tex_w as f32) * 0.5,
-                    top: -(tex_h as f32) * 0.5,
-                    right: (tex_w as f32) * 0.5,
-                    bottom: (tex_h as f32) * 0.5,
+            if let (Some(bitmap), Some(size)) = (&self.current_image, p.img_tex_size) {
+                let view = ImageView {
+                    viewport: viewport_px,
+                    camera: *p.camera,
+                    transform: p.transform,
+                    size,
+                    has_alpha: p.img_has_alpha,
                 };
-
-                if needs_checker && let Some(checker) = &self.dev.checker_brush {
-                    let (ew, eh) = p.transform.effective_dimensions(tex_w, tex_h);
-                    let (l, t, r, b) = p.camera.image_screen_bounds(ew, eh, viewport_px);
-                    ctx.SetTransform(&Matrix3x2::identity());
-                    ctx.FillRectangle(
-                        &D2D_RECT_F {
-                            left: l,
-                            top: t,
-                            right: r,
-                            bottom: b,
-                        },
-                        checker,
-                    );
-                }
-
-                ctx.SetTransform(&mat);
-                let interp = if p.camera.zoom > 2.0 {
-                    D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR
-                } else if p.camera.zoom < 1.0 && !p.interactive_motion {
-                    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC
-                } else {
-                    D2D1_INTERPOLATION_MODE_LINEAR
-                };
-
-                let src_rect = D2D_RECT_F {
-                    left: 0.0,
-                    top: 0.0,
-                    right: tex_w as f32,
-                    bottom: tex_h as f32,
-                };
-                ctx.DrawBitmap(bitmap, Some(&dst_rect), 1.0, interp, Some(&src_rect), None);
+                self.draw_image(bitmap, &view, p);
             }
-            ctx.PopAxisAlignedClip();
+            for pane in p.compared.unwrap_or_default() {
+                if let Some(bitmap) = self.compared_images.get(pane.path) {
+                    self.draw_image(bitmap, &pane.view, p);
+                }
+            }
 
             // --- Pass 2: DIP space for Windows 11 Fluent UI chrome ---
             ctx.SetDpi(self.dpi, self.dpi);
             ctx.SetTransform(&Matrix3x2::identity());
 
             if show_empty_text && let Some(tr) = &self.text_res {
-                let msg = p
-                    .status_hint
-                    .unwrap_or("Drop an image here or press Ctrl+O to open");
+                let msg = match p.status_hint {
+                    Some(hint) => hint.to_string(),
+                    None => empty_canvas_hint(p.config),
+                };
                 let top_dip = if show_toolbar {
                     TOOLBAR_HEIGHT_DIP
                 } else {
@@ -1438,10 +1497,10 @@ impl D2DRenderer {
                 };
                 draw_text(
                     ctx,
-                    msg,
+                    &msg,
                     &tr.empty_format,
                     DipRect::new(0.0, top_dip, client_w_dip, (bot_dip - top_dip).max(1.0)),
-                    &self.dev.text_muted_brush,
+                    self.color_brush(self.theme.canvas_muted),
                     false,
                 );
             }
@@ -1451,8 +1510,8 @@ impl D2DRenderer {
                     view,
                     p.gallery_items,
                     p.ratings,
+                    p.index,
                     p.config,
-                    p.gallery_filter.is_active() || !p.search_bar.query.trim().is_empty(),
                 );
             }
 
@@ -1461,7 +1520,7 @@ impl D2DRenderer {
                     client_w_dip,
                     p.toolbar,
                     p.hovered_toolbar,
-                    p.gallery_filter.is_active(),
+                    p.gallery_filter.options().next().is_some(),
                 );
             }
 
@@ -1473,6 +1532,7 @@ impl D2DRenderer {
                     p.active_folder_index,
                     p.gallery_state,
                     p.ratings,
+                    p.index,
                     p.config,
                     p.gallery_filter.is_active() || !p.search_bar.query.trim().is_empty(),
                 );
@@ -1530,30 +1590,12 @@ impl D2DRenderer {
                 );
             }
 
+            for panel in p.panels {
+                self.draw_panel(panel);
+            }
+
             if let Some(toast) = p.toast_message {
                 self.draw_toast(client_w_dip, client_h_dip, bottom_bar_h, p.search_bar.open, toast);
-            }
-
-            if p.filter_menu.open {
-                self.draw_filter_menu(
-                    client_w_dip,
-                    client_h_dip,
-                    show_toolbar,
-                    p.toolbar,
-                    p.gallery_filter,
-                    p.filter_menu,
-                    p.config,
-                    p.gallery_items.len(),
-                    p.gallery_total_count,
-                );
-            }
-
-            if p.sort_menu.open {
-                self.draw_sort_menu(client_w_dip, client_h_dip, show_toolbar, p.toolbar, p.sort_menu, p.config);
-            }
-
-            if p.settings.open {
-                self.draw_settings_modal(client_w_dip, client_h_dip, p.settings, p.config);
             }
 
             if let Some(tip) = p.tooltip {
@@ -1598,7 +1640,7 @@ impl D2DRenderer {
                     right: client_w_dip,
                     bottom: TOOLBAR_HEIGHT_DIP,
                 },
-                &self.dev.bar_brush,
+                &self.dev.brushes.bar_brush,
             );
             ctx.DrawLine(
                 D2D_POINT_2F {
@@ -1609,7 +1651,7 @@ impl D2DRenderer {
                     x: client_w_dip,
                     y: TOOLBAR_HEIGHT_DIP - 0.5,
                 },
-                &self.dev.border_brush,
+                &self.dev.brushes.border_brush,
                 1.0,
                 None,
             );
@@ -1621,7 +1663,7 @@ impl D2DRenderer {
                         x: sx,
                         y: TOOLBAR_HEIGHT_DIP - 10.0,
                     },
-                    &self.dev.border_brush,
+                    &self.dev.brushes.border_brush,
                     1.0,
                     None,
                 );
@@ -1631,16 +1673,16 @@ impl D2DRenderer {
                 let is_hovered = hovered == Some(btn.icon) && btn.enabled;
                 if btn.active {
                     let rr = to_rounded(btn.rect, 5.0);
-                    ctx.FillRoundedRectangle(&rr, &self.dev.accent_fill_brush);
-                    ctx.DrawRoundedRectangle(&rr, &self.dev.accent_border_brush, 1.0, None);
+                    ctx.FillRoundedRectangle(&rr, &self.dev.brushes.accent_fill_brush);
+                    ctx.DrawRoundedRectangle(&rr, &self.dev.brushes.accent_border_brush, 1.0, None);
                 } else if is_hovered {
                     let rr = to_rounded(btn.rect, 5.0);
-                    ctx.FillRoundedRectangle(&rr, &self.dev.hover_brush);
+                    ctx.FillRoundedRectangle(&rr, &self.dev.brushes.hover_brush);
                 }
                 let brush = if btn.enabled {
-                    &self.dev.icon_brush
+                    &self.dev.brushes.icon_brush
                 } else {
-                    &self.dev.icon_dim_brush
+                    &self.dev.brushes.icon_dim_brush
                 };
                 draw_toolbar_icon(ctx, btn.icon, btn.rect, brush);
                 if btn.icon == ToolbarIcon::Filter && filter_has_active {
@@ -1653,7 +1695,7 @@ impl D2DRenderer {
                             radiusX: 2.8,
                             radiusY: 2.8,
                         },
-                        &self.dev.accent_border_brush,
+                        &self.dev.brushes.accent_border_brush,
                     );
                 }
             }
@@ -1669,9 +1711,11 @@ impl D2DRenderer {
         active_index: Option<usize>,
         gallery: &GalleryState,
         ratings: &HashMap<PathBuf, ImageRatingMeta>,
+        folder: &FolderIndex,
         config: &AppConfig,
         filtered_or_searched: bool,
     ) {
+        let unread = ImageRatingMeta::default();
         let ctx = &self.dev.d2d_context;
         let strip_top = (client_h_dip - GALLERY_HEIGHT_DIP).max(0.0);
         unsafe {
@@ -1682,7 +1726,7 @@ impl D2DRenderer {
                     right: client_w_dip,
                     bottom: client_h_dip,
                 },
-                &self.dev.bar_brush,
+                &self.dev.brushes.bar_brush,
             );
             ctx.DrawLine(
                 D2D_POINT_2F {
@@ -1693,7 +1737,7 @@ impl D2DRenderer {
                     x: client_w_dip,
                     y: strip_top + 0.5,
                 },
-                &self.dev.border_brush,
+                &self.dev.brushes.border_brush,
                 1.0,
                 None,
             );
@@ -1713,7 +1757,7 @@ impl D2DRenderer {
                         "No images match current filter or search",
                         &tr.ui_center,
                         DipRect::new(0.0, strip_top, client_w_dip, GALLERY_HEIGHT_DIP),
-                        &self.dev.text_muted_brush,
+                        &self.dev.brushes.text_muted_brush,
                         true,
                     );
                 }
@@ -1733,12 +1777,13 @@ impl D2DRenderer {
                 };
                 self.draw_card(
                     &card,
-                    path,
+                    folder.card_name(path),
                     self.thumb_cache.get(path),
-                    ratings.get(path).copied().unwrap_or_default(),
+                    ratings.get(path).unwrap_or(&unread),
                     highlight,
                     gallery.hovered_index == Some(card.index),
                     11,
+                    (config.gallery_filenames, false),
                     config,
                 );
             }
@@ -1749,11 +1794,11 @@ impl D2DRenderer {
             {
                 let track_rr = to_rounded(track, 2.25);
                 let thumb_rr = to_rounded(thumb, 2.25);
-                ctx.FillRoundedRectangle(&track_rr, &self.dev.border_brush);
+                ctx.FillRoundedRectangle(&track_rr, &self.dev.brushes.border_brush);
                 let thumb_brush = if gallery.scrollbar_dragging || gallery.scrollbar_hovered {
-                    &self.dev.accent_border_brush
+                    &self.dev.brushes.accent_border_brush
                 } else {
-                    &self.dev.text_muted_brush
+                    &self.dev.brushes.text_muted_brush
                 };
                 ctx.FillRoundedRectangle(&thumb_rr, thumb_brush);
             }
@@ -1767,12 +1812,13 @@ impl D2DRenderer {
     unsafe fn draw_card(
         &self,
         card: &GalleryItemLayout,
-        path: &Path,
+        name: String,
         entry: Option<&CachedThumbEntry>,
-        rating_meta: ImageRatingMeta,
+        rating_meta: &ImageRatingMeta,
         highlight: CardHighlight,
         is_hovered: bool,
         name_chars: usize,
+        (show_name, on_canvas): (bool, bool),
         config: &AppConfig,
     ) {
         let ctx = &self.dev.d2d_context;
@@ -1781,22 +1827,22 @@ impl D2DRenderer {
 
             let is_active = highlight == CardHighlight::Accent;
             if is_active {
-                ctx.FillRoundedRectangle(&rr, &self.dev.accent_fill_brush);
-                ctx.DrawRoundedRectangle(&rr, &self.dev.accent_border_brush, 1.25, None);
+                ctx.FillRoundedRectangle(&rr, &self.dev.brushes.accent_fill_brush);
+                ctx.DrawRoundedRectangle(&rr, &self.dev.brushes.accent_border_brush, 1.25, None);
             } else {
                 if is_hovered {
-                    ctx.FillRoundedRectangle(&rr, &self.dev.hover_brush);
+                    ctx.FillRoundedRectangle(&rr, &self.dev.brushes.hover_brush);
                 }
                 if config.gallery_accepted_border && rating_meta.pick_label == PICK_ACCEPTED {
-                    ctx.DrawRoundedRectangle(&rr, &self.dev.pick_green_brush, 1.0, None);
+                    ctx.DrawRoundedRectangle(&rr, &self.dev.brushes.pick_green_brush, 1.0, None);
                 }
                 if highlight == CardHighlight::Cursor {
-                    ctx.DrawRoundedRectangle(&rr, &self.dev.text_muted_brush, 1.25, None);
+                    ctx.DrawRoundedRectangle(&rr, &self.dev.brushes.text_muted_brush, 1.25, None);
                 }
             }
 
-            // Expand thumbnail into label area cleanly when gallery filenames are hidden.
-            let thumb_rect = if config.gallery_filenames {
+            // Without a name, its place goes to the thumbnail.
+            let thumb_rect = if show_name {
                 card.thumb_rect
             } else {
                 DipRect {
@@ -1807,7 +1853,7 @@ impl D2DRenderer {
 
             // Thumbnail box backdrop
             let thumb_rr = to_rounded(thumb_rect, 3.0);
-            ctx.FillRoundedRectangle(&thumb_rr, &self.dev.pill_bg_brush);
+            ctx.FillRoundedRectangle(&thumb_rr, &self.dev.brushes.pill_bg_brush);
 
             if let Some(entry) = entry {
                 let tick = self.thumb_use_tick.get().wrapping_add(1);
@@ -1858,9 +1904,9 @@ impl D2DRenderer {
                     || rating_meta.pick_label == PICK_REJECTED)
             {
                 let dot_brush = if rating_meta.pick_label == PICK_ACCEPTED {
-                    &self.dev.pick_green_brush
+                    &self.dev.brushes.pick_green_brush
                 } else {
-                    &self.dev.reject_red_brush
+                    &self.dev.brushes.reject_red_brush
                 };
                 let dot = D2D1_ELLIPSE {
                     point: D2D_POINT_2F {
@@ -1871,6 +1917,12 @@ impl D2DRenderer {
                     radiusY: 3.5,
                 };
                 ctx.FillEllipse(&dot, dot_brush);
+            }
+            if config.gallery_flag_dots
+                && let Some([r, g, b]) = rating_meta.color.rgb()
+            {
+                let dot = DipRect::new(thumb_rect.right - 11.0, thumb_rect.bottom - 11.0, 8.0, 8.0);
+                ctx.FillRoundedRectangle(&to_rounded(dot, 2.0), self.ink_brush(Ink::Rgb([r, g, b])));
             }
             if config.gallery_star_badges
                 && rating_meta.rating > 0
@@ -1883,31 +1935,23 @@ impl D2DRenderer {
                     12.5,
                 );
                 let pill_rr = to_rounded(pill, 3.0);
-                ctx.FillRoundedRectangle(&pill_rr, &self.dev.badge_bg_brush);
+                ctx.FillRoundedRectangle(&pill_rr, &self.dev.brushes.badge_bg_brush);
                 let star_txt = format!("★{}", rating_meta.rating.min(5));
                 draw_text(
                     ctx,
                     &star_txt,
                     &tr.small_center,
                     pill,
-                    &self.dev.star_gold_brush,
+                    self.color_brush(self.theme.badge_star),
                     true,
                 );
             }
 
-            if config.gallery_filenames
+            if show_name
                 && let Some(tr) = &self.text_res
             {
-                let name = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
                 let truncated = truncate_middle(&name, name_chars);
-                let brush = if is_active {
-                    &self.dev.text_brush
-                } else {
-                    &self.dev.text_muted_brush
-                };
+                let brush = self.color_brush(self.theme.card_name(is_active, is_hovered, on_canvas));
                 draw_text(ctx, &truncated, &tr.small_center, card.label_rect, brush, true);
             }
         }
@@ -1918,23 +1962,20 @@ impl D2DRenderer {
         view: &OverviewFrame<'_>,
         items: &[PathBuf],
         ratings: &HashMap<PathBuf, ImageRatingMeta>,
+        folder: &FolderIndex,
         config: &AppConfig,
-        filtered_or_searched: bool,
     ) {
         let Some(tr) = &self.text_res else {
             return;
         };
         let ctx = &self.dev.d2d_context;
-        let OverviewFrame { state, grid, bar, status } = view;
+        let OverviewFrame { state, grid, bar, status, empty_text, .. } = view;
+        let unread = ImageRatingMeta::default();
         unsafe {
             ctx.PushAxisAlignedClip(&to_d2d_rect(grid.area), D2D1_ANTIALIAS_MODE_ALIASED);
             if items.is_empty() {
-                let msg = if filtered_or_searched {
-                    "No images match current filter or search"
-                } else {
-                    "No images in this folder"
-                };
-                draw_text(ctx, msg, &tr.empty_format, grid.area, &self.dev.text_muted_brush, true);
+                let brush = self.color_brush(self.theme.canvas_muted);
+                draw_text(ctx, empty_text, &tr.empty_format, grid.area, brush, true);
             }
             let name_chars = ((grid.card_w - 8.0) / 6.0) as usize;
             for index in grid.visible_range(state.scroll_y_dip) {
@@ -1962,12 +2003,13 @@ impl D2DRenderer {
                     .or_else(|| self.thumb_cache.get(path));
                 self.draw_card(
                     &card,
-                    path,
+                    folder.card_name(path),
                     entry,
-                    ratings.get(path).copied().unwrap_or_default(),
+                    ratings.get(path).unwrap_or(&unread),
                     highlight,
                     hover.is_some(),
                     name_chars,
+                    (view.show_names, true),
                     config,
                 );
                 if selected || hover.is_some() {
@@ -1975,42 +2017,42 @@ impl D2DRenderer {
                 }
             }
             if let Some((track, thumb)) = grid.scrollbar_rects(state.scroll_y_dip) {
-                ctx.FillRoundedRectangle(&to_rounded(track, 2.5), &self.dev.border_brush);
+                ctx.FillRoundedRectangle(&to_rounded(track, 2.5), &self.dev.brushes.border_brush);
                 let active =
                     state.scrollbar_grab.is_some() || state.hovered == Some(OverviewHit::Scrollbar);
                 let brush = if active {
-                    &self.dev.accent_border_brush
+                    &self.dev.brushes.accent_border_brush
                 } else {
-                    &self.dev.text_muted_brush
+                    &self.dev.brushes.text_muted_brush
                 };
                 ctx.FillRoundedRectangle(&to_rounded(thumb, 2.5), brush);
             }
             ctx.PopAxisAlignedClip();
 
-            ctx.FillRectangle(&to_d2d_rect(bar.bar_rect), &self.dev.bar_brush);
+            ctx.FillRectangle(&to_d2d_rect(bar.bar_rect), &self.dev.brushes.bar_brush);
             let top = bar.bar_rect.top + 0.5;
             ctx.DrawLine(
                 D2D_POINT_2F { x: 0.0, y: top },
                 D2D_POINT_2F { x: bar.bar_rect.right, y: top },
-                &self.dev.border_brush,
+                &self.dev.brushes.border_brush,
                 1.0,
                 None,
             );
             let status_brush = if state.selected_count() > 0 {
-                &self.dev.text_brush
+                &self.dev.brushes.text_brush
             } else {
-                &self.dev.text_muted_brush
+                &self.dev.brushes.text_muted_brush
             };
             draw_text(ctx, status, &tr.ui_left, bar.status_rect, status_brush, true);
             for b in &bar.buttons {
                 let rr = to_rounded(b.rect, 5.0);
                 let hovered = state.hovered == Some(OverviewHit::Button(b.button));
-                let fill = if hovered { &self.dev.hover_brush } else { &self.dev.pill_bg_brush };
+                let fill = if hovered { &self.dev.brushes.hover_brush } else { &self.dev.brushes.pill_bg_brush };
                 if b.enabled {
                     ctx.FillRoundedRectangle(&rr, fill);
                 }
-                ctx.DrawRoundedRectangle(&rr, &self.dev.border_brush, 1.0, None);
-                let brush = if b.enabled { &self.dev.text_brush } else { &self.dev.icon_dim_brush };
+                ctx.DrawRoundedRectangle(&rr, &self.dev.brushes.border_brush, 1.0, None);
+                let brush = if b.enabled { &self.dev.brushes.text_brush } else { &self.dev.brushes.icon_dim_brush };
                 draw_text(ctx, b.label, &tr.ui_center, b.rect, brush, true);
             }
         }
@@ -2025,14 +2067,16 @@ impl D2DRenderer {
             radiusY: rect.height() * 0.45,
         };
         unsafe {
-            let fill = if checked { &self.dev.accent_border_brush } else { &self.dev.badge_bg_brush };
+            let fill = if checked { &self.dev.brushes.accent_border_brush } else { &self.dev.brushes.badge_bg_brush };
             ctx.FillEllipse(&circle, fill);
-            let edge = if hovered { &self.dev.text_brush } else { &self.dev.text_muted_brush };
+            let t = &self.theme;
+            let edge = self.color_brush(if hovered { t.knob } else { t.badge_edge });
             ctx.DrawEllipse(&circle, edge, 1.25, None);
             if checked {
                 let pt = |dx: f32, dy: f32| D2D_POINT_2F { x: cx + dx, y: cy + dy };
-                ctx.DrawLine(pt(-4.0, 0.2), pt(-1.2, 3.2), &self.dev.text_brush, 1.7, None);
-                ctx.DrawLine(pt(-1.2, 3.2), pt(4.2, -3.2), &self.dev.text_brush, 1.7, None);
+                let mark = self.color_brush(t.knob);
+                ctx.DrawLine(pt(-4.0, 0.2), pt(-1.2, 3.2), mark, 1.7, None);
+                ctx.DrawLine(pt(-1.2, 3.2), pt(4.2, -3.2), mark, 1.7, None);
             }
         }
     }
@@ -2064,14 +2108,14 @@ impl D2DRenderer {
         let rect = DipRect::new((client_w_dip - w - 12.0).max(8.0), (bottom - h).max(8.0), w, h);
         let rr = to_rounded(rect, 12.0);
         unsafe {
-            self.dev.d2d_context.FillRoundedRectangle(&rr, &self.dev.toast_bg_brush);
-            self.dev.d2d_context.DrawRoundedRectangle(&rr, &self.dev.accent_border_brush, 1.0, None);
+            self.dev.d2d_context.FillRoundedRectangle(&rr, &self.dev.brushes.toast_bg_brush);
+            self.dev.d2d_context.DrawRoundedRectangle(&rr, &self.dev.brushes.accent_border_brush, 1.0, None);
             draw_text(
                 &self.dev.d2d_context,
                 text,
                 &tr.small_center,
                 rect,
-                &self.dev.text_brush,
+                &self.dev.brushes.text_brush,
                 true,
             );
         }
@@ -2093,11 +2137,11 @@ impl D2DRenderer {
         let layout = compute_search_bar_layout(client_w_dip, client_h_dip, bottom_bar_h);
         let rr = to_rounded(layout.bar_rect, 8.0);
         unsafe {
-            ctx.FillRoundedRectangle(&rr, &self.dev.modal_card_brush);
+            ctx.FillRoundedRectangle(&rr, &self.dev.brushes.modal_card_brush);
             let border = if search.focused {
-                &self.dev.accent_border_brush
+                &self.dev.brushes.accent_border_brush
             } else {
-                &self.dev.border_brush
+                &self.dev.brushes.border_brush
             };
             ctx.DrawRoundedRectangle(&rr, border, if search.focused { 1.35 } else { 1.0 }, None);
 
@@ -2110,114 +2154,41 @@ impl D2DRenderer {
                     radiusX: 4.5,
                     radiusY: 4.5,
                 },
-                &self.dev.text_muted_brush,
+                &self.dev.brushes.text_muted_brush,
                 1.35,
                 None,
             );
             ctx.DrawLine(
                 D2D_POINT_2F { x: icx + 3.2, y: icy + 3.2 },
                 D2D_POINT_2F { x: icx + 6.5, y: icy + 6.5 },
-                &self.dev.text_muted_brush,
+                &self.dev.brushes.text_muted_brush,
                 1.5,
                 None,
             );
 
-            // Input text / placeholder + selection + exact proportional caret
-            let text_clip = to_d2d_rect(layout.input_rect);
-            ctx.PushAxisAlignedClip(&text_clip, D2D1_ANTIALIAS_MODE_ALIASED);
-            if search.query.is_empty() {
-                draw_text(
-                    ctx,
-                    "Search files… (\"quotes\" for exact match)",
-                    &tr.ui_left,
-                    layout.input_rect,
-                    &self.dev.text_muted_brush,
-                    true,
-                );
-                if search.focused {
-                    let cx = layout.input_rect.left + 1.0;
-                    ctx.DrawLine(
-                        D2D_POINT_2F { x: cx, y: layout.input_rect.top + 5.0 },
-                        D2D_POINT_2F { x: cx, y: layout.input_rect.bottom - 5.0 },
-                        &self.dev.accent_border_brush,
-                        1.5,
-                        None,
-                    );
-                }
-            } else {
-                let wide: Vec<u16> = search.query.encode_utf16().collect();
-                let mut caret_x_rel = 0.0_f32;
-                let mut total_w = 0.0_f32;
-                if let Ok(tl) = tr.factory.CreateTextLayout(
-                    &wide,
-                    &tr.ui_left,
-                    10_000.0,
-                    layout.input_rect.height(),
-                ) {
-                    let utf16_cursor: u32 = search
-                        .query
-                        .chars()
-                        .take(search.cursor)
-                        .map(|c| c.len_utf16() as u32)
-                        .sum();
-                    let mut px = 0.0f32;
-                    let mut py = 0.0f32;
-                    let mut hm = Default::default();
-                    if tl.HitTestTextPosition(utf16_cursor, false, &mut px, &mut py, &mut hm).is_ok()
-                    {
-                        caret_x_rel = px;
-                    }
-                    let mut metrics = Default::default();
-                    if tl.GetMetrics(&mut metrics).is_ok() {
-                        total_w = metrics.widthIncludingTrailingWhitespace;
-                    }
-                }
-                let avail_w = (layout.input_rect.width() - 4.0).max(20.0);
-                let scroll_x = (caret_x_rel - avail_w).max(0.0);
-                if search.select_all && search.focused {
-                    let sel_rect = DipRect::new(
-                        layout.input_rect.left,
-                        layout.input_rect.top + 4.0,
-                        (total_w - scroll_x).clamp(4.0, layout.input_rect.width()),
-                        layout.input_rect.height() - 8.0,
-                    );
-                    ctx.FillRoundedRectangle(&to_rounded(sel_rect, 3.0), &self.dev.accent_fill_brush);
-                }
-                let shifted = DipRect::new(
-                    layout.input_rect.left - scroll_x,
-                    layout.input_rect.top,
-                    (layout.input_rect.width() + scroll_x + 40.0).max(100.0),
-                    layout.input_rect.height(),
-                );
-                draw_text(ctx, &search.query, &tr.ui_left, shifted, &self.dev.text_brush, false);
-                if search.focused && !search.select_all {
-                    let cx = (layout.input_rect.left + caret_x_rel - scroll_x)
-                        .clamp(layout.input_rect.left + 1.0, layout.input_rect.right - 1.0);
-                    ctx.DrawLine(
-                        D2D_POINT_2F { x: cx, y: layout.input_rect.top + 5.0 },
-                        D2D_POINT_2F { x: cx, y: layout.input_rect.bottom - 5.0 },
-                        &self.dev.accent_border_brush,
-                        1.5,
-                        None,
-                    );
-                }
-            }
-            ctx.PopAxisAlignedClip();
+            self.draw_text_input(
+                layout.input_rect,
+                &search.query,
+                "Search files… (\"quotes\" exact, #tag)",
+                search.cursor,
+                search.select_all,
+                search.focused,
+            );
 
             // Match counter pill
             let count_rr = to_rounded(layout.count_rect, 4.0);
-            ctx.FillRoundedRectangle(&count_rr, &self.dev.pill_bg_brush);
+            ctx.FillRoundedRectangle(&count_rr, &self.dev.brushes.pill_bg_brush);
             let count_txt = format!("{matched_count}/{total_count}");
             let count_brush = if matched_count == 0 && !search.query.trim().is_empty() {
-                &self.dev.reject_red_brush
+                &self.dev.brushes.reject_red_brush
             } else {
-                &self.dev.text_muted_brush
+                &self.dev.brushes.text_muted_brush
             };
             draw_text(ctx, &count_txt, &tr.small_center, layout.count_rect, count_brush, true);
 
             // Close ('×') button
             if search.close_hovered {
-                ctx.FillRoundedRectangle(&to_rounded(layout.close_rect, 4.0), &self.dev.hover_brush);
+                ctx.FillRoundedRectangle(&to_rounded(layout.close_rect, 4.0), &self.dev.brushes.hover_brush);
             }
             let ccx = (layout.close_rect.left + layout.close_rect.right) * 0.5;
             let ccy = (layout.close_rect.top + layout.close_rect.bottom) * 0.5;
@@ -2225,332 +2196,174 @@ impl D2DRenderer {
             ctx.DrawLine(
                 D2D_POINT_2F { x: ccx - d, y: ccy - d },
                 D2D_POINT_2F { x: ccx + d, y: ccy + d },
-                &self.dev.text_muted_brush,
+                &self.dev.brushes.text_muted_brush,
                 1.4,
                 None,
             );
             ctx.DrawLine(
                 D2D_POINT_2F { x: ccx + d, y: ccy - d },
                 D2D_POINT_2F { x: ccx - d, y: ccy + d },
-                &self.dev.text_muted_brush,
+                &self.dev.brushes.text_muted_brush,
                 1.4,
                 None,
             );
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn draw_filter_menu(
-        &self,
-        client_w_dip: f32,
-        client_h_dip: f32,
-        show_toolbar: bool,
-        toolbar: &ToolbarLayout,
-        filter: &GalleryFilter,
-        menu_state: &FilterMenuState,
-        config: &AppConfig,
-        matched_count: usize,
-        total_count: usize,
-    ) {
-        let Some(tr) = &self.text_res else {
-            return;
-        };
-        let ctx = &self.dev.d2d_context;
-        let layout = compute_filter_menu_layout(toolbar, client_w_dip, client_h_dip, show_toolbar);
-        let card_rr = to_rounded(layout.card_rect, 8.0);
-        unsafe {
-            ctx.FillRoundedRectangle(&card_rr, &self.dev.modal_card_brush);
-            ctx.DrawRoundedRectangle(&card_rr, &self.dev.border_brush, 1.0, None);
+    /// A brush of any colour, good until the next call.
+    fn color_brush(&self, [r, g, b, a]: Rgba) -> &ID2D1SolidColorBrush {
+        unsafe { self.dev.brushes.any_brush.SetColor(&rgba(r, g, b, a)) };
+        &self.dev.brushes.any_brush
+    }
 
-            // Header title + Clear button
-            let hdr_title = if filter.is_active() {
-                format!("Filter Gallery ({})", filter.active_count())
-            } else {
-                "Filter Gallery".to_string()
-            };
-            draw_text(
-                ctx,
-                &hdr_title,
-                &tr.ui_bold_left,
-                layout.header_rect,
-                &self.dev.text_brush,
-                true,
-            );
-            let clear_active = filter.is_active();
-            let clear_hovered = menu_state.hovered_hit == Some(FilterMenuHit::ClearAll);
-            let clear_rr = to_rounded(layout.clear_rect, 4.0);
-            if clear_active {
-                ctx.FillRoundedRectangle(
-                    &clear_rr,
-                    if clear_hovered {
-                        &self.dev.accent_fill_brush
-                    } else {
-                        &self.dev.pill_bg_brush
-                    },
-                );
-                ctx.DrawRoundedRectangle(&clear_rr, &self.dev.accent_border_brush, 0.9, None);
-            } else if clear_hovered {
-                ctx.FillRoundedRectangle(&clear_rr, &self.dev.hover_brush);
-            }
-            draw_text(
-                ctx,
-                "Clear",
-                &tr.small_center,
-                layout.clear_rect,
-                if clear_active {
-                    &self.dev.text_brush
-                } else {
-                    &self.dev.icon_dim_brush
-                },
-                true,
-            );
-
-            // Section labels
-            let x_lbl = layout.card_rect.left + 12.0;
-            let w_lbl = layout.card_rect.width() - 24.0;
-            for (title, sy) in [
-                ("STATUS", layout.status_header_y),
-                ("RATING", layout.rating_header_y),
-                ("FILE TYPE", layout.format_header_y),
-            ] {
-                draw_text(
-                    ctx,
-                    title,
-                    &tr.small_left,
-                    DipRect::new(x_lbl, sy, w_lbl, 14.0),
-                    &self.dev.text_muted_brush,
-                    true,
-                );
-            }
-
-            // Interactive checkboxes & rating pills
-            for hb in &layout.hits {
-                let FilterMenuHit::Toggle(opt) = hb.hit else {
-                    continue;
-                };
-                let checked = filter.is_checked(opt);
-                let hovered = menu_state.hovered_hit == Some(hb.hit);
-                if hb.is_pill {
-                    let rr = to_rounded(hb.rect, 5.0);
-                    if checked {
-                        ctx.FillRoundedRectangle(&rr, &self.dev.accent_fill_brush);
-                        ctx.DrawRoundedRectangle(&rr, &self.dev.accent_border_brush, 1.0, None);
-                    } else {
-                        ctx.FillRoundedRectangle(
-                            &rr,
-                            if hovered {
-                                &self.dev.hover_brush
-                            } else {
-                                &self.dev.pill_bg_brush
-                            },
-                        );
-                        ctx.DrawRoundedRectangle(&rr, &self.dev.border_brush, 0.75, None);
-                    }
-                    let txt_brush = if checked && opt != FilterOption::Unrated {
-                        &self.dev.star_gold_brush
-                    } else if checked {
-                        &self.dev.text_brush
-                    } else {
-                        &self.dev.text_muted_brush
-                    };
-                    draw_text(ctx, opt.label(), &tr.small_center, hb.rect, txt_brush, true);
-                } else {
-                    if hovered {
-                        ctx.FillRoundedRectangle(&to_rounded(hb.rect, 4.0), &self.dev.hover_brush);
-                    }
-                    let box_sz = 14.0;
-                    let bx = hb.rect.left + 6.0;
-                    let by = (hb.rect.top + hb.rect.bottom - box_sz) * 0.5;
-                    let cbox = DipRect::new(bx, by, box_sz, box_sz);
-                    let crr = to_rounded(cbox, 3.0);
-                    if checked {
-                        ctx.FillRoundedRectangle(&crr, &self.dev.accent_fill_brush);
-                        ctx.DrawRoundedRectangle(&crr, &self.dev.accent_border_brush, 1.0, None);
-                        // Crisp vector checkmark
-                        ctx.DrawLine(
-                            D2D_POINT_2F { x: bx + 3.2, y: by + 7.2 },
-                            D2D_POINT_2F { x: bx + 6.0, y: by + 10.2 },
-                            &self.dev.text_brush,
-                            1.6,
-                            None,
-                        );
-                        ctx.DrawLine(
-                            D2D_POINT_2F { x: bx + 6.0, y: by + 10.2 },
-                            D2D_POINT_2F { x: bx + 11.0, y: by + 4.0 },
-                            &self.dev.text_brush,
-                            1.6,
-                            None,
-                        );
-                    } else {
-                        ctx.FillRoundedRectangle(&crr, &self.dev.pill_bg_brush);
-                        ctx.DrawRoundedRectangle(&crr, &self.dev.border_brush, 1.0, None);
-                    }
-
-                    // Colored dot indicator for Accepted / Rejected / Unassigned
-                    let mut text_left = cbox.right + 8.0;
-                    if matches!(
-                        opt,
-                        FilterOption::Accepted | FilterOption::Rejected | FilterOption::Unassigned
-                    ) {
-                        let dot_cx = text_left + 4.0;
-                        let dot_cy = (hb.rect.top + hb.rect.bottom) * 0.5;
-                        let dot = D2D1_ELLIPSE {
-                            point: D2D_POINT_2F { x: dot_cx, y: dot_cy },
-                            radiusX: 3.3,
-                            radiusY: 3.3,
-                        };
-                        match opt {
-                            FilterOption::Accepted => ctx.FillEllipse(&dot, &self.dev.pick_green_brush),
-                            FilterOption::Rejected => ctx.FillEllipse(&dot, &self.dev.reject_red_brush),
-                            FilterOption::Unassigned => {
-                                ctx.DrawEllipse(&dot, &self.dev.text_muted_brush, 1.1, None)
-                            }
-                            _ => {}
-                        }
-                        text_left += 13.0;
-                    }
-
-                    draw_text(
-                        ctx,
-                        opt.label(),
-                        &tr.small_left,
-                        DipRect::new(
-                            text_left,
-                            hb.rect.top,
-                            (hb.rect.right - text_left - 4.0).max(20.0),
-                            hb.rect.height(),
-                        ),
-                        if checked {
-                            &self.dev.text_brush
-                        } else {
-                            &self.dev.text_muted_brush
-                        },
-                        true,
-                    );
-                }
-            }
-
-            // Divider + footer
-            let div_y = layout.footer_rect.top - 4.0;
-            ctx.DrawLine(
-                D2D_POINT_2F { x: layout.card_rect.left + 10.0, y: div_y },
-                D2D_POINT_2F { x: layout.card_rect.right - 10.0, y: div_y },
-                &self.dev.border_brush,
-                0.75,
-                None,
-            );
-            let clear_key = config
-                .keybinds
-                .get(&crate::core::config::Action::ClearFilters)
-                .map(|c| format!("  •  {} clear", c.display()))
-                .unwrap_or_default();
-            let footer_txt = format!("Showing {matched_count}/{total_count}{clear_key}");
-            draw_text(
-                ctx,
-                &footer_txt,
-                &tr.small_left,
-                layout.footer_rect,
-                &self.dev.text_muted_brush,
-                true,
-            );
+    fn ink_brush(&self, ink: Ink) -> &ID2D1SolidColorBrush {
+        let d = &self.dev.brushes;
+        match ink {
+            Ink::Text => &d.text_brush,
+            Ink::Muted => &d.text_muted_brush,
+            Ink::Dim => &d.icon_dim_brush,
+            Ink::Card => &d.modal_card_brush,
+            Ink::Border => &d.border_brush,
+            Ink::Pill => &d.pill_bg_brush,
+            Ink::Hover => &d.hover_brush,
+            Ink::Accent => &d.accent_fill_brush,
+            Ink::AccentBorder => &d.accent_border_brush,
+            Ink::Gold => &d.star_gold_brush,
+            Ink::Green => &d.pick_green_brush,
+            Ink::Red => &d.reject_red_brush,
+            Ink::Backdrop => &d.modal_backdrop_brush,
+            Ink::Knob => self.color_brush(self.theme.knob),
+            Ink::Canvas => self.color_brush(self.theme.canvas_muted),
+            Ink::Rgb([r, g, b]) => self.color_brush([r, g, b, 1.0]),
         }
     }
 
-    unsafe fn draw_sort_menu(
+    unsafe fn draw_panel(&self, panel: &Panel) {
+        let Some(tr) = &self.text_res else {
+            return;
+        };
+        let ctx = &self.dev.d2d_context;
+        unsafe {
+            // Room for the outline, which is centered on the edge.
+            let c = panel.card;
+            let clip = DipRect::new(c.left - 1.0, c.top - 1.0, c.width() + 2.0, c.height() + 2.0);
+            ctx.PushAxisAlignedClip(&to_d2d_rect(clip), D2D1_ANTIALIAS_MODE_ALIASED);
+            for shape in &panel.shapes {
+                match shape {
+                    Shape::Box { rect, radius, fill, stroke } => {
+                        let rr = to_rounded(*rect, *radius);
+                        if let Some(ink) = fill {
+                            ctx.FillRoundedRectangle(&rr, self.ink_brush(*ink));
+                        }
+                        if let Some((ink, width)) = stroke {
+                            ctx.DrawRoundedRectangle(&rr, self.ink_brush(*ink), *width, None);
+                        }
+                    }
+                    Shape::Check { rect, ink } => {
+                        let at = |x: f32, y: f32| D2D_POINT_2F { x: rect.left + x, y: rect.top + y };
+                        let brush = self.ink_brush(*ink);
+                        ctx.DrawLine(at(3.2, 7.2), at(6.0, 10.2), brush, 1.6, None);
+                        ctx.DrawLine(at(6.0, 10.2), at(11.0, 4.0), brush, 1.6, None);
+                    }
+                    Shape::Text { rect, text, style, ink } => {
+                        let format = match style {
+                            TextStyle::Title => &tr.ui_bold_left,
+                            TextStyle::Body => &tr.ui_left,
+                            TextStyle::BodyCenter => &tr.ui_center,
+                            TextStyle::Small => &tr.small_left,
+                            TextStyle::SmallCenter => &tr.small_center,
+                        };
+                        draw_text(ctx, text, format, *rect, self.ink_brush(*ink), true);
+                    }
+                    Shape::Input { rect, text, placeholder, cursor, select_all, focused } => {
+                        self.draw_text_input(
+                            *rect,
+                            text,
+                            placeholder,
+                            *cursor,
+                            *select_all,
+                            *focused,
+                        );
+                    }
+                }
+            }
+            ctx.PopAxisAlignedClip();
+        }
+    }
+
+    /// Content of a single-line text field: text or placeholder, selection and exact caret.
+    unsafe fn draw_text_input(
         &self,
-        client_w_dip: f32,
-        client_h_dip: f32,
-        show_toolbar: bool,
-        toolbar: &ToolbarLayout,
-        menu_state: &SortMenuState,
-        config: &AppConfig,
+        rect: DipRect,
+        text: &str,
+        placeholder: &str,
+        cursor: usize,
+        select_all: bool,
+        focused: bool,
     ) {
         let Some(tr) = &self.text_res else {
             return;
         };
         let ctx = &self.dev.d2d_context;
-        let order = config.sort_order();
-        let layout = compute_sort_menu_layout(toolbar, client_w_dip, client_h_dip, show_toolbar);
-        let card = layout.card_rect;
         unsafe {
-            let card_rr = to_rounded(card, 8.0);
-            ctx.FillRoundedRectangle(&card_rr, &self.dev.modal_card_brush);
-            ctx.DrawRoundedRectangle(&card_rr, &self.dev.border_brush, 1.0, None);
-            draw_text(
-                ctx,
-                "Sort Gallery",
-                &tr.ui_bold_left,
-                layout.header_rect,
-                &self.dev.text_brush,
-                true,
-            );
-            for (title, y) in [
-                ("SORT BY", layout.key_header_y),
-                ("ORDER", layout.direction_header_y),
-            ] {
-                draw_text(
-                    ctx,
-                    title,
-                    &tr.small_left,
-                    DipRect::new(card.left + 12.0, y, card.width() - 24.0, 14.0),
-                    &self.dev.text_muted_brush,
-                    true,
+            ctx.PushAxisAlignedClip(&to_d2d_rect(rect), D2D1_ANTIALIAS_MODE_ALIASED);
+            let caret = |x: f32| {
+                ctx.DrawLine(
+                    D2D_POINT_2F { x, y: rect.top + 5.0 },
+                    D2D_POINT_2F { x, y: rect.bottom - 5.0 },
+                    &self.dev.brushes.accent_border_brush,
+                    1.5,
+                    None,
                 );
-            }
-
-            // Radio rows
-            for &(rect, hit) in &layout.hits {
-                let selected = hit.is_selected(order);
-                if menu_state.hovered_hit == Some(hit) {
-                    ctx.FillRoundedRectangle(&to_rounded(rect, 4.0), &self.dev.hover_brush);
+            };
+            if text.is_empty() {
+                draw_text(ctx, placeholder, &tr.ui_left, rect, &self.dev.brushes.text_muted_brush, true);
+                if focused {
+                    caret(rect.left + 1.0);
                 }
-                let center = D2D_POINT_2F {
-                    x: rect.left + 13.0,
-                    y: (rect.top + rect.bottom) * 0.5,
-                };
-                let circle = |radius: f32| D2D1_ELLIPSE {
-                    point: center,
-                    radiusX: radius,
-                    radiusY: radius,
-                };
-                if selected {
-                    ctx.FillEllipse(&circle(7.0), &self.dev.accent_fill_brush);
-                    ctx.DrawEllipse(&circle(7.0), &self.dev.accent_border_brush, 1.0, None);
-                    ctx.FillEllipse(&circle(3.0), &self.dev.text_brush);
-                } else {
-                    ctx.FillEllipse(&circle(7.0), &self.dev.pill_bg_brush);
-                    ctx.DrawEllipse(&circle(7.0), &self.dev.border_brush, 1.0, None);
+            } else {
+                let wide: Vec<u16> = text.encode_utf16().collect();
+                let mut caret_x = 0.0_f32;
+                let mut total_w = 0.0_f32;
+                if let Ok(tl) =
+                    tr.factory.CreateTextLayout(&wide, &tr.ui_left, 10_000.0, rect.height())
+                {
+                    let utf16_cursor: u32 =
+                        text.chars().take(cursor).map(|c| c.len_utf16() as u32).sum();
+                    let mut px = 0.0f32;
+                    let mut py = 0.0f32;
+                    let mut hm = Default::default();
+                    if tl.HitTestTextPosition(utf16_cursor, false, &mut px, &mut py, &mut hm).is_ok()
+                    {
+                        caret_x = px;
+                    }
+                    let mut metrics = Default::default();
+                    if tl.GetMetrics(&mut metrics).is_ok() {
+                        total_w = metrics.widthIncludingTrailingWhitespace;
+                    }
                 }
-                draw_text(
-                    ctx,
-                    hit.label(order),
-                    &tr.small_left,
-                    DipRect::new(rect.left + 28.0, rect.top, rect.width() - 32.0, rect.height()),
-                    if selected {
-                        &self.dev.text_brush
-                    } else {
-                        &self.dev.text_muted_brush
-                    },
-                    true,
+                let scroll_x = (caret_x - (rect.width() - 4.0).max(20.0)).max(0.0);
+                if select_all && focused {
+                    let selection = DipRect::new(
+                        rect.left,
+                        rect.top + 4.0,
+                        (total_w - scroll_x).clamp(4.0, rect.width()),
+                        rect.height() - 8.0,
+                    );
+                    ctx.FillRoundedRectangle(&to_rounded(selection, 3.0), &self.dev.brushes.accent_fill_brush);
+                }
+                let shifted = DipRect::new(
+                    rect.left - scroll_x,
+                    rect.top,
+                    (rect.width() + scroll_x + 40.0).max(100.0),
+                    rect.height(),
                 );
+                draw_text(ctx, text, &tr.ui_left, shifted, &self.dev.brushes.text_brush, false);
+                if focused && !select_all {
+                    caret((rect.left + caret_x - scroll_x).clamp(rect.left + 1.0, rect.right - 1.0));
+                }
             }
-
-            let div_y = layout.footer_rect.top - 4.0;
-            ctx.DrawLine(
-                D2D_POINT_2F { x: card.left + 10.0, y: div_y },
-                D2D_POINT_2F { x: card.right - 10.0, y: div_y },
-                &self.dev.border_brush,
-                0.75,
-                None,
-            );
-            draw_text(
-                ctx,
-                &sort_menu_footer(config),
-                &tr.small_left,
-                layout.footer_rect,
-                &self.dev.text_muted_brush,
-                true,
-            );
+            ctx.PopAxisAlignedClip();
         }
     }
 
@@ -2603,7 +2416,6 @@ impl D2DRenderer {
         }
         if let Some(p) = current_path
             && let Some(rm) = ratings.get(p)
-            && (rm.rating > 0 || rm.pick_label != 0)
         {
             let mut st = Vec::new();
             if let Some(stars) = rm.format_stars() {
@@ -2612,7 +2424,10 @@ impl D2DRenderer {
             if let Some(flag) = rm.format_flag() {
                 st.push(flag.to_string());
             }
-            lines.push(st.join("  •  "));
+            if !st.is_empty() {
+                lines.push(st.join("  •  "));
+            }
+            lines.extend(format_label_and_tags(rm));
         }
 
         let card_w = 272.0;
@@ -2623,15 +2438,15 @@ impl D2DRenderer {
         let card_rr = to_rounded(card, 8.0);
 
         unsafe {
-            ctx.FillRoundedRectangle(&card_rr, &self.dev.toast_bg_brush);
-            ctx.DrawRoundedRectangle(&card_rr, &self.dev.border_brush, 1.0, None);
+            ctx.FillRoundedRectangle(&card_rr, &self.dev.brushes.toast_bg_brush);
+            ctx.DrawRoundedRectangle(&card_rr, &self.dev.brushes.border_brush, 1.0, None);
 
             let mut y = card.top + 10.0;
             if let Some(hist) = histogram {
                 let plot = DipRect::new(card.left + 12.0, y, card_w - 24.0, 66.0);
                 let plot_rr = to_rounded(plot, 4.0);
-                ctx.FillRoundedRectangle(&plot_rr, &self.dev.badge_bg_brush);
-                ctx.DrawRoundedRectangle(&plot_rr, &self.dev.border_brush, 0.75, None);
+                ctx.FillRoundedRectangle(&plot_rr, &self.dev.brushes.badge_bg_brush);
+                ctx.DrawRoundedRectangle(&plot_rr, &self.dev.brushes.border_brush, 0.75, None);
 
                 let peak = hist.peak.max(1) as f32;
                 let step_x = plot.width() / 255.0;
@@ -2651,19 +2466,19 @@ impl D2DRenderer {
                         prev_y = ny;
                     }
                 };
-                draw_curve(&hist.b, &self.dev.hist_b_brush, 1.0);
-                draw_curve(&hist.g, &self.dev.hist_g_brush, 1.0);
-                draw_curve(&hist.r, &self.dev.hist_r_brush, 1.0);
-                draw_curve(&hist.luma, &self.dev.hist_luma_brush, 1.15);
+                draw_curve(&hist.b, &self.dev.brushes.hist_b_brush, 1.0);
+                draw_curve(&hist.g, &self.dev.brushes.hist_g_brush, 1.0);
+                draw_curve(&hist.r, &self.dev.brushes.hist_r_brush, 1.0);
+                draw_curve(&hist.luma, &self.dev.brushes.hist_luma_brush, 1.15);
 
                 y += hist_h;
             }
 
             for (i, line) in lines.iter().enumerate() {
                 let brush = if i == 0 {
-                    &self.dev.text_brush
+                    &self.dev.brushes.text_brush
                 } else {
-                    &self.dev.text_muted_brush
+                    &self.dev.brushes.text_muted_brush
                 };
                 draw_text(
                     ctx,
@@ -2711,9 +2526,9 @@ impl D2DRenderer {
         );
         let rr = to_rounded(rect, 16.0);
         unsafe {
-            ctx.FillRoundedRectangle(&rr, &self.dev.toast_bg_brush);
-            ctx.DrawRoundedRectangle(&rr, &self.dev.border_brush, 1.0, None);
-            draw_text(ctx, message, &tr.ui_center, rect, &self.dev.text_brush, true);
+            ctx.FillRoundedRectangle(&rr, &self.dev.brushes.toast_bg_brush);
+            ctx.DrawRoundedRectangle(&rr, &self.dev.brushes.border_brush, 1.0, None);
+            draw_text(ctx, message, &tr.ui_center, rect, &self.dev.brushes.text_brush, true);
         }
     }
 
@@ -2739,683 +2554,9 @@ impl D2DRenderer {
         let rect = DipRect::new(x, y, w, h);
         let rr = to_rounded(rect, 5.0);
         unsafe {
-            ctx.FillRoundedRectangle(&rr, &self.dev.toast_bg_brush);
-            ctx.DrawRoundedRectangle(&rr, &self.dev.border_brush, 1.0, None);
-            draw_text(ctx, &tip.text, &tr.small_center, rect, &self.dev.text_brush, true);
-        }
-    }
-
-    unsafe fn draw_settings_modal(
-        &self,
-        client_w_dip: f32,
-        client_h_dip: f32,
-        settings: &SettingsState,
-        config: &AppConfig,
-    ) {
-        let Some(tr) = &self.text_res else {
-            return;
-        };
-        let layout = compute_settings_layout(client_w_dip, client_h_dip, settings, config);
-        let ctx = &self.dev.d2d_context;
-        unsafe {
-            // Dimmed backdrop
-            ctx.FillRectangle(
-                &D2D_RECT_F {
-                    left: 0.0,
-                    top: 0.0,
-                    right: client_w_dip,
-                    bottom: client_h_dip,
-                },
-                &self.dev.modal_backdrop_brush,
-            );
-
-            // Fluent rounded card
-            let card_rr = to_rounded(layout.card, 10.0);
-            ctx.FillRoundedRectangle(&card_rr, &self.dev.modal_card_brush);
-            ctx.DrawRoundedRectangle(&card_rr, &self.dev.border_brush, 1.0, None);
-
-            // Header title & close X
-            draw_text(
-                ctx,
-                "Settings",
-                &tr.ui_bold_left,
-                DipRect::new(layout.card.left + 20.0, layout.card.top + 10.0, 200.0, 28.0),
-                &self.dev.text_brush,
-                false,
-            );
-            let cr = layout.close_rect;
-            let cx = (cr.left + cr.right) * 0.5;
-            let cy = (cr.top + cr.bottom) * 0.5;
-            ctx.DrawLine(
-                D2D_POINT_2F { x: cx - 5.0, y: cy - 5.0 },
-                D2D_POINT_2F { x: cx + 5.0, y: cy + 5.0 },
-                &self.dev.icon_brush,
-                1.5,
-                None,
-            );
-            ctx.DrawLine(
-                D2D_POINT_2F { x: cx + 5.0, y: cy - 5.0 },
-                D2D_POINT_2F { x: cx - 5.0, y: cy + 5.0 },
-                &self.dev.icon_brush,
-                1.5,
-                None,
-            );
-
-            // Tabs
-            for (tab, rect) in layout.tab_rects {
-                let rr = to_rounded(rect, 5.0);
-                if settings.tab == tab {
-                    ctx.FillRoundedRectangle(&rr, &self.dev.accent_fill_brush);
-                    ctx.DrawRoundedRectangle(&rr, &self.dev.accent_border_brush, 1.0, None);
-                } else {
-                    ctx.FillRoundedRectangle(&rr, &self.dev.pill_bg_brush);
-                }
-                draw_text(ctx, tab.label(), &tr.ui_center, rect, &self.dev.text_brush, true);
-            }
-
-            ctx.DrawLine(
-                D2D_POINT_2F {
-                    x: layout.card.left + 16.0,
-                    y: layout.card.top + 83.5,
-                },
-                D2D_POINT_2F {
-                    x: layout.card.right - 16.0,
-                    y: layout.card.top + 83.5,
-                },
-                &self.dev.border_brush,
-                1.0,
-                None,
-            );
-
-            // Clipped scrollable tab body
-            ctx.PushAxisAlignedClip(&to_d2d_rect(layout.content_clip), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-
-            let inner_x = layout.content_clip.left + 6.0;
-            let inner_w = layout.content_clip.width() - 12.0;
-            let mut y = layout.content_clip.top + 6.0 - settings.scroll_y_dip;
-
-            match settings.tab {
-                SettingsTab::General => {
-                    let toggles = [
-                        ("Reuse Existing Window (Single Instance)", config.single_instance),
-                        ("Show Bottom Gallery Strip (G)", config.gallery_visible),
-                        ("Gallery Overflow (Wrap First / Last Image)", config.gallery_overflow),
-                        ("Show Top Toolbar", config.toolbar_visible),
-                        ("Transparency Checkerboard (B)", config.checkerboard_transparency),
-                        ("Enable .xmp Sidecar Files (RAW / BMP / TGA)", config.enable_xmp_sidecars),
-                        ("Preserve Last-Modified Timestamp on Rating", config.preserve_mtime_on_rate),
-                        ("Auto-Advance After Rating / Flagging", config.auto_advance_on_rate),
-                    ];
-                    for (label, enabled) in toggles {
-                        self.draw_toggle_row(tr, inner_x, y, inner_w, label, enabled);
-                        y += 40.0;
-                    }
-                    y += 10.0;
-                    draw_text(
-                        ctx,
-                        "Double-Click Canvas",
-                        &tr.ui_left,
-                        DipRect::new(inner_x, y, inner_w, 20.0),
-                        &self.dev.text_muted_brush,
-                        true,
-                    );
-                    let dbl_w = 128.0;
-                    for (i, (action, label)) in [
-                        (DoubleClickAction::ToggleFullscreen, "Fullscreen"),
-                        (DoubleClickAction::ToggleZoomFit100, "Fit ↔ 100%"),
-                        (DoubleClickAction::None, "Disabled"),
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    {
-                        let r = DipRect::new(inner_x + (i as f32) * (dbl_w + 8.0), y + 22.0, dbl_w, 28.0);
-                        self.draw_pill_button(tr, r, label, config.double_click_action == action);
-                    }
-                    y += 60.0;
-                    draw_text(
-                        ctx,
-                        "Mouse Wheel on Canvas (Ctrl+Wheel always zooms)",
-                        &tr.ui_left,
-                        DipRect::new(inner_x, y, inner_w, 20.0),
-                        &self.dev.text_muted_brush,
-                        true,
-                    );
-                    let wh_w = 148.0;
-                    for (i, (mode, label)) in [
-                        (WheelBehavior::Zoom, "Zoom Image"),
-                        (WheelBehavior::Navigate, "Prev / Next Image"),
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    {
-                        let r = DipRect::new(inner_x + (i as f32) * (wh_w + 8.0), y + 22.0, wh_w, 28.0);
-                        self.draw_pill_button(tr, r, label, config.wheel_behavior == mode);
-                    }
-                    y += 60.0;
-                    self.draw_toggle_row(
-                        tr,
-                        inner_x,
-                        y,
-                        inner_w,
-                        "Trackpad Two-Finger Pan (Auto-Detect)",
-                        config.trackpad_pan,
-                    );
-                    y += 44.0;
-                    draw_text(
-                        ctx,
-                        "Trackpad Zoom Modifier (Hold + Scroll; Pinch Always Zooms)",
-                        &tr.ui_left,
-                        DipRect::new(inner_x, y, inner_w, 20.0),
-                        &self.dev.text_muted_brush,
-                        true,
-                    );
-                    let mod_w = 92.0;
-                    for (i, modifier) in [
-                        TrackpadZoomModifier::Ctrl,
-                        TrackpadZoomModifier::Alt,
-                        TrackpadZoomModifier::Shift,
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    {
-                        let r = DipRect::new(
-                            inner_x + (i as f32) * (mod_w + 8.0),
-                            y + 22.0,
-                            mod_w,
-                            28.0,
-                        );
-                        self.draw_pill_button(
-                            tr,
-                            r,
-                            modifier.label(),
-                            config.trackpad_zoom_modifier == modifier,
-                        );
-                    }
-                    y += 60.0;
-                    draw_text(
-                        ctx,
-                        "Slideshow Speed (S)",
-                        &tr.ui_left,
-                        DipRect::new(inner_x, y, inner_w, 20.0),
-                        &self.dev.text_muted_brush,
-                        true,
-                    );
-                    let sl_w = 72.0;
-                    for (i, (ms, label)) in [
-                        (2000u32, "2s"),
-                        (3000u32, "3s"),
-                        (5000u32, "5s"),
-                        (10000u32, "10s"),
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    {
-                        let r = DipRect::new(inner_x + (i as f32) * (sl_w + 8.0), y + 22.0, sl_w, 28.0);
-                        self.draw_pill_button(tr, r, label, config.slideshow_interval_ms == ms);
-                    }
-                    y += 60.0;
-                    draw_text(
-                        ctx,
-                        "File Manager for Reveal (L)",
-                        &tr.ui_left,
-                        DipRect::new(inner_x, y, inner_w, 20.0),
-                        &self.dev.text_muted_brush,
-                        true,
-                    );
-                    let pill_w = 128.0;
-                    let prefs = [
-                        (FileManagerPreference::Auto, "Auto"),
-                        (FileManagerPreference::RustyFiles, "RustyFiles"),
-                        (FileManagerPreference::WindowsExplorer, "Windows Explorer"),
-                    ];
-                    for (i, (pref, label)) in prefs.into_iter().enumerate() {
-                        let r = DipRect::new(inner_x + (i as f32) * (pill_w + 8.0), y + 22.0, pill_w, 28.0);
-                        self.draw_pill_button(tr, r, label, config.file_manager == pref);
-                    }
-                    y += 62.0;
-                    let rf_label = if config.rustyfiles_path.is_empty() {
-                        "RustyFiles Path: (Not configured)".to_string()
-                    } else {
-                        format!("RustyFiles Path: {}", config.rustyfiles_path)
-                    };
-                    draw_text(
-                        ctx,
-                        &rf_label,
-                        &tr.ui_left,
-                        DipRect::new(inner_x, y, inner_w, 20.0),
-                        &self.dev.text_muted_brush,
-                        true,
-                    );
-                    self.draw_pill_button(
-                        tr,
-                        DipRect::new(inner_x, y + 22.0, 210.0, 30.0),
-                        "Choose rustyfiles.exe…",
-                        false,
-                    );
-                    y += 66.0;
-                    draw_text(
-                        ctx,
-                        "Windows 11 Default Image Viewer",
-                        &tr.ui_left,
-                        DipRect::new(inner_x, y, inner_w, 20.0),
-                        &self.dev.text_muted_brush,
-                        true,
-                    );
-                    self.draw_pill_button(
-                        tr,
-                        DipRect::new(inner_x, y + 22.0, 224.0, 30.0),
-                        "Register & Open Default Apps",
-                        true,
-                    );
-                    self.draw_pill_button(
-                        tr,
-                        DipRect::new(inner_x + 234.0, y + 22.0, 120.0, 30.0),
-                        "Unregister",
-                        false,
-                    );
-                }
-                SettingsTab::Personalize => {
-                    let toggles = [
-                        ("Accepted Image Green Border (Gallery)", config.gallery_accepted_border),
-                        ("Dim Rejected Images (Gallery)", config.gallery_rejected_dim),
-                        ("Show Accept / Reject Dots (Gallery)", config.gallery_flag_dots),
-                        ("Show Star Rating Badges (Gallery)", config.gallery_star_badges),
-                        ("Show Filenames Under Thumbnails", config.gallery_filenames),
-                        ("Fill Gallery Thumbnail Boxes (Crop to Fill)", config.gallery_thumbnail_fill),
-                        ("Show Bottom Status Toasts", config.show_toasts),
-                    ];
-                    for (label, enabled) in toggles {
-                        self.draw_toggle_row(tr, inner_x, y, inner_w, label, enabled);
-                        y += 38.0;
-                    }
-                    y += 6.0;
-                    draw_text(
-                        ctx,
-                        "Canvas Background",
-                        &tr.ui_left,
-                        DipRect::new(inner_x, y, inner_w, 18.0),
-                        &self.dev.text_muted_brush,
-                        true,
-                    );
-                    let bg_w = 118.0;
-                    for (i, bg) in CanvasBackground::ALL.into_iter().enumerate() {
-                        let r = DipRect::new(inner_x + (i as f32) * (bg_w + 8.0), y + 20.0, bg_w, 28.0);
-                        self.draw_pill_button(tr, r, bg.label(), config.canvas_background == bg);
-                    }
-                    y += 56.0;
-                    draw_text(
-                        ctx,
-                        "UI Accent Color",
-                        &tr.ui_left,
-                        DipRect::new(inner_x, y, inner_w, 18.0),
-                        &self.dev.text_muted_brush,
-                        true,
-                    );
-                    let acc_w = 96.0;
-                    for (i, acc) in AccentColor::ALL.into_iter().enumerate() {
-                        let r = DipRect::new(inner_x + (i as f32) * (acc_w + 8.0), y + 20.0, acc_w, 28.0);
-                        self.draw_pill_button(tr, r, acc.label(), config.accent_color == acc);
-                    }
-                    draw_text(
-                        ctx,
-                        "Toolbar Buttons  (click to show / hide)",
-                        &tr.ui_left,
-                        DipRect::new(inner_x, layout.toolbar_section_y, inner_w - 92.0, 18.0),
-                        &self.dev.text_muted_brush,
-                        true,
-                    );
-                    for hb in &layout.hits {
-                        match hb.hit {
-                            SettingsHit::ResetToolbarItems => {
-                                self.draw_pill_button(
-                                    tr,
-                                    hb.rect,
-                                    "Show All",
-                                    !config.hidden_toolbar_items.is_empty(),
-                                );
-                            }
-                            SettingsHit::ToggleToolbarItem(item) => {
-                                let visible = config.is_toolbar_item_visible(item);
-                                let rr = to_rounded(hb.rect, 5.0);
-                                ctx.FillRoundedRectangle(
-                                    &rr,
-                                    if visible {
-                                        &self.dev.accent_fill_brush
-                                    } else {
-                                        &self.dev.pill_bg_brush
-                                    },
-                                );
-                                ctx.DrawRoundedRectangle(
-                                    &rr,
-                                    if visible {
-                                        &self.dev.accent_border_brush
-                                    } else {
-                                        &self.dev.border_brush
-                                    },
-                                    1.0,
-                                    None,
-                                );
-                                let label = format!(
-                                    "{}  {}",
-                                    if visible { "✓" } else { "○" },
-                                    item.label()
-                                );
-                                draw_text(
-                                    ctx,
-                                    &label,
-                                    &tr.ui_left,
-                                    DipRect::new(
-                                        hb.rect.left + 10.0,
-                                        hb.rect.top,
-                                        hb.rect.width() - 16.0,
-                                        hb.rect.height(),
-                                    ),
-                                    if visible {
-                                        &self.dev.text_brush
-                                    } else {
-                                        &self.dev.text_muted_brush
-                                    },
-                                    true,
-                                );
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                SettingsTab::Titlebar => {
-                    draw_text(
-                        ctx,
-                        "Column Separator",
-                        &tr.ui_left,
-                        DipRect::new(inner_x, y, inner_w, 20.0),
-                        &self.dev.text_muted_brush,
-                        true,
-                    );
-                    let sep_w = 104.0;
-                    for (i, &(sep, label)) in SEPARATORS.iter().enumerate() {
-                        let r = DipRect::new(inner_x + (i as f32) * (sep_w + 8.0), y + 22.0, sep_w, 26.0);
-                        self.draw_pill_button(tr, r, label, config.titlebar_separator == sep);
-                    }
-                    y += 60.0;
-                    draw_text(
-                        ctx,
-                        "Columns  (click to toggle, drag rows to reorder)",
-                        &tr.ui_left,
-                        DipRect::new(inner_x, y, inner_w, 18.0),
-                        &self.dev.text_muted_brush,
-                        true,
-                    );
-                    y += 22.0;
-
-                    let active_drag = settings.titlebar_drag.filter(|d| d.active);
-                    let ordered = ordered_titlebar_fields(config);
-
-                    for (idx, field) in ordered.iter().copied().enumerate() {
-                        let enabled = config.titlebar_fields.contains(&field);
-                        let is_drag_source = active_drag.is_some_and(|d| d.from_index == idx);
-                        let row_r = DipRect::new(inner_x, y, inner_w, TITLEBAR_ROW_H_DIP);
-                        let row_rr = to_rounded(row_r, 5.0);
-
-                        if is_drag_source {
-                            ctx.FillRoundedRectangle(&row_rr, &self.dev.bar_brush);
-                            ctx.DrawRoundedRectangle(&row_rr, &self.dev.border_brush, 1.0, None);
-                        } else {
-                            ctx.FillRoundedRectangle(&row_rr, &self.dev.pill_bg_brush);
-                        }
-
-                        // 6-dot drag grip handle on left
-                        let grip_brush = if is_drag_source {
-                            &self.dev.icon_dim_brush
-                        } else {
-                            &self.dev.text_muted_brush
-                        };
-                        let gx = row_r.left + 11.0;
-                        let gy_center = row_r.top + row_r.height() * 0.5;
-                        for dx in [0.0_f32, 4.5] {
-                            for dy in [-4.5_f32, 0.0, 4.5] {
-                                ctx.FillEllipse(
-                                    &D2D1_ELLIPSE {
-                                        point: D2D_POINT_2F {
-                                            x: gx + dx,
-                                            y: gy_center + dy,
-                                        },
-                                        radiusX: 1.15,
-                                        radiusY: 1.15,
-                                    },
-                                    grip_brush,
-                                );
-                            }
-                        }
-
-                        let prefix = if enabled { "☑  " } else { "☐  " };
-                        let text_brush = if enabled && !is_drag_source {
-                            &self.dev.text_brush
-                        } else {
-                            &self.dev.text_muted_brush
-                        };
-                        draw_text(
-                            ctx,
-                            &format!("{prefix}{}", field.label()),
-                            &tr.ui_left,
-                            DipRect::new(
-                                row_r.left + 26.0,
-                                row_r.top,
-                                row_r.width() - 96.0,
-                                row_r.height(),
-                            ),
-                            text_brush,
-                            true,
-                        );
-                        if !enabled {
-                            draw_text(
-                                ctx,
-                                "Hidden",
-                                &tr.small_center,
-                                DipRect::new(row_r.right - 64.0, row_r.top, 56.0, row_r.height()),
-                                &self.dev.icon_dim_brush,
-                                true,
-                            );
-                        }
-                        y += TITLEBAR_ROW_PITCH_DIP;
-                    }
-
-                    // Active drag visual: crisp Fluent blue insertion indicator + lifted ghost row
-                    if let Some(drag) = active_drag {
-                        let line_y = layout.titlebar_list_top_dip
-                            + (drag.insert_index as f32) * TITLEBAR_ROW_PITCH_DIP
-                            - 2.5;
-                        ctx.DrawLine(
-                            D2D_POINT_2F {
-                                x: inner_x + 4.0,
-                                y: line_y,
-                            },
-                            D2D_POINT_2F {
-                                x: inner_x + inner_w - 4.0,
-                                y: line_y,
-                            },
-                            &self.dev.accent_border_brush,
-                            2.5,
-                            None,
-                        );
-                        ctx.FillEllipse(
-                            &D2D1_ELLIPSE {
-                                point: D2D_POINT_2F {
-                                    x: inner_x + 4.0,
-                                    y: line_y,
-                                },
-                                radiusX: 3.0,
-                                radiusY: 3.0,
-                            },
-                            &self.dev.accent_border_brush,
-                        );
-
-                        let ghost_y = (drag.current_y_dip - TITLEBAR_ROW_H_DIP * 0.5).clamp(
-                            layout.content_clip.top + 2.0,
-                            layout.content_clip.bottom - TITLEBAR_ROW_H_DIP - 2.0,
-                        );
-                        let ghost_r = DipRect::new(inner_x + 2.0, ghost_y, inner_w - 4.0, TITLEBAR_ROW_H_DIP);
-                        let ghost_rr = to_rounded(ghost_r, 5.0);
-                        ctx.FillRoundedRectangle(&ghost_rr, &self.dev.accent_fill_brush);
-                        ctx.DrawRoundedRectangle(&ghost_rr, &self.dev.accent_border_brush, 1.2, None);
-
-                        let enabled = config.titlebar_fields.contains(&drag.field);
-                        let prefix = if enabled { "☑  " } else { "☐  " };
-                        draw_text(
-                            ctx,
-                            &format!("{prefix}{}", drag.field.label()),
-                            &tr.ui_left,
-                            DipRect::new(
-                                ghost_r.left + 26.0,
-                                ghost_r.top,
-                                ghost_r.width() - 36.0,
-                                ghost_r.height(),
-                            ),
-                            &self.dev.text_brush,
-                            true,
-                        );
-                    }
-                }
-                SettingsTab::Keybinds => {
-                    draw_text(
-                        ctx,
-                        "Click any shortcut badge to rebind (Esc cancels)",
-                        &tr.ui_left,
-                        DipRect::new(inner_x, y, inner_w - 180.0, 28.0),
-                        &self.dev.text_muted_brush,
-                        true,
-                    );
-                    self.draw_pill_button(
-                        tr,
-                        DipRect::new(inner_x + inner_w - 170.0, y, 170.0, 28.0),
-                        "Reset All to Defaults",
-                        false,
-                    );
-                    y += 38.0;
-
-                    for (&action, chord) in &config.keybinds {
-                        let capturing = settings.capturing_action == Some(action);
-                        draw_text(
-                            ctx,
-                            action.label(),
-                            &tr.ui_left,
-                            DipRect::new(inner_x + 4.0, y, inner_w - 160.0, 30.0),
-                            &self.dev.text_brush,
-                            true,
-                        );
-                        let badge = DipRect::new(inner_x + inner_w - 150.0, y + 2.0, 150.0, 26.0);
-                        let label = if capturing {
-                            "Press key…".to_string()
-                        } else {
-                            chord.display()
-                        };
-                        self.draw_pill_button(tr, badge, &label, capturing);
-                        y += 33.0;
-                    }
-                }
-                SettingsTab::Backup => {
-                    draw_text(
-                        ctx,
-                        "Export or import all preferences, titlebar columns, and keybinds as JSON.",
-                        &tr.ui_left,
-                        DipRect::new(inner_x, y, inner_w, 22.0),
-                        &self.dev.text_muted_brush,
-                        true,
-                    );
-                    self.draw_pill_button(
-                        tr,
-                        DipRect::new(inner_x, y + 26.0, 180.0, 32.0),
-                        "Export Settings…",
-                        false,
-                    );
-                    self.draw_pill_button(
-                        tr,
-                        DipRect::new(inner_x + 192.0, y + 26.0, 180.0, 32.0),
-                        "Import Settings…",
-                        false,
-                    );
-                    y += 84.0;
-                    draw_text(
-                        ctx,
-                        "Restore factory defaults for all settings and keybinds.",
-                        &tr.ui_left,
-                        DipRect::new(inner_x, y, inner_w, 22.0),
-                        &self.dev.text_muted_brush,
-                        true,
-                    );
-                    self.draw_pill_button(
-                        tr,
-                        DipRect::new(inner_x, y + 26.0, 180.0, 32.0),
-                        "Reset All Settings",
-                        false,
-                    );
-                }
-            }
-
-            ctx.PopAxisAlignedClip();
-        }
-    }
-
-    unsafe fn draw_toggle_row(
-        &self,
-        tr: &LazyTextResources,
-        x: f32,
-        y: f32,
-        w: f32,
-        label: &str,
-        enabled: bool,
-    ) {
-        let ctx = &self.dev.d2d_context;
-        let row = DipRect::new(x, y, w, 34.0);
-        let rr = to_rounded(row, 6.0);
-        unsafe {
-            ctx.FillRoundedRectangle(&rr, &self.dev.pill_bg_brush);
-            draw_text(
-                ctx,
-                label,
-                &tr.ui_left,
-                DipRect::new(x + 12.0, y, w - 68.0, 34.0),
-                &self.dev.text_brush,
-                true,
-            );
-            // Windows 11 pill toggle switch
-            let sw = DipRect::new(x + w - 48.0, y + 8.0, 36.0, 18.0);
-            let sw_rr = to_rounded(sw, 9.0);
-            if enabled {
-                ctx.FillRoundedRectangle(&sw_rr, &self.dev.accent_border_brush);
-            } else {
-                ctx.DrawRoundedRectangle(&sw_rr, &self.dev.border_brush, 1.5, None);
-            }
-            let knob_x = if enabled { sw.right - 9.0 } else { sw.left + 9.0 };
-            let knob = D2D1_ELLIPSE {
-                point: D2D_POINT_2F {
-                    x: knob_x,
-                    y: sw.top + 9.0,
-                },
-                radiusX: 5.5,
-                radiusY: 5.5,
-            };
-            ctx.FillEllipse(&knob, &self.dev.text_brush);
-        }
-    }
-
-    unsafe fn draw_pill_button(
-        &self,
-        tr: &LazyTextResources,
-        rect: DipRect,
-        label: &str,
-        active: bool,
-    ) {
-        let ctx = &self.dev.d2d_context;
-        let rr = to_rounded(rect, 5.0);
-        unsafe {
-            if active {
-                ctx.FillRoundedRectangle(&rr, &self.dev.accent_fill_brush);
-                ctx.DrawRoundedRectangle(&rr, &self.dev.accent_border_brush, 1.0, None);
-            } else {
-                ctx.FillRoundedRectangle(&rr, &self.dev.pill_bg_brush);
-                ctx.DrawRoundedRectangle(&rr, &self.dev.border_brush, 1.0, None);
-            }
-            draw_text(ctx, label, &tr.ui_center, rect, &self.dev.text_brush, true);
+            ctx.FillRoundedRectangle(&rr, &self.dev.brushes.toast_bg_brush);
+            ctx.DrawRoundedRectangle(&rr, &self.dev.brushes.border_brush, 1.0, None);
+            draw_text(ctx, &tip.text, &tr.small_center, rect, &self.dev.brushes.text_brush, true);
         }
     }
 }
@@ -3586,6 +2727,16 @@ unsafe fn draw_toolbar_icon(
                     );
                 }
             }
+            ToolbarIcon::Browse => {
+                // Label with a hole, hanging to the left
+                let tag = [(-6.5_f32, 0.0_f32), (-2.5, -4.5), (6.5, -4.5), (6.5, 4.5), (-2.5, 4.5)];
+                for (i, (x, y)) in tag.iter().enumerate() {
+                    let (to_x, to_y) = tag[(i + 1) % tag.len()];
+                    ctx.DrawLine(pt(cx + x, cy + y), pt(cx + to_x, cy + to_y), brush, stroke, None);
+                }
+                let hole = D2D1_ELLIPSE { point: pt(cx - 1.5, cy), radiusX: 1.5, radiusY: 1.5 };
+                ctx.FillEllipse(&hole, brush);
+            }
             ToolbarIcon::Filter => {
                 // Crisp minimal funnel icon
                 ctx.DrawLine(pt(cx - 6.5, cy - 5.5), pt(cx + 6.5, cy - 5.5), brush, stroke, None);
@@ -3618,6 +2769,27 @@ unsafe fn draw_toolbar_icon(
                             brush,
                         );
                     }
+                }
+            }
+            ToolbarIcon::Library => {
+                // Books on a shelf, the last one leaning
+                for (x, top) in [(-6.0_f32, -5.5_f32), (-2.6, -3.5)] {
+                    ctx.DrawRectangle(
+                        &D2D_RECT_F {
+                            left: cx + x,
+                            top: cy + top,
+                            right: cx + x + 3.0,
+                            bottom: cy + 5.5,
+                        },
+                        brush,
+                        1.2,
+                        None,
+                    );
+                }
+                let book = [(1.6_f32, -4.6_f32), (4.2, -5.4), (7.2, 4.7), (4.6, 5.5)];
+                for (i, (x, y)) in book.iter().enumerate() {
+                    let (to_x, to_y) = book[(i + 1) % book.len()];
+                    ctx.DrawLine(pt(cx + x, cy + y), pt(cx + to_x, cy + to_y), brush, 1.2, None);
                 }
             }
             ToolbarIcon::Reveal => {
@@ -3684,6 +2856,59 @@ pub fn build_canvas_matrix(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::folder::FilterOption;
+    use crate::core::ui::{FilterMenuHit, FilterMenuState};
+
+    /// What a frame refers to, for tests that care about a few parts only.
+    #[derive(Default)]
+    struct Scene {
+        camera: CanvasCamera,
+        config: AppConfig,
+        items: Vec<PathBuf>,
+        index: FolderIndex,
+        filter: GalleryFilter,
+        panels: Vec<Panel>,
+        search_bar: SearchBarState,
+        ratings: HashMap<PathBuf, ImageRatingMeta>,
+        gallery_state: GalleryState,
+    }
+
+    impl Scene {
+        fn params<'a>(&'a self, toolbar: &'a ToolbarLayout) -> RenderFrameParams<'a> {
+            RenderFrameParams {
+                camera: &self.camera,
+                transform: ViewTransform::IDENTITY,
+                img_tex_size: None,
+                img_has_alpha: false,
+                config: &self.config,
+                show_toolbar: true,
+                show_gallery: false,
+                toolbar,
+                hovered_toolbar: None,
+                gallery_items: &self.items,
+                gallery_total_count: self.items.len(),
+                index: &self.index,
+                gallery_filter: &self.filter,
+                panels: &self.panels,
+                search_bar: &self.search_bar,
+                active_folder_index: Some(0),
+                ratings: &self.ratings,
+                gallery_state: &self.gallery_state,
+                info_hud_visible: false,
+                current_path: None,
+                current_meta: None,
+                anim_frame_info: None,
+                histogram: None,
+                toast_message: None,
+                tooltip: None,
+                interactive_motion: false,
+                status_hint: None,
+                suppress_empty_prompt: true,
+                overview: None,
+                compared: None,
+            }
+        }
+    }
 
     #[test]
     fn live_resize_reallocates_at_most_once_then_fits_exactly() {
@@ -3919,27 +3144,7 @@ mod tests {
             d2d_context.SetTarget(&target);
 
             let dev = DeviceResources {
-                bar_brush: d2d_context.CreateSolidColorBrush(&rgba(0.145, 0.148, 0.168, 1.0), None).unwrap(),
-                border_brush: d2d_context.CreateSolidColorBrush(&rgba(0.225, 0.230, 0.260, 1.0), None).unwrap(),
-                text_brush: d2d_context.CreateSolidColorBrush(&rgba(0.90, 0.92, 0.95, 1.0), None).unwrap(),
-                text_muted_brush: d2d_context.CreateSolidColorBrush(&rgba(0.62, 0.65, 0.70, 1.0), None).unwrap(),
-                icon_brush: d2d_context.CreateSolidColorBrush(&rgba(0.86, 0.88, 0.92, 1.0), None).unwrap(),
-                icon_dim_brush: d2d_context.CreateSolidColorBrush(&rgba(0.42, 0.44, 0.49, 1.0), None).unwrap(),
-                hover_brush: d2d_context.CreateSolidColorBrush(&rgba(0.24, 0.25, 0.29, 1.0), None).unwrap(),
-                accent_fill_brush: d2d_context.CreateSolidColorBrush(&rgba(0.14, 0.33, 0.52, 0.85), None).unwrap(),
-                accent_border_brush: d2d_context.CreateSolidColorBrush(&rgba(0.28, 0.58, 0.88, 1.0), None).unwrap(),
-                modal_backdrop_brush: d2d_context.CreateSolidColorBrush(&rgba(0.0, 0.0, 0.0, 0.52), None).unwrap(),
-                modal_card_brush: d2d_context.CreateSolidColorBrush(&rgba(0.155, 0.158, 0.180, 1.0), None).unwrap(),
-                pill_bg_brush: d2d_context.CreateSolidColorBrush(&rgba(0.20, 0.21, 0.24, 1.0), None).unwrap(),
-                toast_bg_brush: d2d_context.CreateSolidColorBrush(&rgba(0.12, 0.13, 0.15, 0.94), None).unwrap(),
-                badge_bg_brush: d2d_context.CreateSolidColorBrush(&rgba(0.06, 0.06, 0.08, 0.80), None).unwrap(),
-                pick_green_brush: d2d_context.CreateSolidColorBrush(&rgba(0.20, 0.78, 0.46, 0.95), None).unwrap(),
-                reject_red_brush: d2d_context.CreateSolidColorBrush(&rgba(0.90, 0.30, 0.32, 0.95), None).unwrap(),
-                star_gold_brush: d2d_context.CreateSolidColorBrush(&rgba(0.98, 0.78, 0.22, 0.95), None).unwrap(),
-                hist_r_brush: d2d_context.CreateSolidColorBrush(&rgba(0.95, 0.34, 0.34, 0.85), None).unwrap(),
-                hist_g_brush: d2d_context.CreateSolidColorBrush(&rgba(0.32, 0.85, 0.44, 0.85), None).unwrap(),
-                hist_b_brush: d2d_context.CreateSolidColorBrush(&rgba(0.34, 0.62, 0.98, 0.85), None).unwrap(),
-                hist_luma_brush: d2d_context.CreateSolidColorBrush(&rgba(0.92, 0.93, 0.96, 0.68), None).unwrap(),
+                brushes: Brushes::new(&d2d_context).unwrap(),
                 d3d_device,
                 dxgi_device3,
                 _d2d_factory: d2d_factory,
@@ -3963,8 +3168,11 @@ mod tests {
                 thumb_cache: HashMap::new(),
                 thumb_use_tick: std::cell::Cell::new(0),
                 overview_thumbs: HashMap::new(),
+                compared_images: HashMap::new(),
                 overview_thumb_bytes: 0,
                 text_res: None,
+                themes: ThemeCache::default(),
+                theme: Theme::new(&AppConfig::default()),
                 width_px: w_px,
                 height_px: h_px,
                 dpi,
@@ -4056,15 +3264,17 @@ mod tests {
         }
 
         let mut ratings = HashMap::new();
-        ratings.insert(items[0].clone(), ImageRatingMeta { rating: 5, pick_label: PICK_ACCEPTED });
-        ratings.insert(items[1].clone(), ImageRatingMeta { rating: 4, pick_label: PICK_ACCEPTED });
-        ratings.insert(items[2].clone(), ImageRatingMeta { rating: 0, pick_label: PICK_REJECTED });
+        ratings.insert(items[0].clone(), ImageRatingMeta { rating: 5, pick_label: PICK_ACCEPTED, ..Default::default() });
+        ratings.insert(items[1].clone(), ImageRatingMeta { rating: 4, pick_label: PICK_ACCEPTED, ..Default::default() });
+        ratings.insert(items[2].clone(), ImageRatingMeta { rating: 0, pick_label: PICK_REJECTED, ..Default::default() });
 
         let mut filter = GalleryFilter::default();
         filter.toggle(FilterOption::Accepted);
         filter.toggle(FilterOption::Star4);
         filter.toggle(FilterOption::Star5);
         filter.toggle(FilterOption::RawFiles);
+        filter.toggle(FilterOption::Label(1));
+        filter.toggle_tag("Subjects/Owl");
 
         let filter_menu = FilterMenuState {
             open: true,
@@ -4074,138 +3284,99 @@ mod tests {
         search_bar.open_and_focus();
         search_bar.insert_str("1L3A \".cr3\"");
 
-        let cfg = AppConfig::default();
+        let config = AppConfig::default();
         let toolbar = crate::core::ui::compute_toolbar_layout(
             1280.0, true, true, true, false, true, true, false, true, true, false, &[],
         );
-        let mut cam = CanvasCamera::default();
-        let vp = renderer.canvas_viewport_px(true, true);
-        cam.fit_to_viewport(640, 400, vp);
-        let gallery_state = GalleryState::default();
-        let settings = SettingsState::default();
-
+        let layout =
+            crate::core::ui::compute_filter_menu_layout(&toolbar, 1280.0, 720.0, true);
+        let panels = vec![crate::core::paint::filter_menu_panel(
+            &layout,
+            &filter,
+            &filter_menu,
+            &config,
+            (2, 9),
+        )];
+        let mut camera = CanvasCamera::default();
+        camera.fit_to_viewport(640, 400, renderer.canvas_viewport_px(true, true));
+        let scene = Scene {
+            camera,
+            config,
+            items: items[..2].to_vec(),
+            filter,
+            panels,
+            search_bar,
+            ratings,
+            ..Scene::default()
+        };
         let outcome = renderer
             .render(&RenderFrameParams {
-                camera: &cam,
-                transform: ViewTransform::IDENTITY,
                 img_tex_size: Some((640, 400)),
-                img_has_alpha: false,
-                config: &cfg,
-                show_toolbar: true,
                 show_gallery: true,
-                toolbar: &toolbar,
                 hovered_toolbar: Some(ToolbarIcon::Filter),
-                gallery_items: &items[0..2],
                 gallery_total_count: 9,
-                gallery_filter: &filter,
-                filter_menu: &filter_menu,
-                sort_menu: &SortMenuState::default(),
-                search_bar: &search_bar,
-                active_folder_index: Some(0),
-                ratings: &ratings,
-                gallery_state: &gallery_state,
-                settings: &settings,
-                info_hud_visible: false,
                 current_path: Some(&items[0]),
-                current_meta: None,
-                anim_frame_info: None,
-                histogram: None,
-                toast_message: None,
-                tooltip: None,
-                interactive_motion: false,
-                status_hint: None,
-                suppress_empty_prompt: true,
-                overview: None,
+                ..scene.params(&toolbar)
             })
             .expect("headless UI render");
         assert_eq!(outcome, RenderOutcome::Ok);
+        save_snapshot(&renderer, &target, "filter");
+    }
 
-        if let Ok(out_path) = std::env::var("IMGVIEW_UI_SNAPSHOT") {
-            save_png(&renderer, &target, &out_path);
-        }
-
-        // Also render & optionally snapshot the Personalize tab + toggled gallery styles!
-        if let Ok(pers_path) = std::env::var("IMGVIEW_PERSONALIZE_SNAPSHOT") {
-            // Load real camera thumbnails (Sony ARW/JPG + Canon CR3) if present so we can
-            // visually verify zero black letterbox bars in both Fill and Fit modes!
-            let mut gallery_paths = items.clone();
-            let real_candidates = [
-                "test_assets/DSC00910.ARW",
-                "test_assets/DSC05828.JPG",
-                "test_assets/DSC00915.ARW",
-                "test_assets/1L3A0076.CR3",
-            ];
-            let real_paths: Vec<PathBuf> = real_candidates
-                .iter()
-                .map(PathBuf::from)
-                .filter(|p| p.exists())
-                .collect();
-            if !real_paths.is_empty() {
-                for rp in &real_paths {
-                    if let Some(t) = crate::core::thumbnails::decode_thumbnail_with_max_dim(rp, 128) {
-                        let _ = renderer.upload_thumbnail(&t);
-                    }
-                }
-                gallery_paths = real_paths;
-            }
-            let mut cfg_p = AppConfig::default();
-            cfg_p.gallery_accepted_border = false;
-            cfg_p.gallery_rejected_dim = false;
-            cfg_p.gallery_filenames = false;
-            cfg_p.gallery_thumbnail_fill = true;
-            cfg_p.canvas_background = CanvasBackground::PureBlack;
-            cfg_p.accent_color = AccentColor::Emerald;
-            let settings_p = SettingsState {
-                open: true,
-                tab: SettingsTab::Personalize,
-                ..Default::default()
-            };
-            let filter_closed = FilterMenuState::default();
-            let search_closed = SearchBarState::default();
-            let outcome_p = renderer
-                .render(&RenderFrameParams {
-                    camera: &cam,
-                    transform: ViewTransform::IDENTITY,
-                    img_tex_size: Some((640, 400)),
-                    img_has_alpha: false,
-                    config: &cfg_p,
-                    show_toolbar: true,
-                    show_gallery: true,
-                    toolbar: &toolbar,
-                    hovered_toolbar: None,
-                    gallery_items: &gallery_paths,
-                    gallery_total_count: gallery_paths.len(),
-                    gallery_filter: &GalleryFilter::default(),
-                    filter_menu: &filter_closed,
-                    sort_menu: &SortMenuState::default(),
-                    search_bar: &search_closed,
-                    active_folder_index: Some(0),
-                    ratings: &ratings,
-                    gallery_state: &gallery_state,
-                    settings: &settings_p,
-                    info_hud_visible: false,
-                    current_path: Some(&gallery_paths[0]),
-                    current_meta: None,
-                    anim_frame_info: None,
-                    histogram: None,
-                    toast_message: None,
-                    tooltip: None,
-                    interactive_motion: false,
-                    status_hint: None,
-                    suppress_empty_prompt: true,
-                    overview: None,
-                })
-                .expect("headless personalize UI render");
-            assert_eq!(outcome_p, RenderOutcome::Ok);
-
-            save_png(&renderer, &target, &pers_path);
+    /// Set `IMGVIEW_SNAPSHOTS` to a folder to look at what the tests draw.
+    fn save_snapshot(renderer: &D2DRenderer, target: &ID2D1Bitmap1, name: &str) {
+        if let Ok(dir) = std::env::var("IMGVIEW_SNAPSHOTS") {
+            save_png(renderer, target, &format!("{dir}/{name}.png"));
         }
     }
 
-    /// Draws the folder overview at several window sizes. Set `IMGVIEW_OVERVIEW_SNAPSHOT` to a
-    /// folder to look at the results.
+    #[test]
+    fn headless_settings_render_in_every_theme() {
+        use crate::core::app::AppCore;
+        use crate::core::config::{AccentColor, CanvasBackground};
+        use crate::core::settings::SettingsTab;
+        use crate::core::theme::InterfaceTheme;
+
+        let looks = [
+            (InterfaceTheme::Dark, CanvasBackground::Dark, AccentColor::Blue),
+            (InterfaceTheme::Light, CanvasBackground::White, AccentColor::Orange),
+            (InterfaceTheme::Black, CanvasBackground::PureBlack, AccentColor::Teal),
+            (InterfaceTheme::Gray, CanvasBackground::MidGray, AccentColor::Silver),
+            (InterfaceTheme::MatchBackground, CanvasBackground::Custom, AccentColor::Custom),
+        ];
+        for (i, (interface_theme, canvas_background, accent_color)) in looks.into_iter().enumerate() {
+            let (w, h) = if i == 1 { (560, 420) } else { (1100, 760) };
+            let (mut renderer, target) = headless_renderer(w, h, 96.0);
+            let config = AppConfig {
+                interface_theme,
+                canvas_background,
+                accent_color,
+                ..AppConfig::default()
+            };
+            let mut core = AppCore::new(config.clone(), Default::default(), None, false);
+            let mut scene = Scene { config, ..Scene::default() };
+            let toolbar = core.toolbar_layout(w as f32);
+            for tab in SettingsTab::ALL {
+                core.settings.open = true;
+                core.settings.tab = tab;
+                scene.panels = core.panels(w as f32, h as f32);
+                let outcome = renderer
+                    .render(&RenderFrameParams {
+                        show_gallery: true,
+                        suppress_empty_prompt: false,
+                        ..scene.params(&toolbar)
+                    })
+                    .expect("headless settings render");
+                assert_eq!(outcome, RenderOutcome::Ok);
+                save_snapshot(&renderer, &target, &format!("settings_{i}_{tab:?}"));
+            }
+        }
+    }
+
+    /// Draws the folder overview at several window sizes. 
     #[test]
     fn headless_overview_renders_grid_selection_and_bar() {
+        use crate::core::config::CanvasBackground;
         use crate::core::overview::{status_text, OverviewBar, OverviewGrid, OverviewState};
         use crate::core::thumbnails::decode_overview_thumbnail;
         use crate::core::ui::compute_overview_toolbar_layout;
@@ -4213,21 +3384,23 @@ mod tests {
         let real: Vec<PathBuf> = std::fs::read_dir("test_assets")
             .map(|d| d.flatten().map(|e| e.path()).collect())
             .unwrap_or_default();
-        for (name, w, h, dpi, size, filenames) in [
-            ("default", 1280u32, 800u32, 96.0f32, 1u8, true),
-            ("large_hidpi", 2560, 1440, 144.0, 3, true),
-            ("narrow", 420, 600, 96.0, 0, false),
+        let (dark, white) = (CanvasBackground::Dark, CanvasBackground::White);
+        for (name, w, h, dpi, size, filenames, canvas_background) in [
+            ("default", 1280u32, 800u32, 96.0f32, 1u8, true, dark),
+            ("large_hidpi", 2560, 1440, 144.0, 3, true, CanvasBackground::MidGray),
+            ("narrow", 420, 600, 96.0, 0, false, dark),
+            ("on_white", 800, 600, 96.0, 1, true, white),
         ] {
             let (mut renderer, target) = headless_renderer(w, h, dpi);
             let (cw, ch) = renderer.client_size_dip();
             let cfg = AppConfig {
                 overview_card_size: size,
-                gallery_filenames: filenames,
+                canvas_background,
                 ..Default::default()
             };
             let mut items = real.clone();
             items.extend((items.len()..300).map(|i| PathBuf::from(format!("IMG_{i:04}.jpg"))));
-            let grid = OverviewGrid::new(cw, ch, TOOLBAR_HEIGHT_DIP, size, items.len(), false);
+            let grid = OverviewGrid::new(0.0, cw, ch, TOOLBAR_HEIGHT_DIP, size, items.len(), false);
             let dim = grid.thumb_dim(dpi);
             for p in &real {
                 if let Some(t) = decode_overview_thumbnail(p, dim) {
@@ -4239,7 +3412,7 @@ mod tests {
             let mut ratings = HashMap::new();
             for (i, p) in items.iter().enumerate().take(12) {
                 let pick_label = [0, PICK_REJECTED, PICK_ACCEPTED][i % 3];
-                ratings.insert(p.clone(), ImageRatingMeta { rating: (i % 6) as u8, pick_label });
+                ratings.insert(p.clone(), ImageRatingMeta { rating: (i % 6) as u8, pick_label, ..Default::default() });
             }
             let mut state = OverviewState::open_at(&items, Some(9), &grid);
             state.scroll_y_dip = 0.0;
@@ -4249,49 +3422,24 @@ mod tests {
             state.move_cursor(&items, &grid, crate::core::overview::CursorMove::Right, true, false);
             state.hovered = Some(OverviewHit::Card { index: 2, on_check: true });
             let selected = state.selected_count();
+            let scene = Scene { config: cfg, items, ratings, ..Scene::default() };
+            let toolbar = compute_overview_toolbar_layout(cw, false, false, false, &[]);
+            let total = scene.items.len();
             let outcome = renderer
                 .render(&RenderFrameParams {
-                    camera: &CanvasCamera::default(),
-                    transform: ViewTransform::IDENTITY,
-                    img_tex_size: None,
-                    img_has_alpha: false,
-                    config: &cfg,
-                    show_toolbar: true,
-                    show_gallery: false,
-                    toolbar: &compute_overview_toolbar_layout(cw, false, false, &[]),
-                    hovered_toolbar: None,
-                    gallery_items: &items,
-                    gallery_total_count: items.len(),
-                    gallery_filter: &GalleryFilter::default(),
-                    filter_menu: &FilterMenuState::default(),
-                    sort_menu: &SortMenuState::default(),
-                    search_bar: &SearchBarState::default(),
-                    active_folder_index: Some(9),
-                    ratings: &ratings,
-                    gallery_state: &GalleryState::default(),
-                    settings: &SettingsState::default(),
-                    info_hud_visible: false,
-                    current_path: None,
-                    current_meta: None,
-                    anim_frame_info: None,
-                    histogram: None,
-                    toast_message: None,
-                    tooltip: None,
-                    interactive_motion: false,
-                    status_hint: None,
-                    suppress_empty_prompt: true,
                     overview: Some(OverviewFrame {
                         state: &state,
                         grid,
-                        bar: OverviewBar::new(cw, ch, selected, items.len(), size),
-                        status: status_text(selected, items.len(), items.len(), 0),
+                        bar: OverviewBar::new(cw, ch, selected, total, size),
+                        status: status_text(selected, total, total, 0),
+                        empty_text: "",
+                        show_names: filenames,
                     }),
+                    ..scene.params(&toolbar)
                 })
                 .expect("headless overview render");
             assert_eq!(outcome, RenderOutcome::Ok);
-            if let Ok(dir) = std::env::var("IMGVIEW_OVERVIEW_SNAPSHOT") {
-                save_png(&renderer, &target, &format!("{dir}/overview_{name}.png"));
-            }
+            save_snapshot(&renderer, &target, &format!("overview_{name}"));
             if let Some(p) = real.first() {
                 renderer.evict_path(p);
                 assert!(!renderer.has_overview_thumbnail(p, 1));

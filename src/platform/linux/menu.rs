@@ -1,9 +1,6 @@
-use crate::core::config::AppConfig;
 use crate::core::decode::{RAW_EXTENSIONS, STANDARD_EXTENSIONS};
-pub use crate::core::ui::{
-    build_canvas_menu_entries, build_hamburger_menu_entries, build_overview_menu_entries,
-    ContextMenuFlags, DipRect, HamburgerMenuFlags, MenuCommand, MenuEntry, OverviewMenuFlags,
-};
+use crate::core::menu::{MenuCommand, MenuEntry};
+use crate::core::ui::DipRect;
 use std::path::{Path, PathBuf};
 
 pub const POPUP_ITEM_H_DIP: f32 = 26.0;
@@ -173,7 +170,7 @@ fn layout_column(
     cur_y - top_y + POPUP_PAD_Y_DIP
 }
 
-fn layout_popup_menu(
+pub fn layout_popup_menu(
     mut entries: Vec<MenuEntry>,
     anchor_x_dip: f32,
     anchor_y_dip: f32,
@@ -245,57 +242,6 @@ fn layout_popup_menu(
         scroll_y_dip: 0.0,
         max_scroll_y_dip: max_scroll,
     }
-}
-
-pub fn build_canvas_context_menu(
-    anchor_x_dip: f32,
-    anchor_y_dip: f32,
-    client_w_dip: f32,
-    client_h_dip: f32,
-    config: &AppConfig,
-    flags: &ContextMenuFlags,
-) -> PopupMenu {
-    layout_popup_menu(
-        build_canvas_menu_entries(config, flags),
-        anchor_x_dip,
-        anchor_y_dip,
-        client_w_dip,
-        client_h_dip,
-    )
-}
-
-pub fn build_overview_context_menu(
-    anchor_x_dip: f32,
-    anchor_y_dip: f32,
-    client_w_dip: f32,
-    client_h_dip: f32,
-    config: &AppConfig,
-    flags: &OverviewMenuFlags,
-) -> PopupMenu {
-    layout_popup_menu(
-        build_overview_menu_entries(config, flags),
-        anchor_x_dip,
-        anchor_y_dip,
-        client_w_dip,
-        client_h_dip,
-    )
-}
-
-pub fn build_hamburger_menu(
-    anchor_x_dip: f32,
-    anchor_y_dip: f32,
-    client_w_dip: f32,
-    client_h_dip: f32,
-    config: &AppConfig,
-    flags: &HamburgerMenuFlags,
-) -> PopupMenu {
-    layout_popup_menu(
-        build_hamburger_menu_entries(config, flags),
-        anchor_x_dip,
-        anchor_y_dip,
-        client_w_dip,
-        client_h_dip,
-    )
 }
 
 pub fn open_image_dialog() -> Option<PathBuf> {

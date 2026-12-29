@@ -189,6 +189,17 @@ impl ViewportRect {
     }
 }
 
+/// An image in a part of the window.
+#[derive(Debug, Clone, Copy)]
+pub struct ImageView {
+    pub viewport: ViewportRect,
+    pub camera: CanvasCamera,
+    pub transform: ViewTransform,
+    /// Of the pixels, before `transform`.
+    pub size: (u32, u32),
+    pub has_alpha: bool,
+}
+
 impl CanvasCamera {
     pub const MIN_ZOOM: f64 = 0.04;
     pub const MIN_FIT_ZOOM: f64 = 1e-4;

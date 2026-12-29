@@ -1,8 +1,14 @@
-use crate::core::config::{SortKey, SortOrder};
+use crate::core::catalog::{short_hash, toggle_nested};
+use crate::core::config::{AppConfig, DateHeadings, SortKey, SortOrder};
+use crate::core::dates::{self, Days, Section};
 use crate::core::decode::{is_jpeg_extension, is_raw_extension};
-use crate::core::metadata::{ImageRatingMeta, PICK_ACCEPTED, PICK_NONE, PICK_REJECTED};
+use crate::core::duplicates::DuplicateView;
+use crate::core::pairs::combine_pairs;
+use crate::core::metadata::{ImageRatingMeta, PICK_ACCEPTED, PICK_REJECTED};
+use crate::core::tags::{tag_leaf, ColorLabel};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Individual checkable options in the multi-select gallery filter dropdown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -18,6 +24,8 @@ pub enum FilterOption {
     Star3,
     Star4,
     Star5,
+    /// Colour label: 0 is no label, `n` is `ColorLabel::ASSIGNABLE[n - 1]`.
+    Label(u8),
     // File format category
     RawFiles,
     JpegFiles,
@@ -27,6 +35,30 @@ pub enum FilterOption {
 }
 
 impl FilterOption {
+    /// Everything but the tags, which are picked by name.
+    pub const ALL: [Self; 20] = [
+        Self::Accepted,
+        Self::Rejected,
+        Self::Unassigned,
+        Self::Unrated,
+        Self::Star1,
+        Self::Star2,
+        Self::Star3,
+        Self::Star4,
+        Self::Star5,
+        Self::Label(0),
+        Self::Label(1),
+        Self::Label(2),
+        Self::Label(3),
+        Self::Label(4),
+        Self::Label(5),
+        Self::RawFiles,
+        Self::JpegFiles,
+        Self::PngFiles,
+        Self::ModernFiles,
+        Self::OtherFiles,
+    ];
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Accepted => "Accepted",
@@ -38,6 +70,12 @@ impl FilterOption {
             Self::Star3 => "3★",
             Self::Star4 => "4★",
             Self::Star5 => "5★",
+            Self::Label(1) => "Red",
+            Self::Label(2) => "Yellow",
+            Self::Label(3) => "Green",
+            Self::Label(4) => "Blue",
+            Self::Label(5) => "Purple",
+            Self::Label(_) => "No label",
             Self::RawFiles => "RAW files",
             Self::JpegFiles => "JPEG",
             Self::PngFiles => "PNG / APNG",
@@ -48,14 +86,18 @@ impl FilterOption {
 }
 
 /// Composable multi-select gallery filter.
-/// Options within a group (Flag, Rating, Format) combine with OR; active groups combine with AND.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// Options within a group (Flag, Rating, Label, Tags, Format) combine with OR; active groups
+/// combine with AND.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct GalleryFilter {
     pub accepted: bool,
     pub rejected: bool,
     pub unassigned: bool,
     pub unrated: bool,
     pub stars: [bool; 5],
+    pub labels: [bool; 6],
+    /// Includes images carrying a tag below one of these.
+    pub tags: Vec<String>,
     pub raw_files: bool,
     pub jpeg_files: bool,
     pub png_files: bool,
@@ -76,30 +118,37 @@ impl GalleryFilter {
         self.raw_files || self.jpeg_files || self.png_files || self.modern_files || self.other_files
     }
 
+    fn has_label_filter(&self) -> bool {
+        self.labels.contains(&true)
+    }
+
     pub fn is_active(&self) -> bool {
-        self.has_flag_filter() || self.has_rating_filter() || self.has_format_filter()
+        self.needs_metadata() || self.has_format_filter()
     }
 
     pub fn needs_metadata(&self) -> bool {
-        self.has_flag_filter() || self.has_rating_filter()
+        self.has_flag_filter()
+            || self.has_rating_filter()
+            || self.has_label_filter()
+            || !self.tags.is_empty()
     }
 
-    #[cfg_attr(not(windows), allow(dead_code))]
-    pub fn active_count(&self) -> usize {
-        usize::from(self.accepted)
-            + usize::from(self.rejected)
-            + usize::from(self.unassigned)
-            + usize::from(self.unrated)
-            + self.stars.iter().filter(|&&s| s).count()
-            + usize::from(self.raw_files)
-            + usize::from(self.jpeg_files)
-            + usize::from(self.png_files)
-            + usize::from(self.modern_files)
-            + usize::from(self.other_files)
+    /// What is checked in the filter menu.
+    pub fn options(&self) -> impl Iterator<Item = FilterOption> + '_ {
+        FilterOption::ALL.into_iter().filter(|&o| self.is_checked(o))
+    }
+
+    pub fn toggle_tag(&mut self, tag: &str) {
+        toggle_nested(&mut self.tags, tag);
     }
 
     pub fn clear(&mut self) {
         *self = Self::default();
+    }
+
+    /// Unchecks everything in the filter menu. Tags are chosen elsewhere and stay.
+    pub fn clear_options(&mut self) {
+        *self = Self { tags: std::mem::take(&mut self.tags), ..Self::default() };
     }
 
     pub fn is_checked(&self, opt: FilterOption) -> bool {
@@ -113,6 +162,7 @@ impl GalleryFilter {
             FilterOption::Star3 => self.stars[2],
             FilterOption::Star4 => self.stars[3],
             FilterOption::Star5 => self.stars[4],
+            FilterOption::Label(n) => self.labels[usize::from(n.min(5))],
             FilterOption::RawFiles => self.raw_files,
             FilterOption::JpegFiles => self.jpeg_files,
             FilterOption::PngFiles => self.png_files,
@@ -132,6 +182,10 @@ impl GalleryFilter {
             FilterOption::Star3 => self.stars[2] = !self.stars[2],
             FilterOption::Star4 => self.stars[3] = !self.stars[3],
             FilterOption::Star5 => self.stars[4] = !self.stars[4],
+            FilterOption::Label(n) => {
+                let slot = &mut self.labels[usize::from(n.min(5))];
+                *slot = !*slot;
+            }
             FilterOption::RawFiles => self.raw_files = !self.raw_files,
             FilterOption::JpegFiles => self.jpeg_files = !self.jpeg_files,
             FilterOption::PngFiles => self.png_files = !self.png_files,
@@ -140,11 +194,11 @@ impl GalleryFilter {
         }
     }
 
-    pub fn matches(&self, path: &Path, meta: ImageRatingMeta) -> bool {
+    pub fn matches(&self, path: &Path, meta: &ImageRatingMeta) -> bool {
         if self.has_flag_filter() {
             let ok = (self.accepted && meta.pick_label == PICK_ACCEPTED)
                 || (self.rejected && meta.pick_label == PICK_REJECTED)
-                || (self.unassigned && meta.pick_label == PICK_NONE);
+                || (self.unassigned && meta.format_flag().is_none());
             if !ok {
                 return false;
             }
@@ -156,6 +210,19 @@ impl GalleryFilter {
             if !ok {
                 return false;
             }
+        }
+        if self.has_label_filter() {
+            let ok = (self.labels[0] && meta.color.is_none())
+                || ColorLabel::ASSIGNABLE
+                    .iter()
+                    .zip(&self.labels[1..])
+                    .any(|(label, &wanted)| wanted && *label == meta.color);
+            if !ok {
+                return false;
+            }
+        }
+        if !self.tags.is_empty() && !self.tags.iter().any(|t| meta.tags.is_under(t)) {
+            return false;
         }
         if self.has_format_filter() {
             let ext = path
@@ -181,23 +248,8 @@ impl GalleryFilter {
     }
 
     pub fn summary_label(&self) -> String {
-        let mut parts: Vec<&'static str> = Vec::new();
-        for opt in [
-            FilterOption::Accepted,
-            FilterOption::Rejected,
-            FilterOption::Unassigned,
-            FilterOption::Unrated,
-            FilterOption::Star1,
-            FilterOption::Star2,
-            FilterOption::Star3,
-            FilterOption::Star4,
-            FilterOption::Star5,
-            FilterOption::RawFiles,
-            FilterOption::JpegFiles,
-            FilterOption::PngFiles,
-            FilterOption::ModernFiles,
-            FilterOption::OtherFiles,
-        ] {
+        let mut parts: Vec<&str> = Vec::new();
+        for opt in FilterOption::ALL {
             if self.is_checked(opt) {
                 parts.push(match opt {
                     FilterOption::RawFiles => "RAW",
@@ -208,6 +260,7 @@ impl GalleryFilter {
                 });
             }
         }
+        parts.extend(self.tags.iter().map(|t| tag_leaf(t)));
         if parts.is_empty() {
             "All".to_string()
         } else if parts.len() <= 3 {
@@ -222,6 +275,18 @@ impl GalleryFilter {
 enum SearchToken {
     Exact(String),
     Fuzzy(String),
+    /// `#owl`: part of a tag instead of the file name.
+    Tag(String),
+}
+
+/// Whether every search word matches. Both texts are lower-case; an image whose tags are not
+/// known yet (`None`) matches no tag.
+fn matches_tokens(tokens: &[SearchToken], file_name: &str, tags: Option<&str>) -> bool {
+    tokens.iter().all(|token| match token {
+        SearchToken::Exact(s) => file_name.contains(s.as_str()),
+        SearchToken::Fuzzy(s) => fuzzy_subsequence_match(file_name, s),
+        SearchToken::Tag(s) => tags.is_some_and(|t| t.contains(s.as_str())),
+    })
 }
 
 fn parse_search_tokens(query: &str) -> Vec<SearchToken> {
@@ -255,7 +320,11 @@ fn parse_search_tokens(query: &str) -> Vec<SearchToken> {
                 chars.next();
             }
             let lower = buf.to_lowercase();
-            if !lower.is_empty() {
+            if let Some(tag) = lower.strip_prefix('#') {
+                if !tag.is_empty() {
+                    tokens.push(SearchToken::Tag(tag.to_string()));
+                }
+            } else if !lower.is_empty() {
                 tokens.push(SearchToken::Fuzzy(lower));
             }
         }
@@ -295,10 +364,7 @@ pub fn matches_search_query(filename: &str, query: &str) -> bool {
         return true;
     }
     let hay = filename.to_lowercase();
-    tokens.iter().all(|tok| match tok {
-        SearchToken::Exact(s) => hay.contains(s.as_str()),
-        SearchToken::Fuzzy(s) => fuzzy_subsequence_match(&hay, s),
-    })
+    matches_tokens(&tokens, &hay, None)
 }
 
 /// Manages the naturally sorted image list for the currently active folder,
@@ -310,6 +376,19 @@ pub struct FolderIndex {
     pub items: Vec<PathBuf>,
     pub filter: GalleryFilter,
     pub search_query: String,
+    /// Show RAW+JPEG pairs as one image.
+    pub stack_pairs: bool,
+    /// Sort `items` by stars; `true` for the highest first. `all_items` are by name then.
+    pub by_rating: Option<bool>,
+    pub headings: DateHeadings,
+    /// The dates the images are sorted by, if they are.
+    pub days: Days,
+    /// Where a new date begins in `items`.
+    pub sections: Arc<[Section]>,
+    /// Shown file -> its hidden partner (see `core::pairs`).
+    pub pairs: HashMap<PathBuf, PathBuf>,
+    /// Only show these, in groups.
+    pub duplicates: Option<DuplicateView>,
     pub current_index: Option<usize>,
     /// While the active image is not part of `items` (e.g. it was just rated and the filter now
     /// hides it), the slot in `items` it would occupy, so stepping continues from there.
@@ -330,18 +409,49 @@ impl FolderIndex {
     pub fn set_items_with_filter(
         &mut self,
         folder: PathBuf,
-        all_items: Vec<PathBuf>,
+        (all_items, days): (Vec<PathBuf>, Days),
         filter: GalleryFilter,
         ratings: &HashMap<PathBuf, ImageRatingMeta>,
         active_path: Option<&Path>,
     ) {
         self.folder = Some(folder);
         self.all_items = all_items;
+        self.days = days;
         self.apply_filter(filter, ratings, active_path);
     }
 
     pub fn has_active_filter_or_search(&self) -> bool {
-        self.filter.is_active() || !self.search_query.trim().is_empty()
+        self.filter.is_active()
+            || !self.search_query.trim().is_empty()
+            || self.duplicates.is_some()
+    }
+
+    /// Whether the visible list depends on what is stored in the files.
+    pub fn needs_metadata(&self) -> bool {
+        self.filter.needs_metadata()
+            || (self.search_query.contains('#')
+                && parse_search_tokens(&self.search_query)
+                    .iter()
+                    .any(|t| matches!(t, SearchToken::Tag(_))))
+    }
+
+    /// Whether the ratings of all images are of use, even if none is left out because of them.
+    pub fn wants_ratings(&self) -> bool {
+        self.needs_metadata() || self.by_rating.is_some()
+    }
+
+    /// Takes over the settings the list depends on. It has to be rebuilt afterwards.
+    pub fn follow_config(&mut self, config: &AppConfig) {
+        self.stack_pairs = config.stack_pairs;
+        self.by_rating = (config.sort_key == SortKey::Rating).then_some(config.sort_descending);
+        self.headings = config.date_headings;
+    }
+
+    fn update_sections(&mut self) {
+        let by_date = self.by_rating.is_none() && self.duplicates.is_none() && !self.days.is_empty();
+        let headings = if by_date { self.headings } else { DateHeadings::Off };
+        let days = self.items.iter().map(|p| self.days.get(&short_hash(p)).copied().unwrap_or(0));
+        self.sections = dates::sections(days, headings).into();
     }
 
     #[allow(dead_code)]
@@ -372,47 +482,60 @@ impl FolderIndex {
     ) {
         let tokens = parse_search_tokens(&self.search_query);
         let has_filter = self.filter.is_active();
-        if !has_filter && tokens.is_empty() {
-            self.items = self.all_items.clone();
+        let needs_meta = self.needs_metadata();
+        self.pairs = if self.stack_pairs {
+            combine_pairs(&self.all_items, ratings, needs_meta, active_path)
         } else {
-            let needs_meta = self.filter.needs_metadata();
+            HashMap::new()
+        };
+        let hidden: HashSet<&PathBuf> = self.pairs.values().collect();
+        if !has_filter && tokens.is_empty() {
+            self.items = self.all_items.iter().filter(|p| !hidden.contains(p)).cloned().collect();
+        } else {
+            let unread = ImageRatingMeta::default();
             self.items = self
                 .all_items
                 .iter()
                 .filter(|p| {
-                    if has_filter {
-                        // Never guess "unrated/unassigned" for unread or unreadable files: a locked
-                        // 5-star photo could otherwise appear under "Unrated" and get batch-deleted.
-                        let meta = if needs_meta {
-                            let Some(&m) = ratings.get(*p) else {
-                                return false;
-                            };
-                            m
-                        } else {
-                            ImageRatingMeta::default()
-                        };
-                        if !self.filter.matches(p, meta) {
+                    if hidden.contains(p) {
+                        return false;
+                    }
+                    // Never guess "unrated/unassigned" for unread or unreadable files: a locked
+                    // 5-star photo could otherwise appear under "Unrated" and get batch-deleted.
+                    let meta = match ratings.get(*p) {
+                        Some(meta) => meta,
+                        None if needs_meta => return false,
+                        None => &unread,
+                    };
+                    // A pair is found by the type and name of either file, but only by the rating
+                    // of the one that is shown.
+                    let matches = |p: &Path| {
+                        if has_filter && !self.filter.matches(p, meta) {
                             return false;
                         }
-                    }
-                    if !tokens.is_empty() {
+                        if tokens.is_empty() {
+                            return true;
+                        }
                         let fname = p
                             .file_name()
                             .map(|n| n.to_string_lossy().to_lowercase())
                             .unwrap_or_default();
-                        let ok = tokens.iter().all(|tok| match tok {
-                            SearchToken::Exact(s) => fname.contains(s.as_str()),
-                            SearchToken::Fuzzy(s) => fuzzy_subsequence_match(&fname, s),
-                        });
-                        if !ok {
-                            return false;
-                        }
-                    }
-                    true
+                        let tags = needs_meta.then(|| meta.tags.join("\n").to_lowercase());
+                        matches_tokens(&tokens, &fname, tags.as_deref())
+                    };
+                    matches(p) || self.partner(p).is_some_and(matches)
                 })
                 .cloned()
                 .collect();
         }
+        if let Some(highest_first) = self.by_rating {
+            self.items.sort_by_cached_key(|p| {
+                let stars = ratings.get(p).map_or(0, |m| m.rating.min(5));
+                if highest_first { 5 - stars } else { stars }
+            });
+        }
+        self.show_duplicates_only();
+        self.update_sections();
         let previous = self.current_index.unwrap_or(self.resume_index);
         self.current_index = active_path.and_then(|p| self.find_index(p));
         if self.current_index.is_none() {
@@ -425,6 +548,9 @@ impl FolderIndex {
 
     /// Number of visible `items` that precede `path` in the unfiltered folder order.
     fn insertion_index(&self, path: &Path) -> Option<usize> {
+        if self.by_rating.is_some() {
+            return None;
+        }
         let end = self.all_items.iter().position(|p| p == path)?;
         // `items` is an ordered subset of `all_items`, so one forward walk is enough.
         let mut visible = 0usize;
@@ -459,15 +585,13 @@ impl FolderIndex {
     /// instead if the active one was among them, or `None` if no images remain.
     pub fn remove_paths(&mut self, removed: &HashSet<PathBuf>) -> Option<PathBuf> {
         #[cfg(windows)]
-        let removed_lower: HashSet<String> = removed
-            .iter()
-            .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()))
-            .collect();
+        let removed_lower: HashSet<String> =
+            removed.iter().map(|p| p.to_string_lossy().to_lowercase()).collect();
+        // The whole path, not just the name: by the time a batch has finished, the list may show
+        // another folder with files of the same names.
         #[cfg(windows)]
         let is_removed = |p: &PathBuf| -> bool {
-            removed.contains(p)
-                || p.file_name()
-                    .is_some_and(|n| removed_lower.contains(&n.to_string_lossy().to_lowercase()))
+            removed.contains(p) || removed_lower.contains(&p.to_string_lossy().to_lowercase())
         };
         #[cfg(not(windows))]
         let is_removed = |p: &PathBuf| -> bool { removed.contains(p) };
@@ -485,6 +609,8 @@ impl FolderIndex {
             .is_some_and(|p| !is_removed(p));
         self.all_items.retain(|p| !is_removed(p));
         self.items.retain(|p| !is_removed(p));
+        self.pairs.retain(|shown, hidden| !is_removed(shown) && !is_removed(hidden));
+        self.update_sections();
         self.resume_index = kept_before;
         self.current_index = current_kept.then_some(kept_before);
         self.items
@@ -497,28 +623,47 @@ impl FolderIndex {
         self.folder = Some(folder);
         self.all_items.clear();
         self.items.clear();
+        self.pairs.clear();
+        self.days.clear();
+        self.sections = Arc::default();
+        self.duplicates = None;
         self.current_index = None;
         self.resume_index = 0;
     }
 
     pub fn set_active_path(&mut self, path: &Path) {
         self.current_index = self.find_index(path);
+        if self.current_index.is_none()
+            && let Some(shown) = self.pairs.iter().find(|(_, h)| *h == path).map(|(s, _)| s.clone())
+            && let Some(slot) = self.items.iter().position(|p| *p == shown)
+        {
+            // The hidden half of a pair was opened: it takes the place of the other one.
+            self.pairs.remove(&shown);
+            self.pairs.insert(path.to_path_buf(), shown);
+            self.items[slot] = path.to_path_buf();
+            self.current_index = Some(slot);
+        }
         if self.current_index.is_none() {
             self.resume_index = self.insertion_index(path).unwrap_or(0);
         }
     }
 
     pub fn find_index(&self, path: &Path) -> Option<usize> {
+        // Stepping through the images has set this already.
+        if let Some(cur) = self.current_index.filter(|&i| self.items.get(i).is_some_and(|p| p == path)) {
+            return Some(cur);
+        }
         if let Some(exact) = self.items.iter().position(|p| p == path) {
             return Some(exact);
         }
-        // Case-insensitive filename match on Windows to handle Explorer/RustyFiles casing variations.
+        // Explorer and RustyFiles may spell the path in another case. The folder counts too: the
+        // library shows files of the same name from several folders.
         #[cfg(windows)]
         {
-            let target_name = path.file_name().map(|n| n.to_string_lossy().to_lowercase())?;
+            let target = path.to_string_lossy().to_lowercase();
             return self.items.iter().position(|p| {
-                p.file_name()
-                    .is_some_and(|n| n.to_string_lossy().to_lowercase() == target_name)
+                p.as_os_str().len() == path.as_os_str().len()
+                    && p.to_string_lossy().to_lowercase() == target
             });
         }
         #[cfg(not(windows))]
@@ -658,10 +803,56 @@ impl FolderIndex {
     }
 }
 
-/// Re-orders a naturally sorted scan result. Ties keep their natural name order.
-/// Date and size need one `stat` per file, so call this off the UI thread for large folders.
-pub fn apply_sort_order(items: &mut Vec<PathBuf>, order: SortOrder) {
-    if order.key != SortKey::Name {
+fn sort_by_keys<K: Ord>(keyed: &mut [(K, PathBuf)], descending: bool) {
+    if descending {
+        keyed.sort_by(|a, b| b.0.cmp(&a.0));
+    } else {
+        keyed.sort_by(|a, b| a.0.cmp(&b.0));
+    }
+}
+
+/// Sorts the images of a folder, which are in natural order, and passes them on together with the
+/// dates if they are by date. Reading when they were taken may need a while; until then there is a
+/// first result by file date. Call this off the UI thread.
+pub fn sort_scanned(
+    mut items: Vec<PathBuf>,
+    order: SortOrder,
+    mut send: impl FnMut(Vec<PathBuf>, Days),
+) {
+    let by_date = |paths: Vec<PathBuf>, dates: &[String]| {
+        let mut keyed: Vec<(&String, PathBuf)> = dates.iter().zip(paths).collect();
+        sort_by_keys(&mut keyed, order.descending);
+        let days = keyed.iter().map(|(d, p)| (short_hash(p), dates::day_number(d))).collect();
+        (keyed.into_iter().map(|(_, p)| p).collect(), days)
+    };
+    match order.key {
+        SortKey::DateTaken => {
+            let dates = dates::dates_taken(&items, |known| {
+                let (items, days) = by_date(items.clone(), known);
+                send(items, days);
+            });
+            let (items, days) = by_date(items, &dates);
+            send(items, days);
+        }
+        SortKey::DateModified => {
+            let keys = apply_sort_order(&mut items, order);
+            let day = |nanos: &u128| dates::day_number(&dates::file_date(*nanos));
+            let days = items.iter().zip(&keys).map(|(p, k)| (short_hash(p), day(k))).collect();
+            send(items, days);
+        }
+        SortKey::Name | SortKey::Size | SortKey::Rating => {
+            apply_sort_order(&mut items, order);
+            send(items, Days::new());
+        }
+    }
+}
+
+/// Re-orders a naturally sorted scan result and returns the date or size of each file. Ties keep
+/// their natural name order. Date and size need one `stat` per file, so call this off the UI thread
+/// for large folders. No file is opened: the file date stands in for the date taken, and sorting by
+/// rating is left to `FolderIndex`.
+pub fn apply_sort_order(items: &mut Vec<PathBuf>, order: SortOrder) -> Vec<u128> {
+    if matches!(order.key, SortKey::DateTaken | SortKey::DateModified | SortKey::Size) {
         let mut keyed: Vec<(u128, PathBuf)> = items
             .drain(..)
             .map(|p| {
@@ -676,15 +867,15 @@ pub fn apply_sort_order(items: &mut Vec<PathBuf>, order: SortOrder) {
                 (value, p)
             })
             .collect();
-        if order.descending {
-            keyed.sort_by_key(|(v, _)| std::cmp::Reverse(*v));
-        } else {
-            keyed.sort_by_key(|(v, _)| *v);
-        }
-        items.extend(keyed.into_iter().map(|(_, p)| p));
-    } else if order.descending {
+        sort_by_keys(&mut keyed, order.descending);
+        let (keys, sorted) = keyed.into_iter().unzip();
+        *items = sorted;
+        return keys;
+    }
+    if order.key == SortKey::Name && order.descending {
         items.reverse();
     }
+    Vec::new()
 }
 
 /// Scans `dir` for supported image/RAW files and sorts them with the pure-Rust natural comparator.
@@ -825,6 +1016,57 @@ mod tests {
         std::fs::write(dir.join("DSC1.ARW"), b"x").unwrap();
         assert_eq!(with_on_disk_name(dir.join("dsc1.arw")), dir.join("DSC1.ARW"));
         assert_eq!(with_on_disk_name(dir.join("missing.arw")), dir.join("missing.arw"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sorting_by_rating_and_date_taken() {
+        let p = |name: &str| PathBuf::from(name);
+        let config = |sort_key, sort_descending| AppConfig { sort_key, sort_descending, ..Default::default() };
+        let names = |idx: &FolderIndex| -> String {
+            idx.items.iter().map(|p| p.file_stem().unwrap().to_string_lossy()).collect()
+        };
+        let mut ratings: HashMap<PathBuf, ImageRatingMeta> = HashMap::new();
+        for (name, rating) in [("b.jpg", 5), ("c.jpg", 2), ("d.jpg", 5)] {
+            ratings.insert(p(name), ImageRatingMeta { rating, ..Default::default() });
+        }
+        let mut idx = FolderIndex::new(&config(SortKey::Rating, true));
+        idx.all_items = ["a.jpg", "b.jpg", "c.jpg", "d.jpg"].map(p).to_vec();
+        idx.rebuild_filtered_items(&ratings, Some(&p("c.jpg")));
+        assert_eq!((names(&idx).as_str(), idx.current_index), ("bdca", Some(2)));
+        assert!(idx.wants_ratings() && !idx.needs_metadata() && idx.sections.is_empty());
+        idx.follow_config(&config(SortKey::Rating, false));
+        idx.rebuild_filtered_items(&ratings, None);
+        assert_eq!(names(&idx), "acbd");
+
+        // Without a date taken the file date counts.
+        let dir = std::env::temp_dir().join(format!("imgview_taken_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let day = std::time::Duration::from_secs(86_400);
+        let files: Vec<PathBuf> = ["a.png", "b.png", "c.png"].map(|n| dir.join(n)).to_vec();
+        for (i, path) in files.iter().enumerate() {
+            std::fs::write(path, "x").unwrap();
+            let file = std::fs::File::options().write(true).open(path).unwrap();
+            file.set_modified(std::time::UNIX_EPOCH + day * [400, 40, 41][i]).unwrap();
+        }
+        for key in [SortKey::DateTaken, SortKey::DateModified] {
+            let mut results = Vec::new();
+            sort_scanned(files.clone(), SortOrder { key, descending: true }, |items, days| {
+                results.push((items, days));
+            });
+            let (items, days) = results.pop().unwrap();
+            assert!(results.is_empty());
+            let mut idx = FolderIndex::new(&config(key, true));
+            idx.set_items_with_filter(dir.clone(), (items, days), Default::default(), &ratings, None);
+            assert_eq!(names(&idx), "acb");
+            let titles: Vec<String> = idx.sections.iter().map(|s| s.title()).collect();
+            assert_eq!(titles, ["5 February 1971", "11 February 1970", "10 February 1970"]);
+            idx.remove_paths(&HashSet::from([files[2].clone()]));
+            assert_eq!(idx.sections.iter().map(|s| s.start).collect::<Vec<_>>(), [0, 1]);
+            idx.headings = DateHeadings::Off;
+            idx.rebuild_filtered_items(&ratings, None);
+            assert!(idx.sections.is_empty());
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -998,28 +1240,28 @@ mod tests {
         let mut ratings = HashMap::new();
         ratings.insert(
             PathBuf::from("a.cr3"),
-            ImageRatingMeta { rating: 4, pick_label: PICK_ACCEPTED },
+            ImageRatingMeta { rating: 4, pick_label: PICK_ACCEPTED, ..Default::default() },
         );
         ratings.insert(
             PathBuf::from("b.jpg"),
-            ImageRatingMeta { rating: 1, pick_label: PICK_REJECTED },
+            ImageRatingMeta { rating: 1, pick_label: PICK_REJECTED, ..Default::default() },
         );
         ratings.insert(
             PathBuf::from("c.png"),
-            ImageRatingMeta { rating: 3, pick_label: 0 },
+            ImageRatingMeta { rating: 3, pick_label: 0, ..Default::default() },
         );
         ratings.insert(PathBuf::from("d.jxl"), ImageRatingMeta::default());
 
         // Accepted only
         let mut f = GalleryFilter::default();
         f.toggle(FilterOption::Accepted);
-        idx.apply_filter(f, &ratings, Some(Path::new("b.jpg")));
+        idx.apply_filter(f.clone(), &ratings, Some(Path::new("b.jpg")));
         assert_eq!(idx.items, vec![PathBuf::from("a.cr3")]);
         assert_eq!(idx.current_index, None);
 
         // Accepted OR Unassigned (hides Rejected)
         f.toggle(FilterOption::Unassigned);
-        idx.apply_filter(f, &ratings, Some(Path::new("a.cr3")));
+        idx.apply_filter(f.clone(), &ratings, Some(Path::new("a.cr3")));
         assert_eq!(
             idx.items,
             vec![PathBuf::from("a.cr3"), PathBuf::from("c.png"), PathBuf::from("d.jxl")]
@@ -1029,12 +1271,12 @@ mod tests {
         // Composable AND across groups: (Accepted OR Unassigned) AND (3★ OR 4★)
         f.toggle(FilterOption::Star3);
         f.toggle(FilterOption::Star4);
-        idx.apply_filter(f, &ratings, Some(Path::new("a.cr3")));
+        idx.apply_filter(f.clone(), &ratings, Some(Path::new("a.cr3")));
         assert_eq!(idx.items, vec![PathBuf::from("a.cr3"), PathBuf::from("c.png")]);
 
         // Add RAW format filter -> narrows to a.cr3 only
         f.toggle(FilterOption::RawFiles);
-        idx.apply_filter(f, &ratings, Some(Path::new("a.cr3")));
+        idx.apply_filter(f.clone(), &ratings, Some(Path::new("a.cr3")));
         assert_eq!(idx.items, vec![PathBuf::from("a.cr3")]);
 
         // Unrated + Modern format -> d.jxl
@@ -1064,7 +1306,7 @@ mod tests {
         ratings.insert(PathBuf::from("known_unrated.jpg"), ImageRatingMeta::default());
         ratings.insert(
             PathBuf::from("rated.jpg"),
-            ImageRatingMeta { rating: 5, pick_label: PICK_ACCEPTED },
+            ImageRatingMeta { rating: 5, pick_label: PICK_ACCEPTED, ..Default::default() },
         );
         // `unread_or_locked.jpg` is intentionally absent from `ratings`.
 
@@ -1075,7 +1317,7 @@ mod tests {
 
         let mut unassigned = GalleryFilter::default();
         unassigned.toggle(FilterOption::Unassigned);
-        idx.apply_filter(unassigned, &ratings, None);
+        idx.apply_filter(unassigned.clone(), &ratings, None);
         assert_eq!(idx.items, vec![PathBuf::from("known_unrated.jpg")]);
 
         // Format-only filters do not need metadata and still include unread files.
@@ -1094,12 +1336,12 @@ mod tests {
             (1..=6).map(|i| (p(i), ImageRatingMeta::default())).collect();
         let mut unassigned = GalleryFilter::default();
         unassigned.toggle(FilterOption::Unassigned);
-        idx.apply_filter(unassigned, &ratings, Some(&p(4)));
+        idx.apply_filter(unassigned.clone(), &ratings, Some(&p(4)));
         assert_eq!(idx.current_index, Some(3));
 
         // Accepting img4 hides it; Right must go to img5 and Left to img3, not back to the start.
-        ratings.insert(p(4), ImageRatingMeta { rating: 0, pick_label: PICK_ACCEPTED });
-        idx.apply_filter(unassigned, &ratings, Some(&p(4)));
+        ratings.insert(p(4), ImageRatingMeta { rating: 0, pick_label: PICK_ACCEPTED, ..Default::default() });
+        idx.apply_filter(unassigned.clone(), &ratings, Some(&p(4)));
         assert_eq!(idx.current_index, None);
         assert_eq!(idx.clone().step(1, false), Some(p(5)));
         assert_eq!(idx.clone().step(-1, false), Some(p(3)));
@@ -1107,8 +1349,8 @@ mod tests {
 
         // Hiding the last image: no next without overflow, wraps to the first with it.
         idx.set_active_path(&p(6));
-        ratings.insert(p(6), ImageRatingMeta { rating: 0, pick_label: PICK_REJECTED });
-        idx.apply_filter(unassigned, &ratings, Some(&p(6)));
+        ratings.insert(p(6), ImageRatingMeta { rating: 0, pick_label: PICK_REJECTED, ..Default::default() });
+        idx.apply_filter(unassigned.clone(), &ratings, Some(&p(6)));
         assert!(!idx.can_step(1, false));
         assert_eq!(idx.clone().step(1, true), Some(p(1)));
         assert_eq!(idx.clone().step(-1, false), Some(p(5)));
@@ -1164,5 +1406,49 @@ mod tests {
         // Multi-token AND composition
         assert!(matches_search_query("DSC00910.ARW", "DSC \".arw\""));
         assert!(!matches_search_query("DSC05828.JPG", "DSC \".arw\""));
+    }
+
+    #[test]
+    fn filters_and_searches_by_label_and_tag() {
+        let tagged = |color: ColorLabel, tags: &[&str]| ImageRatingMeta {
+            color,
+            tags: crate::core::tags::TagSet::new(tags.iter().map(|t| t.to_string())),
+            ..Default::default()
+        };
+        let p = |n: &str| PathBuf::from(n);
+        let mut ratings = HashMap::new();
+        ratings.insert(p("a.jpg"), tagged(ColorLabel::Red, &["Animals/Owl"]));
+        ratings.insert(p("b.jpg"), tagged(ColorLabel::Blue, &["Places/Austria"]));
+        ratings.insert(p("c.jpg"), tagged(ColorLabel::None, &[]));
+        let mut idx = FolderIndex::default();
+        idx.set_items(PathBuf::from("."), vec![p("a.jpg"), p("b.jpg"), p("c.jpg"), p("unread.jpg")], None);
+
+        let mut f = GalleryFilter::default();
+        f.toggle(FilterOption::Label(1));
+        f.toggle(FilterOption::Label(0));
+        idx.apply_filter(f.clone(), &ratings, None);
+        assert_eq!(idx.items, [p("a.jpg"), p("c.jpg")]);
+        f.toggle_tag("animals");
+        assert_eq!((f.options().count(), f.summary_label().as_str()), (2, "No label, Red, animals"));
+        idx.apply_filter(f.clone(), &ratings, None);
+        assert_eq!(idx.items, [p("a.jpg")]);
+        f.toggle_tag("Animals");
+        assert!(f.tags.is_empty());
+
+        idx.apply_filter(GalleryFilter::default(), &ratings, None);
+        idx.set_search_query("#austr b".into(), &ratings, None);
+        assert!(idx.needs_metadata());
+        assert_eq!(idx.items, [p("b.jpg")]);
+        idx.set_search_query("#".into(), &ratings, None);
+        assert!(!idx.needs_metadata() && idx.items.len() == 4);
+    }
+
+    #[test]
+    fn removing_files_leaves_equal_names_in_other_folders() {
+        let mut idx = FolderIndex::default();
+        let here = PathBuf::from("two").join("IMG_1.jpg");
+        idx.set_items(PathBuf::from("two"), vec![here.clone()], Some(&here));
+        idx.remove_paths(&HashSet::from([PathBuf::from("one").join("IMG_1.jpg")]));
+        assert_eq!(idx.items, [here]);
     }
 }

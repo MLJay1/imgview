@@ -1,0 +1,200 @@
+//! Dates of images as text such as `2026/05/01 12:30:00`: reading the date taken for sorting, and
+//! the date headings in the grids.
+
+use crate::core::catalog::short_hash;
+use crate::core::config::DateHeadings;
+use crate::core::decode::{contain_decoder_panic, format_system_time_utc_approx, read_capture_info};
+use crate::core::metadata::read_metadata_and_exif;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, UNIX_EPOCH};
+
+const READ_THREADS: usize = 4;
+/// More files than this take long enough to show the list by file date first.
+const QUICK_READS: usize = 48;
+const MAX_REMEMBERED: usize = 100_000;
+
+/// Day per image as `20260501`, by `short_hash` of the path.
+pub type Days = HashMap<u64, u32>;
+
+/// Date taken of the files read so far, by path, size and file date. Rescanning a folder after
+/// every change would be slow without it.
+static DATES_TAKEN: Mutex<Option<HashMap<u64, String>>> = Mutex::new(None);
+
+pub fn is_date(text: &str) -> bool {
+    let b = text.as_bytes();
+    b.len() >= 10
+        && b[..10].iter().enumerate().all(|(i, c)| match i {
+            4 | 7 => *c == b'/',
+            _ => c.is_ascii_digit(),
+        })
+        && !text.starts_with("0000")
+}
+
+/// `20260501` for `2026/05/01 12:30:00`, or 0.
+pub fn day_number(date: &str) -> u32 {
+    let digits = || Some(format!("{}{}{}", date.get(..4)?, date.get(5..7)?, date.get(8..10)?));
+    digits().and_then(|d| d.parse().ok()).unwrap_or(0)
+}
+
+pub fn file_date(nanos: u128) -> String {
+    let time = UNIX_EPOCH + Duration::from_nanos(u64::try_from(nanos).unwrap_or(0));
+    format_system_time_utc_approx(time).unwrap_or_default()
+}
+
+fn month_name(month: u32) -> Option<&'static str> {
+    const MONTHS: [&str; 12] = [
+        "January", "February", "March", "April", "May", "June", "July", "August", "September",
+        "October", "November", "December",
+    ];
+    MONTHS.get((month as usize).wrapping_sub(1)).copied()
+}
+
+/// "14 August 2025" for `2025/08/14`, "August 2025" for `2025/08`, "2025" for `2025`.
+pub fn date_text(date: &str) -> String {
+    let mut parts = date.split('/');
+    let year = parts.next().unwrap_or_default();
+    match (parts.next(), parts.next()) {
+        (None, _) => year.to_string(),
+        (Some(month), day) => {
+            let name = month.parse().ok().and_then(month_name).unwrap_or(month);
+            match day {
+                Some(day) => format!("{} {name} {year}", day.trim_start_matches('0')),
+                None => format!("{name} {year}"),
+            }
+        }
+    }
+}
+
+/// The last part of a date: "2025", "August" or "14".
+pub fn date_label(date: &str) -> String {
+    let mut parts = date.split('/').skip(1);
+    match (parts.next(), parts.next()) {
+        (None, _) => date.to_string(),
+        (Some(month), None) => month.parse().ok().and_then(month_name).unwrap_or(month).to_string(),
+        (_, Some(day)) => day.trim_start_matches('0').to_string(),
+    }
+}
+
+/// Images from `start` on, up to the next section, are of this day or month.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Section {
+    pub start: usize,
+    /// `20260501`, `20260500` for a whole month, 0 if unknown.
+    pub date: u32,
+}
+
+impl Section {
+    pub fn title(self) -> String {
+        let (year, month, day) = (self.date / 10_000, self.date / 100 % 100, self.date % 100);
+        match (self.date, day) {
+            (0, _) => "No date".to_string(),
+            (_, 0) => date_text(&format!("{year}/{month:02}")),
+            _ => date_text(&format!("{year}/{month:02}/{day:02}")),
+        }
+    }
+}
+
+/// Headings for images that are sorted by date.
+pub fn sections(days: impl Iterator<Item = u32>, by: DateHeadings) -> Vec<Section> {
+    let mut out: Vec<Section> = Vec::new();
+    for (start, day) in days.enumerate() {
+        let date = match by {
+            DateHeadings::Off => return out,
+            DateHeadings::Day => day,
+            DateHeadings::Month => day / 100 * 100,
+        };
+        if out.last().is_none_or(|last| last.date != date) {
+            out.push(Section { start, date });
+        }
+    }
+    out
+}
+
+/// Date taken of every file, or the file date if there is none. If many have to be opened,
+/// `meanwhile` first gets what is known without that. Blocking.
+pub fn dates_taken(paths: &[PathBuf], meanwhile: impl FnOnce(&[String])) -> Vec<String> {
+    let files: Vec<(u64, u128)> = paths
+        .iter()
+        .map(|path| {
+            let meta = std::fs::metadata(path).ok();
+            let modified = meta.as_ref().and_then(|m| m.modified().ok());
+            let nanos = modified
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos());
+            (short_hash((path, meta.map_or(0, |m| m.len()), nanos)), nanos)
+        })
+        .collect();
+    let mut dates: Vec<String> = files.iter().map(|(_, nanos)| file_date(*nanos)).collect();
+    let mut missing = Vec::new();
+    {
+        let known = DATES_TAKEN.lock().unwrap_or_else(|e| e.into_inner());
+        for (i, (key, _)) in files.iter().enumerate() {
+            match known.as_ref().and_then(|k| k.get(key)) {
+                Some(date) => dates[i].clone_from(date),
+                None => missing.push(i),
+            }
+        }
+    }
+    if missing.is_empty() {
+        return dates;
+    }
+    if missing.len() > QUICK_READS {
+        meanwhile(&dates);
+    }
+    let next = AtomicUsize::new(0);
+    let read = || {
+        let mut found = Vec::new();
+        while let Some(&i) = missing.get(next.fetch_add(1, Ordering::Relaxed)) {
+            let path = &paths[i];
+            // Not remembered if the file can't be read now, for example because it is locked.
+            let taken = contain_decoder_panic(None, || {
+                let (_, exif) = read_metadata_and_exif(path).ok()?;
+                Some(read_capture_info(path, exif.as_deref()).0.filter(|d| is_date(d)))
+            });
+            if let Some(taken) = taken {
+                found.push((i, taken));
+            }
+        }
+        found
+    };
+    let found: Vec<(usize, Option<String>)> = std::thread::scope(|scope| {
+        let threads: Vec<_> =
+            (0..READ_THREADS.min(missing.len())).map(|_| scope.spawn(read)).collect();
+        threads.into_iter().flat_map(|t| t.join().unwrap_or_default()).collect()
+    });
+    let mut known = DATES_TAKEN.lock().unwrap_or_else(|e| e.into_inner());
+    let known = known.get_or_insert_default();
+    if known.len() > MAX_REMEMBERED {
+        known.clear();
+    }
+    for (i, taken) in found {
+        if let Some(taken) = taken {
+            dates[i] = taken;
+        }
+        known.insert(files[i].0, dates[i].clone());
+    }
+    dates
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dates_become_headings_by_day_or_month() {
+        let days = ["2026/05/01 08:00:00", "2026/05/01", "2026/04/30", "", "2025/12/31"]
+            .map(day_number);
+        assert_eq!(days, [20260501, 20260501, 20260430, 0, 20251231]);
+        let titles = |by| -> Vec<(usize, String)> {
+            sections(days.into_iter(), by).iter().map(|s| (s.start, s.title())).collect()
+        };
+        let expected = [(0, "1 May 2026"), (2, "30 April 2026"), (3, "No date"), (4, "31 December 2025")];
+        assert_eq!(titles(DateHeadings::Day), expected.map(|(i, t)| (i, t.to_string())));
+        assert_eq!(titles(DateHeadings::Month)[1], (2, "April 2026".to_string()));
+        assert!(titles(DateHeadings::Off).is_empty());
+        assert!(is_date("2026/05/01 08:00:00") && !is_date("0000/00/00") && !is_date("2026-05-01"));
+    }
+}

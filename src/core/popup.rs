@@ -1,0 +1,112 @@
+//! What the windows need to know about the popups (browse, tags, rename, export): one place to
+//! send keys, clicks and results of background work to, whichever of them is open.
+
+use crate::core::app::AppCore;
+use crate::core::decode::DecodedImage;
+use crate::core::overview::{FileOp, RatingEdit};
+use crate::core::rename::RenameSource;
+use crate::core::ui::TextKey;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+/// What the window has to do after a key or click.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub enum PopupOutcome {
+    #[default]
+    Redraw,
+    /// Apply this edit to the current image or the overview selection.
+    Edit(RatingEdit),
+    RebuildFilter,
+    RebuildAndToast(String),
+    FileOp(FileOp),
+    /// Ask for a folder and run this with it.
+    PickFolder(FileOp),
+    Toast(String),
+}
+
+/// Results of background work started by `AppCore`, sent back through the window's event queue.
+#[derive(Debug)]
+pub enum TaskMessage {
+    RenameSource { id: u64, source: RenameSource },
+    DuplicateProgress { id: u64, done: usize, total: usize },
+    /// Groups of files with their sizes.
+    Duplicates { id: u64, similar: bool, groups: Vec<Vec<(u64, PathBuf)>> },
+    ExportProgress { done: usize, total: usize },
+    ComparedImage { path: PathBuf, result: Result<Arc<DecodedImage>, String> },
+}
+
+pub type TaskSender = Arc<dyn Fn(TaskMessage) + Send + Sync>;
+
+impl AppCore {
+    pub fn is_popup_open(&self) -> bool {
+        self.browse.open || self.tag_picker.open || self.rename.is_some() || self.export.is_some()
+    }
+
+    pub fn close_popups(&mut self) {
+        self.browse.close();
+        self.tag_picker.close();
+        self.rename = None;
+        self.export = None;
+    }
+
+    pub fn popup_key(&mut self, key: &TextKey) -> PopupOutcome {
+        if self.export.is_some() {
+            self.export_key(key)
+        } else if self.rename.is_some() {
+            self.rename_key(key)
+        } else if self.browse.open {
+            self.browse_key(key)
+        } else {
+            self.tag_picker_key(key)
+        }
+    }
+
+    pub fn popup_click(
+        &mut self,
+        client_w_dip: f32,
+        client_h_dip: f32,
+        x: f32,
+        y: f32,
+    ) -> PopupOutcome {
+        if self.export.is_some() {
+            self.export_click(client_w_dip, x, y)
+        } else if self.rename.is_some() {
+            self.rename_click(client_w_dip, x, y)
+        } else if self.browse.open {
+            self.browse_click(client_w_dip, client_h_dip, x, y)
+        } else {
+            self.tag_picker_click(client_w_dip, x, y)
+        }
+    }
+
+    /// Scrolls the open list by `rows`.
+    pub fn popup_scroll(&mut self, client_w_dip: f32, client_h_dip: f32, rows: isize) {
+        if let Some(rename) = self.rename.as_mut() {
+            rename.scroll(rows);
+        } else if self.browse.open {
+            self.browse_scroll(client_w_dip, client_h_dip, rows);
+        } else {
+            self.tag_picker.scroll(rows);
+        }
+    }
+
+    pub fn handle_task(&mut self, message: TaskMessage) -> PopupOutcome {
+        match message {
+            TaskMessage::RenameSource { id, source } => {
+                self.rename_source_ready(id, source);
+                PopupOutcome::Redraw
+            }
+            TaskMessage::DuplicateProgress { id, done, total } => {
+                self.duplicate_progress(id, done, total)
+            }
+            TaskMessage::ExportProgress { done, total } => self.export_progress(done, total),
+            TaskMessage::ComparedImage { path, result } => {
+                self.compared_image_ready(&path, result);
+                PopupOutcome::Redraw
+            }
+            TaskMessage::Duplicates { id, similar, groups } => {
+                self.show_duplicates(id, similar, groups)
+            }
+        }
+    }
+}

@@ -1,0 +1,574 @@
+//! What narrows down the images of a grid: the Browse panel for choosing tags, dates and cameras,
+//! and the bar above the images that says which folder and which choices they come from.
+
+use crate::core::app::AppCore;
+use crate::core::catalog::{tag_nodes, Facet, FacetNode, Selection};
+use crate::core::dates::date_text;
+use crate::core::folder::FilterOption;
+use crate::core::library::{section_of, visible_nodes, SidebarOutcome};
+use crate::core::metadata::MetadataWorker;
+use crate::core::overview::PAD;
+use crate::core::paint::{Ink, Panel, TextStyle};
+use crate::core::popup::PopupOutcome;
+use crate::core::tags::tag_leaf;
+use crate::core::ui::{
+    dropdown_origin, truncate_middle, DipRect, TextKey, ToolbarIcon, TOOLBAR_HEIGHT_DIP,
+};
+use std::collections::HashSet;
+use std::path::Path;
+
+pub const CONTEXT_BAR_H: f32 = 34.0;
+
+const COLUMN_W: f32 = 212.0;
+const ROW_H: f32 = 24.0;
+/// The panel is as high as its longest column, within these limits.
+const MIN_ROWS: usize = 6;
+const MAX_ROWS: usize = 15;
+const INDENT: f32 = 12.0;
+/// Title and column captions.
+const HEAD_H: f32 = 56.0;
+const FOOT_H: f32 = 34.0;
+/// Caption of each column, and what it says if there is nothing in it.
+const COLUMNS: [(&str, &str); 3] =
+    [("TAGS", "No tags yet"), ("DATES", "No dates"), ("CAMERAS", "No cameras")];
+
+#[derive(Debug, Default)]
+pub struct BrowseState {
+    pub open: bool,
+    /// Tags of the folder; the library has its own list.
+    nodes: Vec<FacetNode>,
+    expanded: HashSet<Facet>,
+    /// First visible row of every column.
+    first_rows: [usize; 3],
+    /// Column the mouse is over.
+    column: usize,
+    hovered: Option<BrowseHit>,
+    bar_hovered: Option<BarHit>,
+}
+
+impl BrowseState {
+    pub fn close(&mut self) {
+        self.open = false;
+        self.nodes.clear();
+        self.hovered = None;
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BrowseHit {
+    Clear,
+    Node(Facet),
+    Expander(Facet),
+}
+
+/// Something the bar shows as narrowing down the images.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Choice {
+    Facet(Facet),
+    Option(FilterOption),
+    Duplicates,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BarHit {
+    Remove(Choice),
+    ClearAll,
+}
+
+struct Layout {
+    card: DipRect,
+    clear: DipRect,
+    /// The list of each column.
+    lists: Vec<DipRect>,
+    rows: usize,
+    footer: DipRect,
+}
+
+impl Layout {
+    fn row(&self, column: usize, slot: usize) -> DipRect {
+        let list = self.lists[column];
+        DipRect::new(list.left, list.top + slot as f32 * ROW_H, list.width(), ROW_H)
+    }
+}
+
+/// Left edge of the check box of an entry; the arrow is before it.
+fn check_left(row: DipRect, depth: u8) -> f32 {
+    row.left + 18.0 + f32::from(depth.min(8)) * INDENT
+}
+
+struct ContextBar {
+    rect: DipRect,
+    title: (DipRect, String),
+    chips: Vec<(DipRect, String, Choice)>,
+    /// "+2", if there is no room for all of them.
+    more: Option<(DipRect, String)>,
+    clear: Option<DipRect>,
+}
+
+/// About as wide as the text is in the small font.
+fn text_width(text: &str) -> f32 {
+    text.chars()
+        .map(|c| match c {
+            'i' | 'j' | 'l' | 't' | 'f' | 'r' | 'I' | '.' | ',' | '/' | ' ' | '-' | '(' | ')' => 3.8,
+            'm' | 'w' | 'M' | 'W' => 9.6,
+            'A'..='Z' => 7.6,
+            c if c.is_ascii() => 6.4,
+            _ => 8.5,
+        })
+        .sum()
+}
+
+impl AppCore {
+    /// Opens or closes the panel.
+    pub fn toggle_browse(&mut self, meta_worker: &MetadataWorker) {
+        if self.browse.open {
+            return self.browse.close();
+        }
+        self.close_menus();
+        self.close_popups();
+        self.browse.open = true;
+        if self.library.is_none() {
+            // The list fills up as the files are read.
+            self.prefetch_missing_folder_metadata(meta_worker);
+        }
+        self.refresh_browse();
+        let newest_year = self
+            .browse_nodes()
+            .iter()
+            .find(|n| matches!(n.facet, Facet::Date(_)))
+            .map(|n| n.facet.clone())
+            .filter(|_| self.browse.expanded.is_empty());
+        let chosen = self.chosen();
+        let above = |name: &str| -> Vec<String> {
+            name.match_indices('/').map(|(i, _)| name[..i].to_string()).collect()
+        };
+        self.browse.expanded.extend(newest_year);
+        self.browse.expanded.extend(chosen.tags.iter().flat_map(|t| above(t)).map(Facet::Tag));
+        self.browse.expanded.extend(chosen.dates.iter().flat_map(|d| above(d)).map(Facet::Date));
+    }
+
+    /// Counts the tags of the folder again after files were read or edited.
+    pub fn refresh_browse(&mut self) {
+        if self.browse.open && self.library.is_none() {
+            let index = &self.folder_index;
+            let read = index.all_items.iter().filter_map(|p| self.rating_cache.get(p));
+            self.browse.nodes = tag_nodes(read.map(|m| &m.tags), &index.filter.tags);
+        }
+    }
+
+    fn browse_nodes(&self) -> &[FacetNode] {
+        self.library.as_ref().map_or(&self.browse.nodes, |l| &l.nodes)
+    }
+
+    /// Tags, dates and cameras in use.
+    fn chosen(&self) -> Selection {
+        let mut chosen =
+            self.library.as_ref().map(|l| l.selection.clone()).unwrap_or_default();
+        chosen.tags.extend(self.folder_index.filter.tags.iter().cloned());
+        chosen
+    }
+
+    /// Whether anything is chosen in the panel.
+    pub fn is_browse_active(&self) -> bool {
+        !self.folder_index.filter.tags.is_empty()
+            || self.library.as_ref().is_some_and(|l| l.selection.is_narrowed())
+    }
+
+    fn browse_columns(&self) -> usize {
+        if self.library.is_some() { COLUMNS.len() } else { 1 }
+    }
+
+    /// Entries of a column whose parents are all expanded.
+    fn browse_rows(&self, column: usize) -> Vec<&FacetNode> {
+        let own = self.browse_nodes().iter().filter(|n| section_of(&n.facet) == column + 1);
+        visible_nodes(own, &self.browse.expanded)
+    }
+
+    fn browse_layout(&self, client_w_dip: f32, client_h_dip: f32) -> Layout {
+        let columns = self.browse_columns();
+        let wanted = columns as f32 * (COLUMN_W + PAD) + PAD;
+        let w = wanted.max(300.0).min(client_w_dip - 16.0);
+        let toolbar = self.toolbar_layout(client_w_dip);
+        let (x, top) =
+            dropdown_origin(&toolbar, ToolbarIcon::Browse, w, client_w_dip, self.is_toolbar_shown());
+        let room = (client_h_dip - top - HEAD_H - FOOT_H - 8.0) / ROW_H;
+        let longest = (0..columns).map(|c| self.browse_rows(c).len()).max().unwrap_or(0);
+        let rows = (room.max(3.0) as usize).min(longest.clamp(MIN_ROWS, MAX_ROWS));
+        let list_h = rows as f32 * ROW_H;
+        let column_w = (w - PAD) / columns as f32 - PAD;
+        let lists = (0..columns)
+            .map(|i| {
+                let left = x + PAD + i as f32 * (column_w + PAD);
+                DipRect::new(left, top + HEAD_H, column_w, list_h)
+            })
+            .collect();
+        let card = DipRect::new(x, top, w, HEAD_H + list_h + FOOT_H);
+        Layout {
+            card,
+            clear: DipRect::new(card.right - PAD - 58.0, top + 8.0, 58.0, 22.0),
+            lists,
+            rows,
+            footer: DipRect::new(x + PAD, card.bottom - 23.0, w - PAD * 2.0, 18.0),
+        }
+    }
+
+    fn browse_hit(&self, w: f32, h: f32, x: f32, y: f32) -> Option<BrowseHit> {
+        let layout = self.browse_layout(w, h);
+        if layout.clear.contains(x, y) {
+            return Some(BrowseHit::Clear);
+        }
+        let column = layout.lists.iter().position(|list| list.contains(x, y))?;
+        let slot = ((y - layout.lists[column].top) / ROW_H) as usize;
+        let rows = self.browse_rows(column);
+        let node = *rows.get(self.browse.first_rows[column] + slot)?;
+        let on_arrow = x < check_left(layout.row(column, slot), node.depth) - 2.0;
+        Some(if node.has_children && on_arrow {
+            BrowseHit::Expander(node.facet.clone())
+        } else {
+            BrowseHit::Node(node.facet.clone())
+        })
+    }
+
+    /// Updates what the mouse points at; `true` to redraw.
+    pub fn browse_hover(&mut self, w: f32, h: f32, x: f32, y: f32) -> bool {
+        let layout = self.browse_layout(w, h);
+        if let Some(column) = layout.lists.iter().position(|list| x < list.right + PAD * 0.5) {
+            self.browse.column = column;
+        }
+        let hit = self.browse_hit(w, h, x, y);
+        std::mem::replace(&mut self.browse.hovered, hit.clone()) != hit
+    }
+
+    /// Scrolls the column below the mouse.
+    pub fn browse_scroll(&mut self, w: f32, h: f32, rows: isize) {
+        let visible = self.browse_layout(w, h).rows;
+        let column = self.browse.column.min(self.browse_columns() - 1);
+        let max = self.browse_rows(column).len().saturating_sub(visible);
+        let first = &mut self.browse.first_rows[column];
+        *first = first.saturating_add_signed(rows).min(max);
+    }
+
+    pub fn browse_key(&mut self, key: &TextKey) -> PopupOutcome {
+        if *key == TextKey::Escape {
+            self.browse.close();
+        }
+        PopupOutcome::Redraw
+    }
+
+    pub fn browse_click(&mut self, w: f32, h: f32, x: f32, y: f32) -> PopupOutcome {
+        match self.browse_hit(w, h, x, y) {
+            Some(BrowseHit::Clear) => {
+                self.folder_index.filter.tags.clear();
+                self.clear_library_choices();
+                self.refresh_browse();
+                PopupOutcome::RebuildFilter
+            }
+            Some(BrowseHit::Node(facet)) => self.choose(&facet),
+            Some(BrowseHit::Expander(facet)) => {
+                if !self.browse.expanded.remove(&facet) {
+                    self.browse.expanded.insert(facet);
+                }
+                self.browse_scroll(w, h, 0);
+                PopupOutcome::Redraw
+            }
+            None => {
+                if !self.browse_layout(w, h).card.contains(x, y) {
+                    self.browse.close();
+                }
+                PopupOutcome::Redraw
+            }
+        }
+    }
+
+    /// Adds a tag, date or camera to what is shown, or takes it back.
+    fn choose(&mut self, facet: &Facet) -> PopupOutcome {
+        if self.choose_in_library(facet) {
+            return PopupOutcome::Redraw;
+        }
+        if let Facet::Tag(tag) = facet {
+            self.folder_index.filter.toggle_tag(tag);
+            self.refresh_browse();
+        }
+        PopupOutcome::RebuildFilter
+    }
+
+    pub fn browse_panel(&self, client_w_dip: f32, client_h_dip: f32) -> Panel {
+        let layout = self.browse_layout(client_w_dip, client_h_dip);
+        let mut p = Panel::new(layout.card);
+        let title = DipRect::new(layout.card.left + PAD, layout.clear.top, 160.0, 22.0);
+        p.text(title, "Browse", TextStyle::Title, Ink::Text);
+        p.clear_button(
+            layout.clear,
+            self.is_browse_active(),
+            self.browse.hovered == Some(BrowseHit::Clear),
+        );
+        let chosen = self.chosen();
+        for (column, list) in layout.lists.iter().enumerate() {
+            let (caption, nothing) = COLUMNS[column];
+            let rect = DipRect::new(list.left, list.top - 18.0, list.width(), 14.0);
+            p.text(rect, caption, TextStyle::Small, Ink::Muted);
+            if column > 0 {
+                let line = DipRect::new(list.left - PAD * 0.5, list.top - 18.0, 0.8, list.height() + 16.0);
+                p.boxed(line, 0.0, Some(Ink::Border), None);
+            }
+            let rows = self.browse_rows(column);
+            if rows.is_empty() {
+                p.text(layout.row(column, 0), nothing, TextStyle::Small, Ink::Dim);
+            }
+            let first = self.browse.first_rows[column].min(rows.len().saturating_sub(layout.rows));
+            for (slot, node) in rows.iter().skip(first).take(layout.rows).enumerate() {
+                let r = layout.row(column, slot);
+                let on = chosen.contains(&node.facet);
+                self.browse_entry(&mut p, r, node, on);
+            }
+            if rows.len() > layout.rows {
+                let share = layout.rows as f32 / rows.len() as f32;
+                let thumb = (list.height() * share).max(20.0);
+                let part = first as f32 / (rows.len() - layout.rows) as f32;
+                let y = list.top + (list.height() - thumb) * part;
+                p.boxed(DipRect::new(list.right + 1.0, y, 3.0, thumb), 1.5, Some(Ink::Border), None);
+            }
+        }
+        let hint = if self.library.is_some() {
+            "Several in one column add up; every column narrows down further"
+        } else {
+            "For dates and cameras, open the library"
+        };
+        p.footer(layout.footer, hint);
+        p
+    }
+
+    fn browse_entry(&self, p: &mut Panel, r: DipRect, node: &FacetNode, on: bool) {
+        let hovered = &self.browse.hovered;
+        let is_hovered = *hovered == Some(BrowseHit::Node(node.facet.clone()));
+        if is_hovered {
+            p.boxed(DipRect::new(r.left, r.top + 1.0, r.width(), ROW_H - 2.0), 5.0, Some(Ink::Hover), None);
+        }
+        let left = check_left(r, node.depth);
+        if node.has_children {
+            let arrow = if self.browse.expanded.contains(&node.facet) { "▾" } else { "▸" };
+            let on_arrow = *hovered == Some(BrowseHit::Expander(node.facet.clone()));
+            let ink = if on_arrow { Ink::Text } else { Ink::Muted };
+            p.text(DipRect::new(left - 16.0, r.top, 14.0, ROW_H), arrow, TextStyle::SmallCenter, ink);
+        }
+        p.checkbox(DipRect::new(left, r.top + 5.0, 14.0, 14.0), on);
+        let left = left + 21.0;
+        let right = r.right - 38.0;
+        // The renderers cut off text at the panel, not at its own box.
+        let label = truncate_middle(&node.label, ((right - left) / 6.4).max(5.0) as usize);
+        let ink = if on || is_hovered { Ink::Text } else { Ink::Muted };
+        p.text(DipRect::new(left, r.top, right - left, ROW_H), label, TextStyle::Small, ink);
+        let number = DipRect::new(right, r.top, 38.0, ROW_H);
+        p.text(number, node.count.to_string(), TextStyle::SmallCenter, Ink::Dim);
+    }
+
+    // ------------------------------------------------------------------------
+    // Bar above the images
+    // ------------------------------------------------------------------------
+
+    /// The folder the images come from: `Alps / Day 1`.
+    fn context_title(&self) -> String {
+        let name = |p: &Path| p.file_name().unwrap_or(p.as_os_str()).to_string_lossy().into_owned();
+        if self.library.is_none() {
+            return self.folder_index.folder.as_deref().map(name).unwrap_or_default();
+        }
+        let chosen = self.chosen().folder;
+        let Some(folder) = chosen else { return "All photos".to_string() };
+        let root = self.config.library_folders.iter().find(|root| folder.starts_with(root));
+        let mut parts: Vec<String> = folder
+            .ancestors()
+            .take_while(|f| root.is_some_and(|root| f.starts_with(root)))
+            .map(name)
+            .collect();
+        parts.reverse();
+        parts.join(" / ")
+    }
+
+    fn choices(&self) -> Vec<(String, Choice)> {
+        let Selection { folder: _, tags, dates, cameras } = self.chosen();
+        let mut out: Vec<(String, Choice)> = Vec::new();
+        out.extend(dates.into_iter().map(|d| (date_text(&d), Choice::Facet(Facet::Date(d)))));
+        out.extend(cameras.into_iter().map(|c| (c.clone(), Choice::Facet(Facet::Camera(c)))));
+        let tag = |t: String| (tag_leaf(&t).to_string(), Choice::Facet(Facet::Tag(t)));
+        out.extend(tags.into_iter().map(tag));
+        out.extend(self.folder_index.filter.options().map(|option| {
+            let label = match option {
+                FilterOption::ModernFiles => "WebP, JXL, AVIF, HEIC",
+                FilterOption::OtherFiles => "Other file types",
+                _ => option.label(),
+            };
+            (label.to_string(), Choice::Option(option))
+        }));
+        if let Some(view) = &self.folder_index.duplicates {
+            let label = if view.similar { "Similar images" } else { "Identical files" };
+            out.push((label.to_string(), Choice::Duplicates));
+        }
+        out
+    }
+
+    fn context_bar(&self, client_w_dip: f32) -> Option<ContextBar> {
+        const CHIP_H: f32 = 22.0;
+        const GAP: f32 = 6.0;
+        const CLEAR_W: f32 = 62.0;
+        const MORE_W: f32 = 30.0;
+        if self.overview.is_none() || self.compare.is_some() {
+            return None;
+        }
+        let left = self.library_sidebar_w(client_w_dip);
+        let top = if self.is_toolbar_shown() { TOOLBAR_HEIGHT_DIP } else { 0.0 };
+        let rect = DipRect::new(left, top, (client_w_dip - left).max(1.0), CONTEXT_BAR_H);
+        let choices = self.choices();
+        let any = !choices.is_empty();
+        let end = rect.right - PAD - if any { CLEAR_W + GAP } else { 0.0 };
+        // The folder may take half of the bar if there is anything else to show.
+        let room = (end - left - PAD) * if any { 0.5 } else { 1.0 };
+        let title = truncate_middle(&self.context_title(), (room / 7.4).max(5.0) as usize);
+        // The title font is larger.
+        let title_w = (text_width(&title) * 1.25 + 4.0).min(room.max(20.0));
+        let title_rect = DipRect::new(left + PAD, top, title_w, CONTEXT_BAR_H);
+        let y = top + (CONTEXT_BAR_H - CHIP_H) * 0.5;
+        let mut x = title_rect.right + GAP * 2.0;
+        let mut chips: Vec<(DipRect, String, Choice)> = Vec::new();
+        let count = choices.len();
+        for (i, (label, choice)) in choices.into_iter().enumerate() {
+            let label = truncate_middle(&label, 28);
+            let w = text_width(&label) + 32.0;
+            let spare = if i + 1 < count { MORE_W } else { 0.0 };
+            if x + w + spare > end {
+                break;
+            }
+            chips.push((DipRect::new(x, y, w, CHIP_H), label, choice));
+            x += w + GAP;
+        }
+        let hidden = count - chips.len();
+        let more =
+            (hidden > 0).then(|| (DipRect::new(x, y, MORE_W - 4.0, CHIP_H), format!("+{hidden}")));
+        let clear = any.then(|| DipRect::new(rect.right - PAD - CLEAR_W, y, CLEAR_W, CHIP_H));
+        Some(ContextBar { rect, title: (title_rect, title), chips, more, clear })
+    }
+
+    fn bar_hit(&self, client_w_dip: f32, x: f32, y: f32) -> Option<BarHit> {
+        let bar = self.context_bar(client_w_dip)?;
+        if bar.clear.is_some_and(|r| r.contains(x, y)) {
+            return Some(BarHit::ClearAll);
+        }
+        let (.., choice) = bar.chips.into_iter().find(|(r, ..)| r.contains(x, y))?;
+        Some(BarHit::Remove(choice))
+    }
+
+    /// Updates what the mouse points at; `true` to redraw.
+    pub(crate) fn context_bar_hover(&mut self, client_w_dip: f32, x: f32, y: f32) -> bool {
+        let hit = self.bar_hit(client_w_dip, x, y);
+        std::mem::replace(&mut self.browse.bar_hovered, hit.clone()) != hit
+    }
+
+    pub(crate) fn context_bar_click(&mut self, client_w_dip: f32, x: f32, y: f32) -> SidebarOutcome {
+        match self.bar_hit(client_w_dip, x, y) {
+            Some(BarHit::ClearAll) => {
+                self.clear_filters();
+            }
+            Some(BarHit::Remove(Choice::Option(option))) => self.folder_index.filter.toggle(option),
+            Some(BarHit::Remove(Choice::Duplicates)) => {
+                self.folder_index.duplicates = None;
+                self.duplicate_search = None;
+            }
+            Some(BarHit::Remove(Choice::Facet(facet))) => match &facet {
+                Facet::Tag(tag) if self.folder_index.filter.tags.contains(tag) => {
+                    self.folder_index.filter.toggle_tag(tag);
+                }
+                _ => {
+                    self.choose_in_library(&facet);
+                }
+            },
+            None => {
+                let over = self.context_bar(client_w_dip).is_some_and(|b| b.rect.contains(x, y));
+                return if over { SidebarOutcome::Redraw } else { SidebarOutcome::Outside };
+            }
+        }
+        SidebarOutcome::RebuildFilter
+    }
+
+    /// The bar and the date headings between the images.
+    pub(crate) fn context_panels(&self, client_w_dip: f32, client_h_dip: f32) -> Vec<Panel> {
+        let (Some(bar), Some(ov)) = (self.context_bar(client_w_dip), &self.overview) else {
+            return Vec::new();
+        };
+        let mut panels = Vec::new();
+        if !self.folder_index.sections.is_empty() {
+            let grid = self.overview_grid(client_w_dip, client_h_dip);
+            let mut p = Panel { card: grid.area, shapes: Vec::new() };
+            for (rect, section) in grid.headings(ov.ui.scroll_y_dip) {
+                p.text(rect, section.title(), TextStyle::Title, Ink::Canvas);
+            }
+            panels.push(p);
+        }
+        let mut p = Panel { card: bar.rect, shapes: Vec::new() };
+        p.boxed(bar.rect, 0.0, Some(Ink::Card), None);
+        let line = DipRect::new(bar.rect.left, bar.rect.bottom - 1.0, bar.rect.width(), 1.0);
+        p.boxed(line, 0.0, Some(Ink::Border), None);
+        p.text(bar.title.0, bar.title.1, TextStyle::Title, Ink::Text);
+        for (r, label, choice) in bar.chips {
+            let hovered = self.browse.bar_hovered == Some(BarHit::Remove(choice));
+            let fill = if hovered { Ink::Hover } else { Ink::Pill };
+            p.boxed(r, 5.0, Some(fill), Some((Ink::AccentBorder, 1.0)));
+            p.text(DipRect::new(r.left + 9.0, r.top, r.width() - 28.0, r.height()), label, TextStyle::Small, Ink::Text);
+            let ink = if hovered { Ink::Red } else { Ink::Muted };
+            p.text(DipRect::new(r.right - 20.0, r.top, 16.0, r.height()), "✕", TextStyle::SmallCenter, ink);
+        }
+        if let Some((r, text)) = bar.more {
+            p.text(r, text, TextStyle::SmallCenter, Ink::Muted);
+        }
+        if let Some(r) = bar.clear {
+            let hovered = self.browse.bar_hovered == Some(BarHit::ClearAll);
+            p.boxed(r, 5.0, Some(if hovered { Ink::Hover } else { Ink::Card }), None);
+            p.text(r, "Clear all", TextStyle::SmallCenter, if hovered { Ink::Text } else { Ink::Muted });
+        }
+        panels.push(p);
+        panels
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::config::AppConfig;
+    use crate::core::metadata::{ImageRatingMeta, RecentSelfWrite};
+    use crate::core::tags::TagSet;
+    use std::path::PathBuf;
+
+    #[test]
+    fn tags_of_a_folder_are_chosen_in_the_panel() {
+        let worker = MetadataWorker::new(RecentSelfWrite::default(), |_| {});
+        let mut core = AppCore::new(AppConfig::default(), RecentSelfWrite::default(), None, false);
+        let files = [("a.jpg", "Owl"), ("b.jpg", "Places/Austria"), ("c.jpg", "places/Italy")];
+        for (name, tag) in files {
+            let tags = TagSet::new([tag.to_string()]);
+            core.rating_cache.insert(name.into(), ImageRatingMeta { tags, ..Default::default() });
+        }
+        let paths = files.map(|(name, _)| PathBuf::from(name)).to_vec();
+        core.folder_index.set_items(PathBuf::from("."), paths, None);
+        core.toggle_browse(&worker);
+        let labels = |core: &AppCore| -> Vec<(String, usize)> {
+            core.browse_rows(0).iter().map(|n| (n.label.clone(), n.count)).collect()
+        };
+        assert_eq!(labels(&core), [("Owl".into(), 1), ("Places".into(), 2)]);
+        let layout = core.browse_layout(900.0, 600.0);
+        assert_eq!(layout.lists.len(), 1, "dates and cameras need the library");
+        assert!(layout.card.bottom <= 600.0);
+        let row = layout.row(0, 1);
+        let y = row.top + 5.0;
+        assert_eq!(core.popup_click(900.0, 600.0, row.left + 5.0, y), PopupOutcome::Redraw);
+        assert_eq!(labels(&core).len(), 4, "expanded");
+        assert_eq!(core.popup_click(900.0, 600.0, row.left + 60.0, y), PopupOutcome::RebuildFilter);
+        assert_eq!(core.folder_index.filter.tags, ["Places"]);
+        // A tag below replaces the one above it.
+        let y = layout.row(0, 2).top + 5.0;
+        core.popup_click(900.0, 600.0, row.left + 60.0, y);
+        assert_eq!(core.folder_index.filter.tags, ["Places/Austria"]);
+        core.folder_index.filter.clear_options();
+        assert!(core.is_browse_active(), "the filter menu leaves the tags alone");
+        assert_eq!(core.popup_key(&TextKey::Escape), PopupOutcome::Redraw);
+        assert!(!core.is_popup_open());
+        assert!(core.clear_filters() && !core.is_browse_active());
+    }
+}
