@@ -1070,7 +1070,9 @@ mod tests {
         assert!(refused.borrow().is_none() && t.count("src") == 1);
         if let Some(net) = t.as_network_path("src") {
             let _ = delete_guarded(HWND::default(), &[net.join("a.jpg")], &refused, true);
-            assert_eq!(refused.take().map(|p| path_key(&p)), Some(path_key(&net.join("a.jpg"))));
+            // Windows may report the long spelling of a short path such as `RUNNER~1`.
+            let refused = refused.take().expect("a network folder has no Recycle Bin");
+            assert_eq!(fs::canonicalize(refused).unwrap(), fs::canonicalize(net.join("a.jpg")).unwrap());
             assert!(t.count("src") == 1);
         }
     }
