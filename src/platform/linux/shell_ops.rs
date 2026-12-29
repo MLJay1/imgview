@@ -1,5 +1,5 @@
 use crate::core::canvas::{bake_transform_and_unpremultiply, ViewTransform};
-use crate::core::overview::{transfer_files, FileOp, FileOpKind};
+use crate::core::overview::{transfer_files, FileOp, FileOpKind, Moves};
 use crate::platform::linux::reveal::percent_encode_file_uri;
 use arboard::{Clipboard, ImageData};
 use std::borrow::Cow;
@@ -7,21 +7,23 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 /// Runs a batch operation on a background thread, so that copying many files or moving them to
-/// another drive never blocks the window. `on_done` gets the first problem, if there was any.
+/// another drive never blocks the window. `on_done` gets the first problem, if there was any, and where files
+/// were moved to.
 pub fn run_file_op<F>(op: FileOp, on_done: F) -> std::thread::JoinHandle<()>
 where
-    F: FnOnce(FileOp, Result<(), String>) + Send + 'static,
+    F: FnOnce(FileOp, Result<(), String>, Moves) + Send + 'static,
 {
     std::thread::spawn(move || {
+        let mut moved = Moves::new();
         if let Some(result) = op.job().map(|job| job()) {
-            on_done(op, result);
+            on_done(op, result, moved);
             return;
         }
         let mut files = op.paths.clone();
         files.extend(op.sidecars());
         let result = match &op.kind {
-            FileOpKind::Move(dest) => summarize(transfer_files(&files, dest, false)),
-            FileOpKind::Copy(dest) => summarize(transfer_files(&files, dest, true)),
+            FileOpKind::Move(dest) => summarize(transfer_files(&files, dest, false, &mut moved)),
+            FileOpKind::Copy(dest) => summarize(transfer_files(&files, dest, true, &mut moved)),
             FileOpKind::Rename(_) | FileOpKind::Export(_) => Ok(()),
             FileOpKind::Recycle => {
                 // One missing file would make the whole batch fail.
@@ -29,7 +31,7 @@ where
                 trash::delete_all(&files).map_err(|e| format!("Trash operation failed: {e}"))
             }
         };
-        on_done(op, result);
+        on_done(op, result, moved);
     })
 }
 

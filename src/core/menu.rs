@@ -4,6 +4,7 @@
 use crate::core::app::AppCore;
 use crate::core::compare::MAX_COMPARED;
 use crate::core::config::{Action, AppConfig};
+use crate::core::library::LibraryCommand;
 use crate::core::metadata::{PICK_ACCEPTED, PICK_NONE, PICK_REJECTED};
 use serde::{Deserialize, Serialize};
 
@@ -16,8 +17,8 @@ pub enum MenuCommand {
     OpenSelected,
     SelectAll,
     CopyTo,
-    /// The one `AppCore::sidebar_menu` was opened for.
-    RemoveLibraryFolder,
+    /// For `AppCore::library_command`.
+    Library(LibraryCommand),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,6 +60,8 @@ pub enum MenuItem {
     Reject,
     ClearRating,
     Tags,
+    AddToAlbum,
+    RemoveFromAlbum,
     Undo,
 
     FolderOverview,
@@ -102,7 +105,7 @@ pub const MENU_GROUPS: [MenuGroup; 8] = {
         ),
         ("View", &[Fit, ActualSize, Fullscreen, InfoHud, Slideshow, RawDemosaic]),
         ("Rotate and flip", &[RotateLeft, RotateRight, FlipHorizontal, FlipVertical]),
-        ("Rating and tags", &[Accept, Reject, ClearRating, Tags, Undo]),
+        ("Rating and tags", &[Accept, Reject, ClearRating, Tags, AddToAlbum, RemoveFromAlbum, Undo]),
         (
             "Browse",
             &[
@@ -162,6 +165,8 @@ impl MenuItem {
             Self::Reject => "Reject",
             Self::ClearRating => "Clear Star Rating",
             Self::Tags => "Tags and Label…",
+            Self::AddToAlbum => "Add to Album…",
+            Self::RemoveFromAlbum => "Remove from Album",
             Self::Undo => "Undo Last Change",
             Self::FolderOverview => "Folder Overview",
             Self::Library => "Library",
@@ -197,6 +202,7 @@ impl MenuItem {
             Self::SelectAll => return MenuCommand::SelectAll,
             Self::OpenWith => return MenuCommand::OpenWith,
             Self::CopyTo => return MenuCommand::CopyTo,
+            Self::RemoveFromAlbum => return MenuCommand::Library(LibraryCommand::TakeOut),
             Self::Compare => Action::Compare,
             Self::SelectExtraCopies => Action::SelectExtraCopies,
             Self::ShowAll => Action::ClearFilters,
@@ -216,6 +222,7 @@ impl MenuItem {
             Self::Reject => Action::ToggleReject,
             Self::ClearRating => Action::ClearRating,
             Self::Tags => Action::EditTags,
+            Self::AddToAlbum => Action::AddToAlbum,
             Self::Undo => Action::UndoMetadata,
             Self::FolderOverview => Action::ToggleOverview,
             Self::Library => Action::ToggleLibrary,
@@ -249,7 +256,7 @@ fn entry(config: &AppConfig, item: MenuItem, checked: bool, enabled: bool) -> Me
         MenuCommand::Action(action) => config.keybinds.get(&action).map(|c| c.display()),
         MenuCommand::OpenSelected => Some("Enter".to_string()),
         MenuCommand::SelectAll => Some("Ctrl+A".to_string()),
-        MenuCommand::OpenWith | MenuCommand::CopyTo | MenuCommand::RemoveLibraryFolder => None,
+        MenuCommand::OpenWith | MenuCommand::CopyTo | MenuCommand::Library(_) => None,
     };
     let label = item.label().to_string();
     MenuEntry::Item { label, shortcut: shortcut.unwrap_or_default(), command, checked, enabled }
@@ -306,7 +313,8 @@ impl AppCore {
             Library => (self.config.grid_views.has_library(), false),
             Search | Browse | Filter | Sort => (has_path, false),
             Pairs => (true, self.config.stack_pairs),
-            Tags | CopyPath | OpenWith | Reveal | Properties | Rename | MoveTo | CopyTo | Export
+            RemoveFromAlbum => (has_path && self.chosen().album.is_some(), false),
+            Tags | AddToAlbum | CopyPath | OpenWith | Reveal | Properties | Rename | MoveTo | CopyTo | Export
             | Delete => (has_path, false),
             GalleryStrip => (true, self.config.gallery_visible),
             Toolbar => (true, self.config.toolbar_visible),
@@ -341,7 +349,8 @@ impl AppCore {
                 (one && self.library.is_some() && self.config.grid_views.has_overview(), false)
             }
             Library => (self.library.is_none() && self.config.grid_views.has_library(), false),
-            Tags | CopyPath | Rename | MoveTo | CopyTo | Export | Delete => (any, false),
+            RemoveFromAlbum => (any && self.chosen().album.is_some(), false),
+            Tags | AddToAlbum | CopyPath | Rename | MoveTo | CopyTo | Export | Delete => (any, false),
             Pairs => (true, self.config.stack_pairs),
             Search | Browse | Filter | Sort | Settings => (true, false),
             Fullscreen => (true, self.fullscreen),

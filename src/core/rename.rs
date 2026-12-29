@@ -679,7 +679,7 @@ impl AppCore {
         if done.is_empty() {
             return (Vec::new(), None);
         }
-        let message = match (job.is_undo, done.len()) {
+        let mut message = match (job.is_undo, done.len()) {
             (true, _) => "Undone: the files have their old names again".to_string(),
             (false, 1) => format!("Renamed to {}", file_label(&done[0][0].1)),
             (false, n) => format!("Renamed {n} images"),
@@ -720,6 +720,10 @@ impl AppCore {
             }
             // Thumbnails decoded meanwhile still have the old names.
             ov.thumbs.drain_ready();
+        }
+        let moved: Vec<(PathBuf, PathBuf)> = map.iter().map(|(a, b)| (a.clone(), b.clone())).collect();
+        if let Some(error) = self.albums_follow(&moved) {
+            message = error;
         }
         self.library_files_moved(&gone);
         let touched: HashSet<PathBuf> =

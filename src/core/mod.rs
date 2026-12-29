@@ -1,3 +1,5 @@
+pub mod album_popup;
+pub mod albums;
 pub mod app;
 pub mod avif;
 pub mod browse;

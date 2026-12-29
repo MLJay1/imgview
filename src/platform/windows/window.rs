@@ -23,7 +23,7 @@ use crate::core::folder::{
 use crate::core::histogram::compute_histogram;
 use crate::core::metadata::{MetadataEvent, MetadataWorker, RecentSelfWrite};
 use crate::core::overview::{
-    CursorMove, FileOp, FileOpKind, OverviewBar, OverviewButton, OverviewGrid, OverviewHit,
+    CursorMove, FileOp, FileOpKind, Moves, OverviewBar, OverviewButton, OverviewGrid, OverviewHit,
     OverviewState, RatingEdit,
 };
 use crate::core::library::{LibraryMessage, SidebarOutcome, ViewChange};
@@ -1621,11 +1621,9 @@ impl WindowState {
                 DeferredOp::None
             }
             MenuCommand::CopyTo => self.pick_transfer_folder(true),
-            MenuCommand::RemoveLibraryFolder => {
-                if let Some(message) = self.core.remove_menu_folder() {
-                    self.show_toast(message);
-                }
-                DeferredOp::None
+            MenuCommand::Library(command) => {
+                let outcome = self.core.library_command(command);
+                self.apply_popup_outcome(outcome)
             }
         }
     }
@@ -2053,6 +2051,13 @@ impl WindowState {
             },
             Action::EditTags => {
                 if let Some(message) = self.core.toggle_tag_editor(&self.meta_worker) {
+                    self.show_toast(message);
+                }
+                self.invalidate();
+                DeferredOp::None
+            }
+            Action::AddToAlbum => {
+                if let Some(message) = self.core.toggle_album_picker() {
                     self.show_toast(message);
                 }
                 self.invalidate();
@@ -2525,6 +2530,7 @@ impl WindowState {
             | Action::Compare
             | Action::MoveToFolder
             | Action::EditTags
+            | Action::AddToAlbum
             | Action::TogglePairs
             | Action::RenameFiles
             | Action::Export
@@ -2821,6 +2827,10 @@ impl WindowState {
 
     /// Starts `op` now, or as soon as pending rating changes are saved into the files.
     fn start_file_op(&mut self, op: FileOp) -> DeferredOp {
+        if self.core.asks_before_delete(&op) {
+            self.invalidate();
+            return DeferredOp::None;
+        }
         if self.file_op_running || self.pending_file_op.is_some() {
             self.show_warning("Another file operation is still running");
             return DeferredOp::None;
@@ -2840,7 +2850,7 @@ impl WindowState {
     }
 
     /// Forgets the files that are gone and returns the new title.
-    fn finish_file_op(&mut self, op: &FileOp, result: Result<bool, String>) -> String {
+    fn finish_file_op(&mut self, op: &FileOp, result: Result<bool, String>, moved: &Moves) -> String {
         self.file_op_running = false;
         if let FileOpKind::Rename(job) = &op.kind {
             return self.finish_rename(job, result.err());
@@ -2858,6 +2868,7 @@ impl WindowState {
             FileOpKind::Copy(_) => HashSet::new(),
             FileOpKind::Move(_) | FileOpKind::Recycle => op.removed_paths(),
         };
+        let album_warning = self.core.albums_after_file_op(&op.kind, &removed, moved);
         self.core.library_files_moved(&removed);
         match (&op.kind, result) {
             (_, Err(e)) => self.show_warning(e),
@@ -2866,6 +2877,9 @@ impl WindowState {
             (_, Ok(_)) if !removed.is_empty() => self.show_toast(op.describe(removed.len())),
             // Cancelled before anything happened.
             (_, Ok(_)) => {}
+        }
+        if let Some(warning) = album_warning {
+            self.show_warning(warning);
         }
         if removed.is_empty() {
             return self.format_current_title();
@@ -5088,6 +5102,7 @@ fn execute_deferred(hwnd: HWND, cell: &Rc<RefCell<WindowState>>, deferred: Defer
             execute_deferred(hwnd, cell, next_op);
         }
         DeferredOp::RunFileOp(op) => {
+            let mut moved = Moves::new();
             let question = format!("Move {} to the Recycle Bin?", op.describe_files());
             let result = if op.kind == FileOpKind::Recycle
                 && op.image_count() > 1
@@ -5096,7 +5111,7 @@ fn execute_deferred(hwnd: HWND, cell: &Rc<RefCell<WindowState>>, deferred: Defer
                 Ok(false)
             } else {
                 let sidecars = op.sidecars();
-                run_file_op(hwnd, &op, &sidecars, &mut |done, total| {
+                run_file_op(hwnd, &op, &sidecars, &mut moved, &mut |done, total| {
                     if is_window_alive(cell) {
                         cell.borrow_mut()
                             .show_warning(format!("Checking copies… {done} of {total}"));
@@ -5106,7 +5121,7 @@ fn execute_deferred(hwnd: HWND, cell: &Rc<RefCell<WindowState>>, deferred: Defer
             if is_window_alive(cell) {
                 let (title, closing) = {
                     let mut st = cell.borrow_mut();
-                    (st.finish_file_op(&op, result), st.closing)
+                    (st.finish_file_op(&op, result, &moved), st.closing)
                 };
                 unsafe {
                     let _ = ShutdownBlockReasonDestroy(hwnd);

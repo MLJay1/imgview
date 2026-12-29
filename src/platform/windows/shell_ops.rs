@@ -1,6 +1,6 @@
 use crate::core::canvas::{bake_transform_and_unpremultiply, ViewTransform};
 use std::os::windows::ffi::OsStrExt;
-use crate::core::overview::{plan_transfer, FileOp, FileOpKind};
+use crate::core::overview::{plan_transfer, FileOp, FileOpKind, Moves};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -70,13 +70,15 @@ fn new_file_operation(hwnd: HWND, flags: FILEOPERATION_FLAGS) -> windows::core::
 /// Runs a batch operation through the Windows shell, which shows its own progress window. Blocks
 /// (pumping messages) until done, so it must be invoked OUTSIDE any `RefCell<WindowState>` borrow.
 ///
-/// Nothing is ever overwritten. `on_check(done, total)` reports the checking of copies.
+/// Nothing is ever overwritten. `moved` gets the files that were moved, also if not all of them
+/// were. `on_check(done, total)` reports the checking of copies.
 ///
 /// `Ok(false)` means the user cancelled, or some files were missing.
 pub fn run_file_op(
     hwnd: HWND,
     op: &FileOp,
     sidecars: &[PathBuf],
+    moved: &mut Moves,
     on_check: &mut dyn FnMut(usize, usize),
 ) -> Result<bool, String> {
     if let Some(job) = op.job() {
@@ -98,8 +100,8 @@ pub fn run_file_op(
     let done = match &op.kind {
         FileOpKind::Recycle => recycle(hwnd, &files)?,
         FileOpKind::Rename(_) | FileOpKind::Export(_) => true,
-        FileOpKind::Move(dest) => transfer(hwnd, &files, dest, false, on_check)?,
-        FileOpKind::Copy(dest) => transfer(hwnd, &files, dest, true, on_check)?,
+        FileOpKind::Move(dest) => transfer(hwnd, &files, dest, false, moved, on_check)?,
+        FileOpKind::Copy(dest) => transfer(hwnd, &files, dest, true, moved, on_check)?,
     };
     Ok(done && !missing)
 }
@@ -295,8 +297,8 @@ fn on_same_volume(a: &Path, b: &Path) -> bool {
     matches!((volume(a), volume(b)), (Some(a), Some(b)) if a == b)
 }
 
-fn shell_item_path(item: Ref<'_, IShellItem>) -> Option<PathBuf> {
-    let item = item.as_ref()?;
+fn shell_item_path(item: Option<&IShellItem>) -> Option<PathBuf> {
+    let item = item?;
     unsafe {
         let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
         let s = pwstr.to_string().ok();
@@ -320,7 +322,7 @@ struct TransferRecorder {
 impl TransferRecorder {
     fn record(&self, source: Ref<'_, IShellItem>, hr: HRESULT, created: Ref<'_, IShellItem>) {
         if hr.is_ok()
-            && let (Some(src), Some(dst)) = (shell_item_path(source), shell_item_path(created))
+            && let (Some(src), Some(dst)) = (shell_item_path(source.as_ref()), shell_item_path(created.as_ref()))
         {
             self.moved_or_copied.borrow_mut().insert(path_key(&src), dst);
         }
@@ -435,6 +437,7 @@ fn transfer(
     files: &[PathBuf],
     dest: &Path,
     copy: bool,
+    moved: &mut Moves,
     on_check: &mut dyn FnMut(usize, usize),
 ) -> Result<bool, String> {
     let verb = if copy { "Copy" } else { "Move" };
@@ -451,8 +454,9 @@ fn transfer(
     });
     let mut complete = true;
     if !near.is_empty() {
-        let (result, moved) = shell_transfer(hwnd, &near, dest, false, true);
-        reunite_groups(&near, &moved);
+        let (result, created) = shell_transfer(hwnd, &near, dest, false, true);
+        reunite_groups(&near, &created);
+        record_moves(&near, &created, moved);
         complete &= result.map_err(|e| format!("Move failed: {}", e.message()))?;
     }
     if !far.is_empty() {
@@ -483,6 +487,7 @@ fn transfer(
             },
             || on_check(checked.load(Ordering::Relaxed), total),
         );
+        record_moves(&far, &copied, moved);
         complete &= result.map_err(|e| format!("Move failed: {}", e.message()))?;
         let kept = kept.into_inner();
         if complete && kept > 0 {
@@ -490,6 +495,21 @@ fn transfer(
         }
     }
     Ok(complete)
+}
+
+/// Adds the files that are no longer at their old place but where Windows has `created` them.
+fn record_moves(
+    plan: &[Vec<(PathBuf, PathBuf)>],
+    created: &HashMap<String, PathBuf>,
+    moved: &mut Moves,
+) {
+    for (source, _) in plan.iter().flatten() {
+        if let Some(target) = created.get(&path_key(source))
+            && matches!(source.try_exists(), Ok(false))
+        {
+            moved.push((source.clone(), target.clone()));
+        }
+    }
 }
 
 fn shell_transfer(
@@ -510,6 +530,8 @@ fn shell_transfer(
         flags |= windows::Win32::UI::Shell::FOF_NO_UI;
     }
     let recorded = Rc::new(RefCell::new(HashMap::new()));
+    // Windows reports files by their long names, but ours may be short ones (`C:\RUNNER~1\…`).
+    let mut ours: HashMap<String, String> = HashMap::new();
     let res = unsafe {
         (|| -> windows::core::Result<bool> {
             let op = new_file_operation(hwnd, flags)?;
@@ -517,7 +539,11 @@ fn shell_transfer(
                 TransferRecorder { moved_or_copied: Rc::clone(&recorded) }.into();
             let dest = shell_item(dest)?;
             for (source, target) in plan.iter().flatten() {
+                let key = path_key(source);
                 let source = shell_item(source)?;
+                if let Some(long) = shell_item_path(Some(&source)) {
+                    ours.insert(path_key(&long), key);
+                }
                 let name = to_wide(target.file_name().unwrap_or_default());
                 let name = PCWSTR(name.as_ptr());
                 if copy {
@@ -533,7 +559,8 @@ fn shell_transfer(
             performed.map(|()| true)
         })()
     };
-    (res, recorded.take())
+    let recorded = recorded.take().into_iter();
+    (res, recorded.map(|(key, target)| (ours.remove(&key).unwrap_or(key), target)).collect())
 }
 
 /// If only part of a picture could be moved (say its sidecar, but the RAW is in use), brings that
@@ -887,7 +914,7 @@ mod tests {
     }
 
     fn quiet_transfer(files: &[PathBuf], dest: &Path, copy: bool) -> Result<bool, String> {
-        transfer(HWND::default(), files, dest, copy, &mut |_, _| {})
+        transfer(HWND::default(), files, dest, copy, &mut Moves::new(), &mut |_, _| {})
     }
 
     #[test]
@@ -901,8 +928,15 @@ mod tests {
         let dst = t.0.join("dst");
         assert_eq!(quiet_transfer(&files[..5], &dst, true), Ok(true));
         assert_eq!((t.count("src"), t.count("dst")), (40, 8));
-        assert_eq!(quiet_transfer(&files, &dst, false), Ok(true));
+        let mut moved = Moves::new();
+        let result = transfer(HWND::default(), &files, &dst, false, &mut moved, &mut |_, _| {});
+        assert_eq!(result, Ok(true));
         assert_eq!((t.count("src"), t.count("dst")), (0, 48));
+        assert_eq!(moved.len(), 40);
+        assert!(moved.iter().all(|(from, to)| {
+            let number = from.file_stem().unwrap().to_str().unwrap().strip_prefix("img ü").unwrap();
+            fs::read_to_string(to).unwrap() == format!("new{number}")
+        }));
         assert_eq!(t.read("dst/IMG Ü0.JPG").as_deref(), Some("old"));
         assert_eq!(t.read("dst/img ü0 (1).jpg").as_deref(), Some("new0"));
         assert_eq!(t.read("dst/img ü0 (2).jpg").as_deref(), Some("new0"));

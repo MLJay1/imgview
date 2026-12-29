@@ -2,6 +2,7 @@
 //! ratings, labels and tags live in the images and their sidecars, and the index can be deleted at
 //! any time. Everything here runs on one background thread that exists while the library is open.
 
+use crate::core::albums::{path_key, AlbumImages};
 use crate::core::config::{SortKey, SortOrder};
 use crate::core::dates::{date_label, day_number, file_date, is_date, Days};
 use crate::core::decode::{contain_decoder_panic, is_supported_extension, read_capture_info};
@@ -335,6 +336,7 @@ pub enum Facet {
     /// `2026`, `2026/05` or `2026/05/01`.
     Date(String),
     Camera(String),
+    Album(String),
 }
 
 /// Adds or removes a `/`-separated name. It replaces the names above and below it: after
@@ -354,18 +356,20 @@ pub fn toggle_nested(chosen: &mut Vec<String>, name: &str) {
     }
 }
 
-/// What the library shows. One of the chosen tags has to apply, and one of the dates, and one of
-/// the cameras.
+/// What the library shows: a folder, an album or everything. One of the chosen tags has to apply,
+/// and one of the dates, and one of the cameras.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Selection {
     pub folder: Option<PathBuf>,
+    /// Never together with a folder.
+    pub album: Option<String>,
     pub tags: Vec<String>,
     pub dates: Vec<String>,
     pub cameras: Vec<String>,
 }
 
 impl Selection {
-    /// Whether anything but the folder is chosen.
+    /// Whether anything but the folder or album is chosen.
     pub fn is_narrowed(&self) -> bool {
         !(self.tags.is_empty() && self.dates.is_empty() && self.cameras.is_empty())
     }
@@ -376,13 +380,16 @@ impl Selection {
             Facet::Tag(t) => self.tags.iter().any(|c| c.to_lowercase() == t.to_lowercase()),
             Facet::Date(d) => self.dates.contains(d),
             Facet::Camera(c) => self.cameras.contains(c),
+            Facet::Album(a) => self.album.as_ref() == Some(a),
         }
     }
 
     pub fn toggle(&mut self, facet: &Facet) {
         match facet {
             Facet::Folder(_) if self.contains(facet) => self.folder = None,
-            Facet::Folder(p) => self.folder = Some(p.clone()),
+            Facet::Folder(p) => (self.folder, self.album) = (Some(p.clone()), None),
+            Facet::Album(_) if self.contains(facet) => self.album = None,
+            Facet::Album(a) => (self.folder, self.album) = (None, Some(a.clone())),
             Facet::Tag(t) => toggle_nested(&mut self.tags, t),
             Facet::Date(d) => toggle_nested(&mut self.dates, d),
             Facet::Camera(c) if self.contains(facet) => self.cameras.retain(|x| x != c),
@@ -420,6 +427,8 @@ pub struct LibraryView {
     pub nodes: Vec<FacetNode>,
     /// Images in all folders that fit the other choices.
     pub total: usize,
+    /// Images of the album that aren't where they were.
+    pub missing: Vec<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -433,12 +442,21 @@ pub enum CatalogEvent {
 
 enum Command {
     SetRoots(Vec<PathBuf>),
-    Show { query_id: u64, selection: Selection, order: SortOrder },
+    Show(Query),
     Rescan,
     /// These images are gone.
     Forget(HashSet<PathBuf>),
     /// We have just written to this image ourselves.
     Refresh(PathBuf),
+}
+
+/// What the window wants to see.
+struct Query {
+    id: u64,
+    selection: Selection,
+    /// The images of the album in `selection`.
+    album: Option<Arc<AlbumImages>>,
+    order: SortOrder,
 }
 
 /// Handle of the background thread, which ends when this is dropped.
@@ -477,6 +495,7 @@ impl CatalogWorker {
                 verified: HashSet::new(),
                 offline: HashSet::new(),
                 queue: VecDeque::new(),
+                extra: HashMap::new(),
                 refresh: HashSet::new(),
                 own_writes: HashSet::new(),
                 pass_again: false,
@@ -495,8 +514,14 @@ impl CatalogWorker {
         let _ = self.commands.send(Command::SetRoots(roots));
     }
 
-    pub fn show(&self, query_id: u64, selection: Selection, order: SortOrder) {
-        let _ = self.commands.send(Command::Show { query_id, selection, order });
+    pub fn show(
+        &self,
+        id: u64,
+        selection: Selection,
+        album: Option<Arc<AlbumImages>>,
+        order: SortOrder,
+    ) {
+        let _ = self.commands.send(Command::Show(Query { id, selection, album, order }));
     }
 
     pub fn rescan(&self) {
@@ -531,12 +556,15 @@ struct Worker {
     on_event: Box<dyn Fn(CatalogEvent) + Send>,
     pause_until: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
-    query: Option<(u64, Selection, SortOrder)>,
+    query: Option<Query>,
     /// Folders compared with the disk since the library was opened.
     verified: HashSet<PathBuf>,
     offline: HashSet<PathBuf>,
     /// Folders still to visit in this pass.
     queue: VecDeque<PathBuf>,
+    /// Folders outside the library with images of the album that is shown. Only these images (by
+    /// `path_key` of their name) are read there.
+    extra: HashMap<PathBuf, HashSet<String>>,
     /// Folders in which we have written to files ourselves, and those files.
     refresh: HashSet<PathBuf>,
     own_writes: HashSet<PathBuf>,
@@ -617,11 +645,19 @@ impl Worker {
             match command {
                 Command::SetRoots(roots) => {
                     self.roots = roots;
+                    self.follow_album();
                     self.start_pass();
                     self.send_view();
                 }
-                Command::Show { query_id, selection, order } => {
-                    self.query = Some((query_id, selection, order));
+                Command::Show(query) => {
+                    self.query = Some(query);
+                    let new = self.follow_album();
+                    let idle = self.queue.is_empty();
+                    self.queue.extend(new);
+                    if idle && !self.queue.is_empty() {
+                        self.progress = Some(0);
+                        (self.on_event)(CatalogEvent::Progress(self.progress));
+                    }
                     self.send_view();
                 }
                 Command::Rescan => {
@@ -655,8 +691,36 @@ impl Worker {
         }
     }
 
+    /// Finds out which folders outside the library the album needs. Returns those that have to be
+    /// read for it.
+    fn follow_album(&mut self) -> Vec<PathBuf> {
+        let album = self.query.as_ref().and_then(|q| q.album.clone()).unwrap_or_default();
+        let roots: Vec<String> = self.roots.iter().map(|root| path_key(root)).collect();
+        let in_library = |dir: &Path| {
+            let dir = path_key(dir);
+            roots.iter().any(|root| {
+                Path::new(&dir)
+                    .strip_prefix(root)
+                    .is_ok_and(|rest| !rest.iter().any(|name| is_skipped_dir(&name.to_string_lossy())))
+            })
+        };
+        let extra: HashMap<PathBuf, HashSet<String>> = album
+            .folders()
+            .filter(|(dir, _)| !in_library(dir))
+            .map(|(dir, images)| (dir.clone(), images.keys().cloned().collect()))
+            .collect();
+        let new = extra.iter().filter(|(dir, names)| self.extra.get(*dir) != Some(names));
+        let new = new.map(|(dir, _)| dir.clone()).collect();
+        // What was only read for another album doesn't belong to the library.
+        for dir in self.extra.keys().filter(|dir| !extra.contains_key(*dir)) {
+            self.unsaved |= self.index.folders.remove(dir).is_some();
+        }
+        self.extra = extra;
+        new
+    }
+
     fn start_pass(&mut self) {
-        self.queue = top_level(&self.roots).into_iter().collect();
+        self.queue = top_level(&self.roots).into_iter().chain(self.extra.keys().cloned()).collect();
         self.progress = Some(0);
         if self.queue.is_empty() {
             self.finish_pass();
@@ -669,7 +733,9 @@ impl Worker {
         // Folders outside the library are forgotten, but not those of an unplugged drive.
         let roots = std::mem::take(&mut self.roots);
         let before = self.index.folders.len();
-        self.index.folders.retain(|dir, _| roots.iter().any(|root| dir.starts_with(root)));
+        self.index.folders.retain(|dir, _| {
+            roots.iter().any(|root| dir.starts_with(root)) || self.extra.contains_key(dir)
+        });
         self.unsaved |= self.index.folders.len() != before;
         self.roots = roots;
         if std::mem::take(&mut self.pass_again) {
@@ -693,8 +759,14 @@ impl Worker {
 
     /// Brings the index up to date with one folder.
     fn visit(&mut self, dir: &Path, with_subfolders: bool) {
+        let only = self.extra.get(dir).cloned();
+        let with_subfolders = with_subfolders && only.is_none();
         let items = match list_dir(dir) {
             Ok(items) => items,
+            Err(_) if only.is_some() => {
+                self.view_due |= self.index.folders.remove(dir).is_some();
+                return;
+            }
             Err(e) => {
                 if self.roots.iter().any(|r| r == dir) {
                     self.view_due |= self.offline.insert(dir.to_path_buf());
@@ -740,6 +812,7 @@ impl Worker {
         let images: Vec<&DirItem> = items
             .iter()
             .filter(|i| !i.is_dir && is_supported_extension(Path::new(&i.name)))
+            .filter(|i| only.as_ref().is_none_or(|only| only.contains(&path_key(Path::new(&i.name)))))
             .collect();
         let mut photos = Vec::with_capacity(images.len());
         let mut to_read: Vec<(&DirItem, [Stamp; 3], bool)> = Vec::new();
@@ -822,6 +895,7 @@ impl Worker {
             .range(dir.to_path_buf()..)
             .map(|(path, _)| path)
             .take_while(|path| path.starts_with(dir))
+            .filter(|path| !self.extra.contains_key(*path))
             .filter(|path| {
                 let child = path.strip_prefix(dir).ok().and_then(|rest| rest.iter().next());
                 match child {
@@ -841,9 +915,9 @@ impl Worker {
     fn send_view(&mut self) {
         self.view_due = false;
         self.last_view = Instant::now();
-        let Some((query_id, selection, order)) = &self.query else { return };
-        let mut view = build_view(&self.index, &self.roots, &self.offline, selection, *order);
-        view.query_id = *query_id;
+        let Some(query) = &self.query else { return };
+        let mut view = build_view(&self.index, &self.roots, &self.offline, &self.extra, query);
+        view.query_id = query.id;
         view.unverified = view
             .items
             .iter()
@@ -959,13 +1033,16 @@ pub fn tag_nodes<'a>(images: impl Iterator<Item = &'a TagSet>, chosen: &[String]
 
 /// Everything that fits the selection. The number next to an entry takes the choices of the other
 /// kinds into account, so it always is what choosing only that one would show.
-fn build_view(
-    index: &Index,
+fn build_view<'a>(
+    index: &'a Index,
     roots: &[PathBuf],
     offline: &HashSet<PathBuf>,
-    selection: &Selection,
-    order: SortOrder,
+    extra: &HashMap<PathBuf, HashSet<String>>,
+    query: &Query,
 ) -> LibraryView {
+    let Query { selection, order, .. } = query;
+    let album = query.album.as_deref().filter(|_| selection.album.is_some());
+    let mut found: HashSet<&Path> = HashSet::new();
     let mut view = LibraryView::default();
     let mut hits: Vec<(&Path, &Photo)> = Vec::new();
     let (mut tags, mut dates) = (Counts::default(), Counts::default());
@@ -977,6 +1054,46 @@ fn build_view(
         };
         selection.dates.is_empty() || selection.dates.iter().any(is_in)
     };
+    // Returns how many images fit all choices but the folder.
+    let mut look_in = |dir: &'a Path, photos: &'a [Photo]| -> usize {
+        let of_album = album.map(|a| a.in_folder(dir));
+        let in_folder = selection.folder.as_ref().is_none_or(|f| dir.starts_with(f));
+        let mut in_others = 0;
+        for photo in photos {
+            let date = in_date(photo);
+            let camera = selection.cameras.is_empty() || selection.cameras.contains(&photo.camera);
+            let photo_tags = photo.meta.as_ref().map(|m| &m.tags);
+            let is_tagged = |t: &String| photo_tags.is_some_and(|tags| tags.is_under(t));
+            let tag = selection.tags.is_empty() || selection.tags.iter().any(is_tagged);
+            in_others += usize::from(date && camera && tag);
+            let shown = match of_album {
+                None => in_folder,
+                Some(images) => {
+                    let image = images.and_then(|i| i.get(&path_key(Path::new(&photo.name))));
+                    image.is_some_and(|image| {
+                        found.insert(image);
+                        true
+                    })
+                }
+            };
+            if !shown {
+                continue;
+            }
+            if date && camera && let Some(list) = photo_tags.filter(|t| !t.is_empty()) {
+                tags.add(list.iter().map(String::as_str), 1);
+            }
+            if camera && tag && let Some(day) = photo.taken.get(..10) {
+                dates.add([day].into_iter(), 1);
+            }
+            if date && tag && !photo.camera.is_empty() {
+                *cameras.entry(&photo.camera).or_default() += 1;
+            }
+            if date && camera && tag {
+                hits.push((dir, photo));
+            }
+        }
+        in_others
+    };
     let roots = top_level(roots);
     for root in &roots {
         let is_offline = offline.contains(root);
@@ -986,34 +1103,9 @@ fn build_view(
             .folders
             .range(root.clone()..)
             .take_while(|(dir, _)| dir.starts_with(root))
-            .filter(|_| !is_offline);
+            .filter(|(dir, _)| !is_offline && !extra.contains_key(*dir));
         for (dir, photos) in below {
-            let in_folder = selection.folder.as_ref().is_none_or(|f| dir.starts_with(f));
-            let mut in_others = 0;
-            for photo in photos {
-                let date = in_date(photo);
-                let camera =
-                    selection.cameras.is_empty() || selection.cameras.contains(&photo.camera);
-                let photo_tags = photo.meta.as_ref().map(|m| &m.tags);
-                let is_tagged = |t: &String| photo_tags.is_some_and(|tags| tags.is_under(t));
-                let tag = selection.tags.is_empty() || selection.tags.iter().any(is_tagged);
-                in_others += usize::from(date && camera && tag);
-                if !in_folder {
-                    continue;
-                }
-                if date && camera && let Some(list) = photo_tags.filter(|t| !t.is_empty()) {
-                    tags.add(list.iter().map(String::as_str), 1);
-                }
-                if camera && tag && let Some(day) = photo.taken.get(..10) {
-                    dates.add([day].into_iter(), 1);
-                }
-                if date && tag && !photo.camera.is_empty() {
-                    *cameras.entry(&photo.camera).or_default() += 1;
-                }
-                if date && camera && tag {
-                    hits.push((dir, photo));
-                }
-            }
+            let in_others = look_in(dir, photos);
             view.total += in_others;
             if let Ok(rest) = dir.strip_prefix(root) {
                 // The first entry stands for the root, so that it counts everything below it.
@@ -1033,6 +1125,14 @@ fn build_view(
             first.offline = is_offline;
         }
         view.nodes.extend(nodes);
+    }
+    for (dir, photos) in extra.keys().filter_map(|dir| index.folders.get_key_value(dir)) {
+        look_in(dir, photos);
+    }
+    if let Some(album) = album {
+        let all = album.folders().flat_map(|(_, images)| images.values());
+        view.missing = all.filter(|image| !found.contains(image.as_path())).cloned().collect();
+        view.missing.sort();
     }
     for camera in &selection.cameras {
         cameras.entry(camera).or_default();
@@ -1110,6 +1210,7 @@ mod tests {
         worker: CatalogWorker,
         events: Receiver<CatalogEvent>,
         query_id: u64,
+        album: Option<Vec<PathBuf>>,
     }
 
     impl Lib {
@@ -1129,7 +1230,7 @@ mod tests {
             }
             fs::write(dir.join("photos/notes.txt"), "no image").unwrap();
             let (worker, events) = Self::open(&dir);
-            Self { dir, worker, events, query_id: 0 }
+            Self { dir, worker, events, query_id: 0, album: None }
         }
 
         fn open(dir: &Path) -> (CatalogWorker, Receiver<CatalogEvent>) {
@@ -1145,7 +1246,9 @@ mod tests {
         /// The view once everything has been checked, and the changes reported until then.
         fn show(&mut self, selection: &Selection, key: SortKey) -> (LibraryView, Vec<PathBuf>) {
             self.query_id += 1;
-            self.worker.show(self.query_id, selection.clone(), SortOrder { key, descending: false });
+            let album = self.album.as_ref().map(|images| Arc::new(AlbumImages::new(images)));
+            let order = SortOrder { key, descending: false };
+            self.worker.show(self.query_id, selection.clone(), album, order);
             self.worker.rescan();
             let (mut last, mut changed, mut finished) = (None, Vec::new(), false);
             loop {
@@ -1214,6 +1317,46 @@ mod tests {
         assert_eq!(Lib::names(&view), ["c.jpg"]);
         assert_eq!(view.total, 2, "what 'All photos' would show");
         assert!(!view.nodes.iter().any(|n| n.label == "Owl"));
+    }
+
+    #[test]
+    fn an_album_shows_images_from_anywhere_and_names_the_missing() {
+        let mut lib = Lib::new("album");
+        let (photos, outside) = (lib.dir.join("photos"), lib.dir.join("outside"));
+        fs::create_dir_all(outside.join("sub")).unwrap();
+        for name in ["x.jpg", "y.jpg", "sub/z.jpg"] {
+            fs::copy(photos.join("old/c.jpg"), outside.join(name)).unwrap();
+        }
+        let hidden = photos.join(".thumbs/hidden.jpg");
+        let owl = photos.join("2026/a9.jpg");
+        edit(&owl, |m| m.tags = TagSet::new(["Owl".into()]));
+        let gone = photos.join("2026/gone.jpg");
+        lib.album = Some(vec![owl, outside.join("x.jpg"), gone.clone(), hidden]);
+        let mut selection = Selection { album: Some("Best".into()), ..Default::default() };
+        let (view, _) = lib.show(&selection, SortKey::Name);
+        assert_eq!(Lib::names(&view), ["x.jpg", "hidden.jpg", "a9.jpg"]);
+        assert_eq!(view.missing, [gone.clone()]);
+        assert!(view.unverified.is_empty());
+        assert_eq!((view.total, node(&view, "2026").count), (4, 3), "folders replace the album");
+        assert_eq!(node(&view, "Owl").count, 1);
+        selection.toggle(&Facet::Tag("Owl".into()));
+        let (view, _) = lib.show(&selection, SortKey::Name);
+        assert_eq!((Lib::names(&view), view.missing), (vec!["a9.jpg".to_string()], vec![gone]));
+
+        // Another image of the same folder joins, and one disappears.
+        selection.tags.clear();
+        lib.album = Some(vec![outside.join("x.jpg"), outside.join("y.jpg")]);
+        let (view, _) = lib.show(&selection, SortKey::Name);
+        assert_eq!(Lib::names(&view), ["x.jpg", "y.jpg"]);
+        fs::remove_file(outside.join("x.jpg")).unwrap();
+        let (view, _) = lib.show(&selection, SortKey::Name);
+        assert_eq!((Lib::names(&view), view.missing.len()), (vec!["y.jpg".to_string()], 1));
+
+        selection.toggle(&Facet::Folder(photos.join("old")));
+        lib.album = None;
+        let (view, _) = lib.show(&selection, SortKey::Name);
+        assert_eq!((Lib::names(&view), view.missing.len()), (vec!["c.jpg".to_string()], 0));
+        assert_eq!(view.total, 4, "nothing of the album is left in the library");
     }
 
     #[test]
@@ -1325,7 +1468,8 @@ mod tests {
         };
         let view = |selection: &Selection, key| {
             let order = SortOrder { key, descending: false };
-            build_view(&index, std::slice::from_ref(&root), &HashSet::new(), selection, order)
+            let query = Query { id: 0, selection: selection.clone(), album: None, order };
+            build_view(&index, std::slice::from_ref(&root), &HashSet::new(), &HashMap::new(), &query)
         };
         let all = view(&Selection::default(), SortKey::DateTaken);
         assert_eq!(Lib::names(&all), ["b", "c", "a"]);

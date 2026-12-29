@@ -161,7 +161,7 @@ impl AppCore {
     }
 
     /// Tags, dates and cameras in use.
-    fn chosen(&self) -> Selection {
+    pub(crate) fn chosen(&self) -> Selection {
         let mut chosen =
             self.library.as_ref().map(|l| l.selection.clone()).unwrap_or_default();
         chosen.tags.extend(self.folder_index.filter.tags.iter().cloned());
@@ -372,6 +372,12 @@ impl AppCore {
         if self.library.is_none() {
             return self.folder_index.folder.as_deref().map(name).unwrap_or_default();
         }
+        if let Some(album) = self.chosen().album {
+            return match self.missing_in_album() {
+                Some((_, missing)) => format!("Album: {album} ({} not found)", missing.len()),
+                None => format!("Album: {album}"),
+            };
+        }
         let chosen = self.chosen().folder;
         let Some(folder) = chosen else { return "All photos".to_string() };
         let root = self.config.library_folders.iter().find(|root| folder.starts_with(root));
@@ -385,7 +391,7 @@ impl AppCore {
     }
 
     fn choices(&self) -> Vec<(String, Choice)> {
-        let Selection { folder: _, tags, dates, cameras } = self.chosen();
+        let Selection { folder: _, album: _, tags, dates, cameras } = self.chosen();
         let mut out: Vec<(String, Choice)> = Vec::new();
         out.extend(dates.into_iter().map(|d| (date_text(&d), Choice::Facet(Facet::Date(d)))));
         out.extend(cameras.into_iter().map(|c| (c.clone(), Choice::Facet(Facet::Camera(c)))));

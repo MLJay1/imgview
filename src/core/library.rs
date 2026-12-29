@@ -1,7 +1,8 @@
 //! The library: images of many folders shown together in the folder overview, with a sidebar to
-//! choose one of them. Exists only while it is open; closing it ends its thread and frees
+//! choose one of them, an album or a saved search. Exists only while it is open; closing it ends its thread and frees
 //! everything. Tags, dates and cameras are chosen in `browse`.
 
+use crate::core::albums::{Album, AlbumImages, AlbumStore, Entry, SavedSearch};
 use crate::core::app::AppCore;
 use crate::core::catalog::{
     cache_dir, is_as_shown, CatalogEvent, CatalogWorker, Facet, FacetNode, LibraryView, Selection,
@@ -18,6 +19,7 @@ use crate::core::ui::{DipRect, TOOLBAR_HEIGHT_DIP};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const SIDEBAR_W: f32 = 236.0;
@@ -58,8 +60,8 @@ pub struct LibraryCore {
     expanded: HashSet<Facet>,
     scroll: f32,
     hovered: Option<SidebarHit>,
-    /// Library folder that the open context menu is about.
-    menu_folder: Option<PathBuf>,
+    /// What the open context menu is about.
+    menu_target: Option<MenuTarget>,
     /// Images read so far while the folders are being checked.
     progress: Option<usize>,
     unverified: HashSet<PathBuf>,
@@ -68,6 +70,8 @@ pub struct LibraryCore {
     /// When we last wrote to a file. By path, as cameras use the same names again and again.
     own_writes: HashMap<PathBuf, Instant>,
     total: usize,
+    /// Images of the album that weren't found.
+    missing: Vec<PathBuf>,
     loaded: bool,
     last_scan: Instant,
 }
@@ -80,12 +84,37 @@ enum SidebarHit {
     Expander(Facet),
     /// Takes a folder out of the library.
     Remove(PathBuf),
+    NewAlbum,
+    SaveSearch,
+    Saved(Entry),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MenuTarget {
+    Folder(PathBuf),
+    Entry(Entry),
+}
+
+/// Context menu entries that only have to do with the library.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LibraryCommand {
+    /// These act on what `AppCore::sidebar_menu` was opened for.
+    RemoveFolder,
+    Rename,
+    Delete,
+    ForgetMissing,
+    /// Takes the selected images out of the album.
+    TakeOut,
 }
 
 enum Row<'a> {
     All,
     Node(&'a FacetNode),
     Hint(&'static str),
+    /// Heading with a button to add something below it.
+    Caption(&'static str, SidebarHit),
+    Album(&'a Album),
+    Search(&'a SavedSearch),
 }
 
 /// How to get to the view that a shortcut, button or menu entry stands for.
@@ -131,6 +160,7 @@ pub(crate) fn section_of(facet: &Facet) -> usize {
         Facet::Tag(_) => 1,
         Facet::Date(_) => 2,
         Facet::Camera(_) => 3,
+        Facet::Album(_) => 4,
     }
 }
 
@@ -153,7 +183,7 @@ pub(crate) fn visible_nodes<'a>(
 }
 
 impl LibraryCore {
-    fn rows(&self, has_folders: bool) -> Vec<Row<'_>> {
+    fn rows<'a>(&'a self, has_folders: bool, albums: &'a AlbumStore) -> Vec<Row<'a>> {
         let folders = self.nodes.iter().filter(|n| section_of(&n.facet) == 0);
         let mut rows = vec![Row::All];
         rows.extend(visible_nodes(folders, &self.expanded).into_iter().map(Row::Node));
@@ -161,12 +191,27 @@ impl LibraryCore {
             rows.push(Row::Hint("Add the folders your photos"));
             rows.push(Row::Hint("are in to see them all here."));
         }
+        rows.push(Row::Caption("ALBUMS", SidebarHit::NewAlbum));
+        if albums.unreadable {
+            rows.push(Row::Hint("albums.json can't be read"));
+        }
+        rows.extend(albums.albums().iter().map(Row::Album));
+        rows.push(Row::Caption("SAVED SEARCHES", SidebarHit::SaveSearch));
+        rows.extend(albums.searches().iter().map(Row::Search));
         rows
     }
 
-    fn query(&mut self, order: crate::core::config::SortOrder) {
+    pub(crate) fn query(&mut self, order: crate::core::config::SortOrder, albums: &AlbumStore) {
         self.query_id = next_id();
-        self.worker.show(self.query_id, self.selection.clone(), order);
+        let album = self.selection.album.as_ref().map(|name| {
+            Arc::new(AlbumImages::new(albums.album(name).map_or(&[], |a| a.images.as_slice())))
+        });
+        self.worker.show(self.query_id, self.selection.clone(), album, order);
+    }
+
+    /// Images of the album that weren't found, once all folders have been looked at.
+    pub(crate) fn missing(&self) -> &[PathBuf] {
+        if self.progress.is_none() { &self.missing } else { &[] }
     }
 }
 
@@ -290,16 +335,18 @@ impl AppCore {
             nodes: Vec::new(),
             scroll: 0.0,
             hovered: None,
-            menu_folder: None,
+            menu_target: None,
             progress: None,
             unverified: HashSet::new(),
             stamps: HashMap::new(),
             own_writes: HashMap::new(),
             total: 0,
+            missing: Vec::new(),
             loaded: false,
             last_scan: Instant::now(),
         };
-        library.query(self.config.sort_order());
+        self.albums.reload();
+        library.query(self.config.sort_order(), &self.albums);
         self.library = Some(Box::new(library));
     }
 
@@ -358,6 +405,7 @@ impl AppCore {
         let Some(library) = self.library.as_mut() else { return };
         library.nodes = view.nodes;
         library.total = view.total;
+        library.missing = view.missing;
         library.unverified = view.unverified;
         library.stamps = view.stamps;
         library.loaded = true;
@@ -390,7 +438,7 @@ impl AppCore {
         let order = self.config.sort_order();
         match &mut self.library {
             Some(library) => {
-                library.query(order);
+                library.query(order, &self.albums);
                 true
             }
             None => false,
@@ -404,6 +452,9 @@ impl AppCore {
         {
             library.last_scan = Instant::now();
             library.worker.rescan();
+            if self.albums.reload() {
+                self.albums_changed();
+            }
         }
     }
 
@@ -459,7 +510,7 @@ impl AppCore {
             let chosen = &mut library.selection.folder;
             if chosen.as_ref().is_some_and(|f| !roots.iter().any(|root| f.starts_with(root))) {
                 *chosen = None;
-                library.query(order);
+                library.query(order, &self.albums);
             }
         }
     }
@@ -488,6 +539,7 @@ impl AppCore {
                 | SidebarHit::Expander(Facet::Folder(f))
                 | SidebarHit::Remove(f),
             ) => f,
+            Some(SidebarHit::Saved(entry)) => return self.saved_menu(entry),
             _ => return Vec::new(),
         };
         let root = self.config.library_folders.iter().find(|root| folder.starts_with(root)).cloned();
@@ -495,19 +547,48 @@ impl AppCore {
         // Named, because the click may have been on a folder inside it.
         let name = root.file_name().unwrap_or(root.as_os_str()).to_string_lossy();
         let label = format!("Remove \u{201c}{name}\u{201d} from Library");
-        library.menu_folder = Some(root);
-        vec![MenuEntry::Item {
-            label,
-            shortcut: String::new(),
-            command: MenuCommand::RemoveLibraryFolder,
-            checked: false,
-            enabled: true,
-        }]
+        library.menu_target = Some(MenuTarget::Folder(root));
+        vec![Self::sidebar_menu_entry(label, LibraryCommand::RemoveFolder)]
     }
 
-    /// For `MenuCommand::RemoveLibraryFolder`; returns what to tell the user.
-    pub fn remove_menu_folder(&mut self) -> Option<String> {
-        let folder = self.library.as_mut()?.menu_folder.take()?;
+    fn sidebar_menu_entry(label: impl Into<String>, command: LibraryCommand) -> MenuEntry {
+        MenuEntry::Item {
+            label: label.into(),
+            shortcut: String::new(),
+            command: MenuCommand::Library(command),
+            checked: false,
+            enabled: true,
+        }
+    }
+
+    /// Context menu for an album or saved search.
+    fn saved_menu(&mut self, entry: Entry) -> Vec<MenuEntry> {
+        let mut menu = vec![Self::sidebar_menu_entry("Rename…", LibraryCommand::Rename)];
+        if let (Entry::Album(name), Some((shown, missing))) = (&entry, self.missing_in_album())
+            && *name == shown
+        {
+            let label = format!("Forget {} Not Found…", missing.len());
+            menu.push(Self::sidebar_menu_entry(label, LibraryCommand::ForgetMissing));
+        }
+        menu.push(Self::sidebar_menu_entry("Delete…", LibraryCommand::Delete));
+        if let Some(library) = &mut self.library {
+            library.menu_target = Some(MenuTarget::Entry(entry));
+        }
+        menu
+    }
+
+    pub(crate) fn take_menu_entry(&mut self) -> Option<Entry> {
+        match self.library.as_mut()?.menu_target.take()? {
+            MenuTarget::Entry(entry) => Some(entry),
+            MenuTarget::Folder(_) => None,
+        }
+    }
+
+    /// For `LibraryCommand::RemoveFolder`; returns what to tell the user.
+    pub(crate) fn remove_menu_folder(&mut self) -> Option<String> {
+        let MenuTarget::Folder(folder) = self.library.as_mut()?.menu_target.take()? else {
+            return None;
+        };
         self.forget_selected_images();
         Some(self.remove_library_folder(&folder))
     }
@@ -532,6 +613,7 @@ impl AppCore {
             let name = folder.file_name().unwrap_or(folder.as_os_str());
             parts.push(name.to_string_lossy().into_owned());
         }
+        parts.extend(selection.album.clone());
         parts.extend(selection.dates.iter().map(|date| date_text(date)));
         parts.extend(selection.cameras.iter().chain(&selection.tags).cloned());
         Some(parts.join("  —  "))
@@ -540,7 +622,20 @@ impl AppCore {
     /// Shown in the middle while there are no images.
     pub fn overview_empty_text(&self) -> &'static str {
         let filtered = self.is_list_narrowed();
+        let album = self.library.as_ref().and_then(|l| Some((l, l.selection.album.as_ref()?)));
         match &self.library {
+            Some(_) if let Some((library, name)) = album
+                && library.loaded
+                && !filtered =>
+            {
+                if self.albums.album(name).is_none_or(|a| a.images.is_empty()) {
+                    "This album is still empty"
+                } else if library.progress.is_some() {
+                    "Looking for photos…"
+                } else {
+                    "None of its photos can be found"
+                }
+            }
             Some(_) if self.config.library_folders.is_empty() => "No folders in the library yet",
             Some(library) if !library.loaded => "Opening the library…",
             Some(library) if library.total == 0 && library.progress.is_some() => {
@@ -576,11 +671,17 @@ impl AppCore {
         if !layout.list.contains(x, y) {
             return None;
         }
-        let rows = library.rows(!self.config.library_folders.is_empty());
+        let rows = library.rows(!self.config.library_folders.is_empty(), &self.albums);
         let index = ((y - layout.list.top + library.scroll) / ROW_H).floor() as usize;
         Some(match rows.get(index)? {
             Row::All => SidebarHit::All,
             Row::Hint(_) => return None,
+            Row::Caption(_, hit) => {
+                let button = remove_button(layout.row(index, library.scroll));
+                return button.contains(x, y).then(|| hit.clone());
+            }
+            Row::Album(album) => SidebarHit::Saved(Entry::Album(album.name.clone())),
+            Row::Search(search) => SidebarHit::Saved(Entry::Search(search.name.clone())),
             Row::Node(node) => {
                 let rect = layout.row(index, library.scroll);
                 if let Facet::Folder(path) = &node.facet
@@ -620,13 +721,13 @@ impl AppCore {
         let layout = self.sidebar_layout(client_h_dip);
         let has_folders = !self.config.library_folders.is_empty();
         if let Some(library) = &mut self.library {
-            let max = layout.max_scroll(library.rows(has_folders).len());
+            let max = layout.max_scroll(library.rows(has_folders, &self.albums).len());
             library.scroll = (library.scroll + lines * ROW_H).clamp(0.0, max);
         }
     }
 
     /// What was selected may be out of sight now, and should not be deleted along later.
-    fn forget_selected_images(&mut self) {
+    pub(crate) fn forget_selected_images(&mut self) {
         self.folder_index.duplicates = None;
         self.duplicate_search = None;
         if let Some(ov) = &mut self.overview {
@@ -643,7 +744,7 @@ impl AppCore {
         let order = self.config.sort_order();
         if let Some(library) = &mut self.library {
             library.selection.toggle(facet);
-            library.query(order);
+            library.query(order, &self.albums);
         }
         true
     }
@@ -654,8 +755,9 @@ impl AppCore {
         let Some(library) = self.library.as_mut().filter(|l| l.selection.is_narrowed()) else {
             return false;
         };
-        library.selection = Selection { folder: library.selection.folder.take(), ..Default::default() };
-        library.query(order);
+        let Selection { folder, album, .. } = std::mem::take(&mut library.selection);
+        library.selection = Selection { folder, album, ..Default::default() };
+        library.query(order, &self.albums);
         true
     }
 
@@ -685,11 +787,18 @@ impl AppCore {
                 return SidebarOutcome::Toast(self.remove_library_folder(&path));
             }
             Some(SidebarHit::All) => {
-                let chosen = self.library.as_ref().and_then(|l| l.selection.folder.clone());
-                if let Some(folder) = chosen {
-                    self.choose_in_library(&Facet::Folder(folder));
+                let chosen = self.library.as_ref().and_then(|l| {
+                    let folder = l.selection.folder.clone().map(Facet::Folder);
+                    folder.or_else(|| l.selection.album.clone().map(Facet::Album))
+                });
+                if let Some(facet) = chosen {
+                    self.choose_in_library(&facet);
                 }
             }
+            Some(SidebarHit::NewAlbum) => self.ask_for_new_album(),
+            Some(SidebarHit::SaveSearch) => return self.ask_to_save_search(),
+            Some(SidebarHit::Saved(Entry::Album(name))) => self.choose_album(&name),
+            Some(SidebarHit::Saved(Entry::Search(name))) => return self.open_search(&name),
             Some(SidebarHit::Node(facet)) => {
                 self.choose_in_library(&facet);
             }
@@ -703,7 +812,8 @@ impl AppCore {
         let layout = self.sidebar_layout(client_h_dip);
         let mut p = Panel { card: layout.card, shapes: Vec::with_capacity(160) };
         p.boxed(layout.card, 0.0, Some(Ink::Card), None);
-        let rows = library.rows(!self.config.library_folders.is_empty());
+        let rows = library.rows(!self.config.library_folders.is_empty(), &self.albums);
+        let search = self.current_search();
         for (index, row) in rows.iter().enumerate() {
             let r = layout.row(index, library.scroll);
             if r.bottom < layout.list.top || r.top > layout.list.bottom {
@@ -711,8 +821,27 @@ impl AppCore {
             }
             match row {
                 Row::All => {
-                    let on = library.selection.folder.is_none();
-                    self.sidebar_entry(&mut p, r, 0, "All photos", library.total, on, &SidebarHit::All);
+                    let on = library.selection.folder.is_none() && library.selection.album.is_none();
+                    let count = Some(library.total);
+                    self.sidebar_entry(&mut p, r, 0, "All photos", count, on, &SidebarHit::All);
+                }
+                Row::Caption(text, hit) => {
+                    let rect = DipRect::new(r.left + 10.0, r.top + 4.0, r.width() - 40.0, ROW_H - 4.0);
+                    p.text(rect, *text, TextStyle::Small, Ink::Dim);
+                    let on_button = library.hovered.as_ref() == Some(hit);
+                    let ink = if on_button { Ink::Text } else { Ink::Muted };
+                    p.text(remove_button(r), "+", TextStyle::Title, ink);
+                }
+                Row::Album(album) => {
+                    let on = library.selection.album.as_ref() == Some(&album.name);
+                    let hit = SidebarHit::Saved(Entry::Album(album.name.clone()));
+                    let count = Some(album.images.len());
+                    self.sidebar_entry(&mut p, r, 0, &album.name, count, on, &hit);
+                }
+                Row::Search(saved) => {
+                    let hit = SidebarHit::Saved(Entry::Search(saved.name.clone()));
+                    let on = saved.what == search;
+                    self.sidebar_entry(&mut p, r, 0, &saved.name, None, on, &hit);
                 }
                 Row::Hint(text) => {
                     let rect = DipRect::new(r.left + 10.0, r.top, r.width() - 14.0, ROW_H);
@@ -726,7 +855,7 @@ impl AppCore {
                     } else {
                         node.label.clone()
                     };
-                    self.sidebar_entry(&mut p, r, node.depth, &label, node.count, on, &hit);
+                    self.sidebar_entry(&mut p, r, node.depth, &label, Some(node.count), on, &hit);
                     if node.has_children {
                         let arrow = if library.expanded.contains(&node.facet) { "▾" } else { "▸" };
                         let left = text_left(r, node.depth) - 15.0;
@@ -783,7 +912,7 @@ impl AppCore {
         r: DipRect,
         depth: u8,
         label: &str,
-        count: usize,
+        count: Option<usize>,
         on: bool,
         hit: &SidebarHit,
     ) {
@@ -802,7 +931,7 @@ impl AppCore {
         let number = DipRect::new(r.right - right - 44.0, r.top, 44.0, ROW_H);
         p.shapes.push(Shape::Text {
             rect: number,
-            text: count.to_string(),
+            text: count.map(|n| n.to_string()).unwrap_or_default(),
             style: TextStyle::SmallCenter,
             ink: Ink::Dim,
         });
@@ -815,7 +944,9 @@ mod tests {
     use crate::core::config::{AppConfig, GridViews};
     use crate::core::metadata::{ImageRatingMeta, RecentSelfWrite};
     use crate::core::overview::OverviewState;
+    use crate::core::popup::PopupOutcome;
     use crate::core::tags::TagSet;
+    use crate::core::ui::TextKey;
     use std::sync::mpsc::{channel, Receiver};
 
     const W: f32 = 1200.0;
@@ -1137,6 +1268,138 @@ mod tests {
         image::RgbImage::from_pixel(7, 9, image::Rgb([2; 3])).save(&paths[0]).unwrap();
         w.core.library_file_written(&paths[0]);
         assert_eq!(w.core.check_library_files(&op(FileOpKind::Recycle)), Ok(()));
+    }
+
+    /// Types into the open popup and presses `Enter`.
+    fn answer(core: &mut AppCore, text: &str) -> PopupOutcome {
+        core.popup_key(&TextKey::Insert(text.into()));
+        core.popup_key(&TextKey::Enter)
+    }
+
+    fn select(core: &mut AppCore, index: usize) {
+        core.overview.as_mut().unwrap().ui.select_only(&core.folder_index.items, index);
+    }
+
+    #[test]
+    fn images_join_and_leave_albums_without_being_deleted() {
+        let mut w = Window::new("album");
+        w.settle();
+        select(&mut w.core, 1);
+        assert_eq!(w.core.toggle_album_picker(), None);
+        let added = answer(&mut w.core, "Best");
+        assert_eq!(added, PopupOutcome::Toast("Added 1 image to Best".into()));
+        w.core.popup_key(&TextKey::Escape);
+        w.click("one");
+        assert_eq!(w.click("Best"), SidebarOutcome::Redraw);
+        w.settle();
+        assert_eq!(w.shown(), ["one/b.jpg"]);
+        assert_eq!(bar_texts(&w.core), ["Album: Best"]);
+
+        // Deleting asks what is meant; the first answer keeps the file.
+        let op = |core: &AppCore| core.file_op(FileOpKind::Recycle, core.folder_index.items.clone());
+        let delete = op(&w.core);
+        assert!(w.core.asks_before_delete(&delete));
+        w.core.popup_key(&TextKey::Down);
+        let answer_to_delete = w.core.popup_key(&TextKey::Enter);
+        assert_eq!(answer_to_delete, PopupOutcome::FileOp(delete.clone()));
+        assert!(!w.core.asks_before_delete(&delete), "answered already");
+        assert!(w.core.asks_before_delete(&delete), "but only once");
+        assert!(matches!(w.core.popup_key(&TextKey::Enter), PopupOutcome::Toast(t) if t.contains("stays")));
+        assert!(!w.core.is_popup_open());
+        w.settle();
+        assert!(w.shown().is_empty() && w.dir.join("one/b.jpg").exists());
+        assert_eq!(w.core.overview_empty_text(), "This album is still empty");
+
+        // Outside of an album it just goes on.
+        w.click("All photos");
+        w.settle();
+        assert_eq!(w.shown().len(), 2);
+        let delete = op(&w.core);
+        assert!(!w.core.asks_before_delete(&delete));
+    }
+
+    #[test]
+    fn albums_name_missing_images_until_told_to_forget_them() {
+        let mut w = Window::new("missing");
+        let (a, b, outside) =
+            (w.dir.join("one").join("a.jpg"), w.dir.join("one").join("b.jpg"), w.dir.join("two").join("a.jpg"));
+        w.core.albums.add("Best", &[a.clone(), b.clone(), outside.clone()]).unwrap();
+        w.settle();
+        w.click("Best");
+        w.settle();
+        assert_eq!(w.shown(), ["one/a.jpg", "one/b.jpg", "two/a.jpg"]);
+        // Moved by us: stays in the album.
+        let to = w.dir.join("two").join("moved.jpg");
+        std::fs::rename(&b, &to).unwrap();
+        let gone = HashSet::from([b.clone()]);
+        let kind = FileOpKind::Move(w.dir.join("two"));
+        assert_eq!(w.core.albums_after_file_op(&kind, &gone, &[(b, to)]), None);
+        w.core.library_files_moved(&gone);
+        w.settle();
+        assert_eq!(w.shown(), ["one/a.jpg", "two/a.jpg", "two/moved.jpg"]);
+        // Moved by another program: missing, but not forgotten.
+        std::fs::remove_file(&outside).unwrap();
+        w.core.library.as_ref().unwrap().worker.rescan();
+        w.settle();
+        assert_eq!(bar_texts(&w.core), ["Album: Best (1 not found)"]);
+        assert_eq!(w.core.albums.album("Best").unwrap().images.len(), 3);
+        let menu = w.core.saved_menu(Entry::Album("Best".into()));
+        assert!(matches!(&menu[1], MenuEntry::Item { label, .. } if label == "Forget 1 Not Found…"));
+        w.core.library_command(LibraryCommand::ForgetMissing);
+        w.core.popup_key(&TextKey::Enter);
+        assert_eq!(w.core.albums.album("Best").unwrap().images.len(), 3, "first answer: cancel");
+        w.core.library_command(LibraryCommand::ForgetMissing);
+        w.core.popup_key(&TextKey::Down);
+        w.core.popup_key(&TextKey::Enter);
+        w.settle();
+        assert_eq!(bar_texts(&w.core), ["Album: Best"]);
+        // Deleted by us.
+        w.core.albums_after_file_op(&FileOpKind::Recycle, &HashSet::from([a]), &[]);
+        assert_eq!(w.core.albums.album("Best").unwrap().images.len(), 1);
+    }
+
+    #[test]
+    fn saved_searches_bring_back_every_choice() {
+        let mut w = Window::new("search");
+        w.settle();
+        assert!(matches!(w.core.ask_to_save_search(), SidebarOutcome::Toast(_)), "nothing chosen");
+        w.click("one");
+        w.core.folder_index.filter.jpeg_files = true;
+        w.core.folder_index.search_query = "b.".into();
+        w.core.resort_shown();
+        let what = w.core.current_search();
+        assert_eq!(w.core.ask_to_save_search(), SidebarOutcome::Redraw);
+        answer(&mut w.core, "My b");
+        assert!(!w.core.is_popup_open());
+
+        w.core.clear_filters();
+        w.click("All photos");
+        w.settle();
+        assert_eq!(w.shown().len(), 2);
+        assert_ne!(w.core.current_search(), what);
+        assert_eq!(w.click("My b"), SidebarOutcome::RebuildFilter);
+        w.settle();
+        assert_eq!(w.shown(), ["one/b.jpg"]);
+        assert_eq!(w.core.current_search(), what);
+        assert!(w.core.search_bar.open && w.core.search_bar.query == "b.");
+
+        // The name is taken, so the popup stays.
+        w.core.ask_to_save_search();
+        answer(&mut w.core, "my B");
+        assert!(w.core.is_popup_open());
+        w.core.close_popups();
+
+        // Never shows more than what was saved.
+        w.core.clear_filters();
+        w.core.remove_library_folder(&w.dir.join("one"));
+        assert!(matches!(w.core.open_search("My b"), SidebarOutcome::Toast(t) if t.contains("folder")));
+        assert!(!w.core.is_list_narrowed());
+
+        w.core.library.as_mut().unwrap().menu_target =
+            Some(MenuTarget::Entry(Entry::Search("My b".into())));
+        w.core.library_command(LibraryCommand::Delete);
+        w.core.popup_key(&TextKey::Enter);
+        assert!(w.core.albums.searches().is_empty());
     }
 
     #[test]

@@ -18,7 +18,7 @@ const VISIBLE_ROWS: usize = 9;
 const MAX_RECENT_TAGS: usize = 40;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RowState {
+pub(crate) enum RowState {
     Off,
     /// Only some of the selected images have it.
     Mixed,
@@ -325,34 +325,13 @@ impl AppCore {
             focused: true,
         });
         for (slot, (index, row)) in picker.visible_rows().enumerate() {
-            let r = layout.row(slot);
-            if index == picker.highlighted {
-                p.boxed(r, 5.0, Some(Ink::Hover), None);
-            }
-            let cy = (r.top + r.bottom) * 0.5;
-            let check = DipRect::new(r.left + 7.0, cy - 7.0, 14.0, 14.0);
-            let mut right = r.right - 8.0;
-            if row.is_new {
-                p.text(check, "+", TextStyle::SmallCenter, Ink::Text);
-            } else {
-                p.checkbox(check, row.state == RowState::On);
-                if row.state == RowState::Mixed {
-                    p.boxed(DipRect::new(check.left + 3.5, cy - 1.0, 7.0, 2.0), 1.0, Some(Ink::Text), None);
-                }
-                if row.count > 0 {
-                    right -= 38.0;
-                    let rect = DipRect::new(right, r.top, 38.0, r.height());
-                    p.text(rect, row.count.to_string(), TextStyle::SmallCenter, Ink::Dim);
-                }
-            }
             let text = if row.is_new {
                 format!("Add “{}”", row.tag)
             } else {
                 row.tag.replace('/', " › ")
             };
-            let ink = if row.state == RowState::Off { Ink::Muted } else { Ink::Text };
-            let left = check.right + 9.0;
-            p.text(DipRect::new(left, r.top, right - left, r.height()), text, TextStyle::Small, ink);
+            let state = (!row.is_new).then_some(row.state);
+            check_row(&mut p, layout.row(slot), index == picker.highlighted, state, text, row.count);
         }
         if picker.rows.is_empty() {
             let text = "No tags yet, type to add one";
@@ -369,8 +348,41 @@ impl AppCore {
     }
 }
 
+/// One line of a list to switch things on and off; without a state it offers to add something.
+pub(crate) fn check_row(
+    p: &mut Panel,
+    r: DipRect,
+    highlighted: bool,
+    state: Option<RowState>,
+    text: String,
+    count: usize,
+) {
+    if highlighted {
+        p.boxed(r, 5.0, Some(Ink::Hover), None);
+    }
+    let cy = (r.top + r.bottom) * 0.5;
+    let check = DipRect::new(r.left + 7.0, cy - 7.0, 14.0, 14.0);
+    let mut right = r.right - 8.0;
+    match state {
+        None => p.text(check, "+", TextStyle::SmallCenter, Ink::Text),
+        Some(state) => p.checkbox(check, state == RowState::On),
+    }
+    if state == Some(RowState::Mixed) {
+        p.boxed(DipRect::new(check.left + 3.5, cy - 1.0, 7.0, 2.0), 1.0, Some(Ink::Text), None);
+    }
+    if count > 0 {
+        right -= 38.0;
+        let rect = DipRect::new(right, r.top, 38.0, r.height());
+        p.text(rect, count.to_string(), TextStyle::SmallCenter, Ink::Dim);
+    }
+    let on = matches!(state, Some(RowState::On | RowState::Mixed));
+    let left = check.right + 9.0;
+    let ink = if on { Ink::Text } else { Ink::Muted };
+    p.text(DipRect::new(left, r.top, right - left, r.height()), text, TextStyle::Small, ink);
+}
+
 /// How well a lower-case tag path fits what has been typed (0 is best), or `None` if it doesn't.
-fn match_rank(tag: &str, typed: &str) -> Option<usize> {
+pub(crate) fn match_rank(tag: &str, typed: &str) -> Option<usize> {
     if typed.is_empty() {
         return Some(0);
     }

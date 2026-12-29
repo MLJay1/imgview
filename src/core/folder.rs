@@ -6,12 +6,13 @@ use crate::core::duplicates::DuplicateView;
 use crate::core::pairs::combine_pairs;
 use crate::core::metadata::{ImageRatingMeta, PICK_ACCEPTED, PICK_REJECTED};
 use crate::core::tags::{tag_leaf, ColorLabel};
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Individual checkable options in the multi-select gallery filter dropdown.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum FilterOption {
     // Flag / culling status
     Accepted,

@@ -1,3 +1,4 @@
+use crate::core::albums::AlbumStore;
 use crate::core::app::{
     AppCore, OverviewCore, OverviewRatingOutcome, OverviewUndoOutcome, SearchKeyOutcome,
     SingleRatingOutcome, UndoSingleOutcome, OVERVIEW_REBUILD_DELAY_MS, PREFETCH_AHEAD, PREFETCH_PROMOTE_DELAY_MS,
@@ -21,7 +22,7 @@ use crate::core::folder::{first_image_in_folder as first_image_in_folder_core, s
 use crate::core::histogram::compute_histogram;
 use crate::core::metadata::{MetadataEvent, MetadataWorker, RecentSelfWrite};
 use crate::core::overview::{
-    CursorMove, FileOp, FileOpKind, OverviewBar, OverviewButton, OverviewGrid, OverviewHit,
+    CursorMove, FileOp, FileOpKind, Moves, OverviewBar, OverviewButton, OverviewGrid, OverviewHit,
     OverviewState, RatingEdit,
 };
 use crate::core::library::{LibraryMessage, SidebarOutcome, ViewChange};
@@ -79,7 +80,7 @@ pub enum AppUserEvent {
     Task(TaskMessage),
     ThumbsReady,
     OverviewThumbsReady,
-    FileOpDone(FileOp, Result<(), String>),
+    FileOpDone(FileOp, Result<(), String>, Moves),
     Metadata(MetadataEvent),
     ExternalOpen(Option<PathBuf>),
     AnimReady {
@@ -1098,10 +1099,9 @@ impl LinuxState {
             MenuCommand::OpenSelected => self.open_overview_selection(),
             MenuCommand::SelectAll => self.overview_select_all(),
             MenuCommand::CopyTo => self.pick_transfer_folder(true),
-            MenuCommand::RemoveLibraryFolder => {
-                if let Some(message) = self.core.remove_menu_folder() {
-                    self.show_toast(message);
-                }
+            MenuCommand::Library(command) => {
+                let outcome = self.core.library_command(command);
+                self.apply_popup_outcome(outcome);
             }
         }
     }
@@ -1353,6 +1353,12 @@ impl LinuxState {
             }
             Action::EditTags => {
                 if let Some(message) = self.core.toggle_tag_editor(&self.meta_worker) {
+                    self.show_toast(message);
+                }
+                self.request_redraw();
+            }
+            Action::AddToAlbum => {
+                if let Some(message) = self.core.toggle_album_picker() {
                     self.show_toast(message);
                 }
                 self.request_redraw();
@@ -2180,6 +2186,7 @@ impl LinuxState {
             | Action::Compare
             | Action::MoveToFolder
             | Action::EditTags
+            | Action::AddToAlbum
             | Action::TogglePairs
             | Action::RenameFiles
             | Action::Export
@@ -2517,6 +2524,10 @@ impl LinuxState {
 
     /// Starts `op` now, or as soon as pending rating changes are saved into the files.
     fn start_file_op(&mut self, op: FileOp) {
+        if self.core.asks_before_delete(&op) {
+            self.request_redraw();
+            return;
+        }
         if self.file_op_thread.is_some() || self.pending_file_op.is_some() {
             self.show_warning("Another file operation is still running");
             return;
@@ -2532,13 +2543,13 @@ impl LinuxState {
         }
         self.core.file_op_started(&op);
         let proxy = self.proxy.clone();
-        self.file_op_thread = Some(run_file_op(op, move |op, result| {
-            let _ = proxy.send_event(AppUserEvent::FileOpDone(op, result));
+        self.file_op_thread = Some(run_file_op(op, move |op, result, moved| {
+            let _ = proxy.send_event(AppUserEvent::FileOpDone(op, result, moved));
         }));
     }
 
     /// Forgets the files that are gone.
-    fn finish_file_op(&mut self, op: &FileOp, result: Result<(), String>) {
+    fn finish_file_op(&mut self, op: &FileOp, result: Result<(), String>, moved: &Moves) {
         self.file_op_thread = None;
         if let FileOpKind::Rename(job) = &op.kind {
             self.finish_rename(job, result.err());
@@ -2557,11 +2568,15 @@ impl LinuxState {
             FileOpKind::Copy(_) => HashSet::new(),
             FileOpKind::Move(_) | FileOpKind::Recycle => op.removed_paths(),
         };
+        let album_warning = self.core.albums_after_file_op(&op.kind, &removed, moved);
         self.core.library_files_moved(&removed);
         match (&op.kind, result) {
             (_, Err(e)) => self.show_warning(e),
             (FileOpKind::Copy(_), Ok(())) => self.show_toast(op.describe(op.paths.len())),
             (_, Ok(())) => self.show_toast(op.describe(removed.len())),
+        }
+        if let Some(warning) = album_warning {
+            self.show_warning(warning);
         }
         if removed.is_empty() {
             return;
@@ -2875,7 +2890,7 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                 }
             }
             AppUserEvent::OverviewThumbsReady => st.receive_overview_thumbs(),
-            AppUserEvent::FileOpDone(op, result) => st.finish_file_op(&op, result),
+            AppUserEvent::FileOpDone(op, result, moved) => st.finish_file_op(&op, result, &moved),
             AppUserEvent::Metadata(ev) => {
                 let fx = st.core.handle_metadata_event(&st.meta_worker, ev);
                 if fx.schedule_overview_rebuild {
@@ -3853,7 +3868,9 @@ pub fn run(
         }
         if let Some(pending) = st.core.pending_file_op.take() {
             let _ = st.meta_worker.wait_for_writes(Duration::from_secs(30));
-            let thread = run_file_op(*pending, |_, _| {});
+            let thread = run_file_op(*pending, |_, _, moved| {
+                let _ = AlbumStore::default().follow(&moved);
+            });
             let _ = thread.join();
         }
     }

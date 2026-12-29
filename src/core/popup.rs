@@ -1,4 +1,4 @@
-//! What the windows need to know about the popups (browse, tags, rename, export): one place to
+//! What the windows need to know about the popups (browse, tags, albums, rename, export): one place to
 //! send keys, clicks and results of background work to, whichever of them is open.
 
 use crate::core::app::AppCore;
@@ -39,7 +39,11 @@ pub type TaskSender = Arc<dyn Fn(TaskMessage) + Send + Sync>;
 
 impl AppCore {
     pub fn is_popup_open(&self) -> bool {
-        self.browse.open || self.tag_picker.open || self.rename.is_some() || self.export.is_some()
+        self.browse.open
+            || self.tag_picker.open
+            || self.rename.is_some()
+            || self.export.is_some()
+            || self.album_popup.is_some()
     }
 
     pub fn close_popups(&mut self) {
@@ -47,11 +51,14 @@ impl AppCore {
         self.tag_picker.close();
         self.rename = None;
         self.export = None;
+        self.album_popup = None;
     }
 
     pub fn popup_key(&mut self, key: &TextKey) -> PopupOutcome {
         if self.export.is_some() {
             self.export_key(key)
+        } else if self.album_popup.is_some() {
+            self.album_popup_key(key)
         } else if self.rename.is_some() {
             self.rename_key(key)
         } else if self.browse.open {
@@ -70,6 +77,8 @@ impl AppCore {
     ) -> PopupOutcome {
         if self.export.is_some() {
             self.export_click(client_w_dip, x, y)
+        } else if self.album_popup.is_some() {
+            self.album_popup_click(client_w_dip, x, y)
         } else if self.rename.is_some() {
             self.rename_click(client_w_dip, x, y)
         } else if self.browse.open {
@@ -83,6 +92,8 @@ impl AppCore {
     pub fn popup_scroll(&mut self, client_w_dip: f32, client_h_dip: f32, rows: isize) {
         if let Some(rename) = self.rename.as_mut() {
             rename.scroll(rows);
+        } else if let Some(popup) = self.album_popup.as_mut() {
+            popup.scroll(rows);
         } else if self.browse.open {
             self.browse_scroll(client_w_dip, client_h_dip, rows);
         } else {

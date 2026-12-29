@@ -195,6 +195,7 @@ pub enum Action {
     SelectExtraCopies,
     Compare,
     Export,
+    AddToAlbum,
 }
 
 impl Action {
@@ -262,6 +263,7 @@ impl Action {
             Self::Export => "Export Images",
             Self::FindSimilar => "Find Similar Images",
             Self::SelectExtraCopies => "Select Extra Copies",
+            Self::AddToAlbum => "Add to Album",
         }
     }
 }
@@ -281,7 +283,7 @@ impl Action {
             | FlipVertical | ToggleRawDemosaic | ToggleCheckerboard | ToggleInfoHud
             | ToggleSlideshow | TogglePlayPause => Self::GROUPS[1],
             Rate1 | Rate2 | Rate3 | Rate4 | Rate5 | ClearRating | ToggleAccept | ToggleReject
-            | EditTags | LabelRed | LabelYellow | LabelGreen | LabelBlue | LabelPurple
+            | EditTags | AddToAlbum | LabelRed | LabelYellow | LabelGreen | LabelBlue | LabelPurple
             | UndoMetadata => Self::GROUPS[2],
             CopyImage | CopyPath | DeleteToRecycleBin | FileProperties | RevealInExplorer
             | OpenFile | MoveToFolder | RenameFiles | Export => Self::GROUPS[3],
@@ -816,6 +818,20 @@ fn keep_known<T: serde::de::DeserializeOwned>(saved: Option<&serde_json::Value>,
     }
 }
 
+/// Writes a file so that at any time either the old or the new content is there.
+pub fn replace_file(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    let file_name = path.file_name().unwrap_or_default().to_string_lossy();
+    let tmp_path = path.with_file_name(format!("{file_name}.{}.tmp", std::process::id()));
+    // Flush before the rename, or a power cut can leave an empty file behind.
+    let written = fs::File::create(&tmp_path)
+        .and_then(|mut f| f.write_all(content).and_then(|()| f.sync_all()));
+    if let Err(err) = written.and_then(|()| fs::rename(&tmp_path, path)) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
 pub fn default_keybinds() -> BTreeMap<Action, KeyChord> {
     let mut map = BTreeMap::new();
     map.insert(Action::NextImage, KeyChord::new("Right"));
@@ -900,6 +916,7 @@ pub fn default_keybinds() -> BTreeMap<Action, KeyChord> {
     );
     map.insert(Action::MoveToFolder, KeyChord::new("M"));
     map.insert(Action::EditTags, KeyChord::new("K"));
+    map.insert(Action::AddToAlbum, KeyChord::new("J"));
     map.insert(Action::RenameFiles, KeyChord::new("F2"));
     map.insert(Action::TogglePairs, KeyChord::ctrl("J"));
     map.insert(Action::Compare, KeyChord::new("C"));
@@ -1192,19 +1209,7 @@ impl AppConfig {
             }
             CONFIG_UNREAD.store(false, Ordering::Relaxed);
         }
-        let file_name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("config.json");
-        let tmp_path = path.with_file_name(format!("{file_name}.{}.tmp", std::process::id()));
-        // Flush before the rename, or a power cut can leave an empty config behind.
-        let written = fs::File::create(&tmp_path)
-            .and_then(|mut f| f.write_all(json.as_bytes()).and_then(|()| f.sync_all()));
-        if let Err(err) = written.and_then(|()| fs::rename(&tmp_path, path)) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(err);
-        }
-        Ok(())
+        replace_file(path, json.as_bytes())
     }
 
     /// Loads an existing config file with resilient migration and atomically writes the

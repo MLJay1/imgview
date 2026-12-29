@@ -3,6 +3,8 @@
 //! batch edits, settings mutations, keybind capture, and file-op bookkeeping in one place ensures
 //! both platforms behave identically and fixes never drift between ports.
 
+use crate::core::album_popup::AlbumPopup;
+use crate::core::albums::AlbumStore;
 use crate::core::browse::{BrowseState, CONTEXT_BAR_H};
 use crate::core::cache::{CacheKey, DecodedRamCache, DEFAULT_RAM_CACHE_BYTES};
 use crate::core::canvas::{CanvasCamera, ViewTransform, ViewportRect};
@@ -243,6 +245,10 @@ pub struct AppCore {
     pub tag_picker: TagPickerState,
     pub browse: BrowseState,
     pub rename: Option<Box<RenameState>>,
+    pub albums: AlbumStore,
+    pub album_popup: Option<Box<AlbumPopup>>,
+    /// The user was asked whether to delete the files or only take them out of the album.
+    pub(crate) delete_confirmed: bool,
     /// The renamed files, and `last_edit_id` at that time.
     pub(crate) last_rename: Option<(u64, Vec<Vec<(PathBuf, PathBuf)>>)>,
     pub duplicate_search: Option<DuplicateSearch>,
@@ -327,6 +333,9 @@ impl AppCore {
             tag_picker: TagPickerState::default(),
             browse: BrowseState::default(),
             rename: None,
+            albums: AlbumStore::default(),
+            album_popup: None,
+            delete_confirmed: false,
             last_rename: None,
             renaming: false,
             duplicate_search: None,
@@ -664,6 +673,7 @@ impl AppCore {
         if self.tag_picker.open {
             panels.push(self.tag_picker_panel(client_w_dip));
         }
+        panels.extend(self.album_popup_panel(client_w_dip));
         panels.extend(self.rename_panel(client_w_dip));
         panels.extend(self.export_panel(client_w_dip));
         if self.settings.open {
@@ -700,6 +710,9 @@ impl AppCore {
         }
         if self.tag_picker.open {
             changed |= self.tag_picker_hover(client_w_dip, x, y);
+        }
+        if self.album_popup.is_some() {
+            changed |= self.album_popup_hover(client_w_dip, x, y);
         }
         if self.export.is_some() {
             changed |= self.export_hover(client_w_dip, x, y);

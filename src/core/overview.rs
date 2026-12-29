@@ -743,9 +743,12 @@ impl RatingEdit {
     }
 }
 
-fn plural(count: usize) -> String {
+pub(crate) fn plural(count: usize) -> String {
     format!("{count} image{}", if count == 1 { "" } else { "s" })
 }
+
+/// Where files were and where they are now.
+pub type Moves = Vec<(PathBuf, PathBuf)>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FileOpKind {
@@ -973,9 +976,9 @@ pub fn plan_transfer(
 
 /// Moves or copies `files` into `dest` where no system file dialog does it for us. Never
 /// overwrites: on a name clash the file, together with its RAW/JPEG sibling and sidecar, gets a
-/// number appended. Returns one message per file that failed.
+/// number appended. Returns one message per file that failed, and adds the others to `moved`.
 #[cfg(any(not(windows), test))]
-pub fn transfer_files(files: &[PathBuf], dest: &Path, copy: bool) -> Vec<String> {
+pub fn transfer_files(files: &[PathBuf], dest: &Path, copy: bool, moved: &mut Moves) -> Vec<String> {
     use std::fs::OpenOptions;
     use std::io::ErrorKind;
 
@@ -1016,6 +1019,8 @@ pub fn transfer_files(files: &[PathBuf], dest: &Path, copy: bool) -> Vec<String>
                 let _ = std::fs::remove_file(target);
                 let name = file.file_name().unwrap_or_default().to_string_lossy();
                 errors.push(format!("{name}: {e}"));
+            } else if !copy {
+                moved.push(((*file).clone(), target.clone()));
             }
         }
     }
@@ -1374,7 +1379,8 @@ mod tests {
             v
         };
 
-        assert!(transfer_files(&files, &dst, true).is_empty());
+        let mut moved = Moves::new();
+        assert!(transfer_files(&files, &dst, true, &mut moved).is_empty());
         assert_eq!(list(&src).len(), 5, "copying leaves the originals");
         assert_eq!(fs::read(dst.join("é.jpg")).unwrap(), b"old");
         assert_eq!(
@@ -1382,7 +1388,10 @@ mod tests {
             ["new.png", "é (1).cr3", "é (1).cr3.xmp", "é (1).jpg", "é (1).xmp", "é.jpg"]
         );
 
-        assert!(transfer_files(&files, &dst, false).is_empty());
+        assert!(moved.is_empty());
+        assert!(transfer_files(&files, &dst, false, &mut moved).is_empty());
+        assert_eq!(moved.len(), files.len());
+        assert!(moved.contains(&(src.join("é.jpg"), dst.join("é (2).jpg"))));
         assert!(list(&src).is_empty());
         assert_eq!(list(&dst).len(), 11);
         assert_eq!(fs::read(dst.join("é (2).jpg")).unwrap(), "new é.jpg".as_bytes());
@@ -1390,7 +1399,8 @@ mod tests {
 
         // A failed file is reported and leaves nothing behind.
         let gone = src.join("missing.jpg");
-        assert_eq!(transfer_files(&[gone], &dst, false).len(), 1);
+        assert_eq!(transfer_files(&[gone], &dst, false, &mut moved).len(), 1);
+        assert_eq!(moved.len(), files.len());
         assert!(!dst.join("missing.jpg").exists());
         fs::remove_dir_all(&root).unwrap();
     }

@@ -17,6 +17,7 @@ A fast, lightweight image viewer for **Windows** and **Linux** written in Rust. 
 - Tags (`K`), nested if you like (`Places/Austria`), and color labels, stored in the images in the fields that Windows Explorer, digiKam, Lightroom, and darktable read (`dc:subject`, `lr:hierarchicalSubject`, `digiKam:TagsList`, `MicrosoftPhoto:LastKeywordXMP`, `xmp:Label`). Find them with `#tag` in the search or under *Browse*
 - Folder overview (`Shift+G`): the folder of the current image as a grid of thumbnails, with the same filters, search, and sorting. Select many images to rate, flag, tag, rename, export, move, copy, or delete them together
 - Library (`Ctrl+L`): the same grid for all the folders you add to it and everything below them. *Browse* (`Ctrl+B`) narrows it down to tags, years, months, days, and cameras
+- Albums (`J`) that collect photos from any folder without moving or copying them, and saved searches
 - Light table (`C`): two to four images side by side that zoom and move together, to pick the sharpest one
 - Combine RAW+JPEG pairs into one image (`Ctrl+J`), so that ratings and file operations apply to both files
 - Batch rename (`F2`) by capture date, camera, or number with a preview; undo with `Ctrl+Z`
@@ -38,6 +39,10 @@ Both have a button in the toolbar, next to each other: the overview shows the fo
 To set up the library, press `Ctrl+L` or start imgview with `--library`, then add your photo folders in the sidebar. The files stay where they are, and ratings, labels, and tags are always stored in the images (or their XMP sidecars), never only in the library. To remove a folder, click its ✕ in the sidebar or right-click it; its files aren't touched. If another program has changed a photo since the library last looked at it, moving or deleting it is refused until you have seen the current version.
 
 The sidebar says *where* the photos are, everything else is chosen above them. *Browse* in the toolbar lists all tags, dates, and cameras with the number of photos. Choose as many as you like: several tags add up, and a date or camera narrows them down further. In a folder overview, *Browse* only has the tags of that folder. The bar above the photos always shows the folder and what they are narrowed down to, including the stars, flags, labels, and file types from the filter menu. Click an entry there to take it back, or *Clear all*.
+
+Below the folders, the sidebar has your **albums** and **saved searches**. `J` puts the current image or the selection into an album, or takes it out again; type a new name to create one. An album is only a list: the photos stay in their folders, which don't have to be part of the library, and deleting an album keeps them. Renaming or moving photos in imgview keeps them in their albums. Photos that another program has moved, or that are on a drive that isn't connected, are counted as *not found* until they are back or you right-click the album to forget them. Pressing `Del` in an album asks whether to remove the photo from the album or to delete the file. The **+** next to *Saved searches* stores the current folder or album with everything it is narrowed down to; opening it later shows what matches then.
+
+Albums and saved searches can't be created again from the photos. They are in `albums.json` next to the settings, so include that file in your backups.
 
 While a grid is sorted by date, there is a heading for every day. *Settings → Thumbnails* changes that to every month or none. Photos without a date taken count by their file date.
 
@@ -104,6 +109,7 @@ All shortcuts can be changed in Settings (`Ctrl+,`). Right-click for a menu; *Se
 | Rate 1–5 stars / Clear | `1`–`5` / `0` (number row or numpad) |
 | Accept / Reject flag | `A` / `R` |
 | Edit tags and label | `K` |
+| Add to or remove from albums | `J` |
 | Red / Yellow / Green / Blue / Purple label | `6` / `7` / `8` / `9` / `P` |
 | Undo the last rating, label, tag, or rename | `Ctrl+Z` |
 | Toggle RAW direct demosaic | `D` |
