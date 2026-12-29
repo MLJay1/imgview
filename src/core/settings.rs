@@ -4,7 +4,7 @@
 use crate::core::app::AppCore;
 use crate::core::config::{
     toggle_in, AccentColor, Action, AppConfig, CanvasBackground, DoubleClickAction,
-    DateHeadings, FileManagerPreference, GridViews, RemoveButton, StartView, TitlebarField, ToolbarItem, TrackpadZoomModifier,
+    DateHeadings, FileManagerPreference, GridViews, RemoveButton, ShowVideos, StartView, TitlebarField, ToolbarItem, TrackpadZoomModifier,
     WheelBehavior,
 };
 use crate::core::menu::{MenuItem, HIDDEN_BY_DEFAULT, MENU_GROUPS};
@@ -160,6 +160,7 @@ pub enum SettingsHit {
     SetGridViews(GridViews),
     SetStartView(StartView),
     SetDateHeadings(DateHeadings),
+    SetVideos(ShowVideos),
     SetRemoveButton(RemoveButton),
     SetTheme(InterfaceTheme),
     SetBackground(CanvasBackground),
@@ -229,6 +230,7 @@ pub struct SettingsOutcome {
     pub refit: bool,
     pub sync_gallery: bool,
     pub relayout_overview: bool,
+    pub rescan_folder: bool,
     pub rebuild_filter: bool,
     pub reschedule_prefetch: bool,
     pub update_slideshow_timer: bool,
@@ -622,6 +624,15 @@ impl Page<'_> {
                     );
                     self.note("A right-click on a folder removes it as well. Files are never touched.");
                 }
+                let videos = [
+                    ("Hide", ShowVideos::Off),
+                    ("In the library", ShowVideos::Library),
+                    ("Also in the overview", ShowVideos::Everywhere),
+                ];
+                self.choice("Videos", videos.map(|(l, v)| (l, c.videos == v, Hit::SetVideos(v))).to_vec());
+                self.note(
+                    "Videos open in your video player. They never appear while you step through images.",
+                );
                 self.heading("Start");
                 let effective = c.start_view_for(false);
                 let views = [
@@ -1102,6 +1113,11 @@ impl AppCore {
                 self.folder_index.follow_config(&self.config);
                 self.resort_shown();
                 out.relayout_overview = true;
+            }
+            SettingsHit::SetVideos(videos) => {
+                config.videos = videos;
+                self.sync_library_folders();
+                out.rescan_folder = self.library.is_none();
             }
             SettingsHit::SetTheme(theme) => config.interface_theme = theme,
             SettingsHit::SetBackground(background) => {

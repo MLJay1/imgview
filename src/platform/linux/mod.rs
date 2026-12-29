@@ -5,4 +5,5 @@ pub mod register;
 pub mod renderer;
 pub mod reveal;
 pub mod shell_ops;
+pub mod shell_thumb;
 pub mod window;

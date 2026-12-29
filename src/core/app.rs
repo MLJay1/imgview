@@ -9,7 +9,7 @@ use crate::core::browse::{BrowseState, CONTEXT_BAR_H};
 use crate::core::cache::{CacheKey, DecodedRamCache, DEFAULT_RAM_CACHE_BYTES};
 use crate::core::canvas::{CanvasCamera, ViewTransform, ViewportRect};
 use crate::core::compare::{CompareState, LABEL_H};
-use crate::core::config::{Action, AppConfig, KeyChord, StartView};
+use crate::core::config::{Action, AppConfig, KeyChord, ShowVideos, StartView};
 use crate::core::decode::{is_raw_extension, DecodedAnimation, DecodeMode, ImageMeta};
 use crate::core::duplicates::DuplicateSearch;
 use crate::core::export::{ExportJob, ExportState};
@@ -34,6 +34,7 @@ use crate::core::settings::SettingsState;
 use crate::core::tag_picker::TagPickerState;
 use crate::core::tags::ColorLabel;
 use crate::core::thumbnails::ThumbnailScheduler;
+use crate::core::video::is_video;
 use crate::core::ui::{
     compute_filter_menu_layout, compute_overview_toolbar_layout, compute_search_bar_layout,
     compute_sort_menu_layout, compute_toolbar_layout, format_titlebar, hit_test_filter_menu,
@@ -676,6 +677,20 @@ impl AppCore {
     pub fn resort_shown(&mut self) {
         let active = self.current_path.clone();
         self.folder_index.rebuild_filtered_items(&self.rating_cache, active.as_deref());
+    }
+
+    /// Call before a grid is laid out.
+    pub fn grid_opening(&mut self) {
+        self.folder_index.show_videos = true;
+        self.resort_shown();
+    }
+
+    /// Call as soon as a grid is closed.
+    pub fn grid_closed(&mut self) {
+        self.folder_index.show_videos = false;
+        if self.folder_index.all_items.iter().any(|p| is_video(p)) {
+            self.resort_shown();
+        }
     }
 
     pub fn close_search(&mut self) {
@@ -1477,6 +1492,9 @@ impl AppCore {
                 continue;
             }
 
+            if is_video(path) && self.config.videos != ShowVideos::Everywhere {
+                continue;
+            }
             fx.need_folder_rescan = true;
             self.ram_cache.remove_path(path);
             fx.evict_paths.push(path.clone());

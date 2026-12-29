@@ -2894,7 +2894,7 @@ fn push_card<F>(
         });
     }
 
-    if let Some((rect, label)) = frame.index.stack_badge(card, path) {
+    if let Some((rect, label)) = frame.index.card_badge(card, path) {
         let edge = if is_hovered { t.knob } else { t.badge_edge };
         push_rect(out.overlay, rect, clip, t.badge, edge, 4.0, 1.0);
         out.texts.push(TextSpec {

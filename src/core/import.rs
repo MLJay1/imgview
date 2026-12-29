@@ -9,6 +9,7 @@ use crate::core::app::AppCore;
 use crate::core::catalog::KnownPhoto;
 use crate::core::config::Action;
 use crate::core::decode::is_supported_extension;
+use crate::core::video::{is_media, is_video};
 use crate::core::library::next_id;
 use crate::core::metadata::TMP_MARKER;
 use crate::core::overview::{base_len, fold_name, FileOp, FileOpKind};
@@ -55,10 +56,6 @@ const PRESET_H: f32 = 26.0;
 const MAX_ROWS: usize = 3;
 const MAX_ERRORS: usize = 8;
 
-const VIDEOS: [&str; 16] = [
-    "mp4", "mov", "avi", "mts", "m2ts", "mxf", "mkv", "crm", "3gp", "m4v", "wmv", "insv", "braw",
-    "mpg", "360", "r3d",
-];
 /// What cameras store for themselves.
 const HOUSEKEEPING: [&str; 16] = [
     "thm", "lrv", "ctg", "ind", "dat", "db", "bin", "bdm", "cpi", "mpl", "xml", "bdmv", "inp",
@@ -182,6 +179,17 @@ impl CardScan {
         self.pictures.iter().filter(|p| !p.is_known)
     }
 
+    /// "12 new photos and 3 videos"
+    fn new_text(&self, kind: &str) -> String {
+        let total = self.new_pictures().count();
+        let videos = self.new_pictures().filter(|p| p.picture.is_video()).count();
+        match (total - videos, videos) {
+            (photos, 0) => count(photos, &format!("{kind}photo")),
+            (0, videos) => count(videos, &format!("{kind}video")),
+            (photos, videos) => format!("{} and {}", count(photos, &format!("{kind}photo")), count(videos, "video")),
+        }
+    }
+
     /// What stays on the card although the user may expect otherwise.
     fn left_out(&self) -> Option<String> {
         let mut parts = Vec::new();
@@ -198,8 +206,9 @@ impl CardScan {
     }
 }
 
-/// Lists the photos below `root`; if it is a memory card, those in its folder for photos.
-fn list_card(root: &Path, stop: &AtomicBool) -> CardScan {
+/// Lists the photos below `root`; if it is a memory card, those in its folder for photos. Many
+/// cameras keep their videos somewhere else on the card, so these are taken from everywhere.
+fn list_card(root: &Path, with_videos: bool, stop: &AtomicBool) -> CardScan {
     let photos = Some(root.join("DCIM")).filter(|d| d.is_dir()).unwrap_or(root.to_path_buf());
     let mut scan = CardScan::default();
     let mut found: HashMap<(PathBuf, String), CardPicture> = HashMap::new();
@@ -231,13 +240,14 @@ fn list_card(root: &Path, stop: &AtomicBool) -> CardScan {
                 continue;
             }
             let name = Path::new(&name);
-            if folder.starts_with(&photos) && (is_supported_extension(name) || is_xmp(name)) {
+            let is_photo = folder.starts_with(&photos) && (is_supported_extension(name) || is_xmp(name));
+            if is_photo || (with_videos && is_video(name)) {
                 let mut base = fold_name(name.as_os_str());
                 base.truncate(base_len(Path::new(&base)));
                 let picture = found.entry((folder.clone(), base)).or_default();
                 picture.picture.files.push(entry.path());
                 picture.size += entry.metadata().map_or(0, |m| m.len());
-            } else if VIDEOS.iter().any(|e| has_extension(name, e)) {
+            } else if is_video(name) {
                 scan.videos += 1;
             } else if folder.starts_with(&photos)
                 && !HOUSEKEEPING.iter().any(|e| has_extension(name, e))
@@ -248,7 +258,7 @@ fn list_card(root: &Path, stop: &AtomicBool) -> CardScan {
     }
     for (_, mut picture) in found {
         let files = &mut picture.picture.files;
-        files.sort_by_key(|f| (is_xmp(f), f.clone()));
+        files.sort_by_key(|f| (is_xmp(f), is_video(f), f.clone()));
         if files.first().is_some_and(|f| is_xmp(f)) {
             scan.others += files.len();
         } else {
@@ -258,7 +268,7 @@ fn list_card(root: &Path, stop: &AtomicBool) -> CardScan {
     scan
 }
 
-fn is_online_only(meta: &fs::Metadata) -> bool {
+pub(crate) fn is_online_only(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -341,9 +351,9 @@ pub enum ImportMessage {
 }
 
 /// Reads the card and compares it with the library. Blocking.
-fn scan_card(id: u64, root: &Path, library: &Receiver<Vec<KnownPhoto>>, stop: &AtomicBool, send: &TaskSender) {
+fn scan_card(id: u64, root: &Path, with_videos: bool, library: &Receiver<Vec<KnownPhoto>>, stop: &AtomicBool, send: &TaskSender) {
     let send = |message| send(TaskMessage::Import(message));
-    let mut scan = list_card(root, stop);
+    let mut scan = list_card(root, with_videos, stop);
     if scan.pictures.is_empty() && !root.is_dir() {
         return send(ImportMessage::Failed { id, text: "This folder can't be read".into() });
     }
@@ -556,7 +566,7 @@ fn list_names(folder: &Path) -> io::Result<FolderNames> {
     let mut names = FolderNames::new();
     for entry in fs::read_dir(folder)? {
         let name = entry?.file_name();
-        if is_supported_extension(Path::new(&name)) || is_xmp(Path::new(&name)) {
+        if is_media(Path::new(&name)) || is_xmp(Path::new(&name)) {
             let mut base = fold_name(&name);
             base.truncate(base_len(Path::new(&base)));
             names.entry(base).or_default().push(name.to_string_lossy().into_owned());
@@ -727,11 +737,21 @@ impl ImportJob {
         Err(ErrorKind::AlreadyExists.into())
     }
 
+    fn count(&self, n: usize) -> String {
+        let videos = self.pictures.iter().filter(|(files, _)| is_video(&files[0])).count();
+        match self.pictures.len() - videos {
+            _ if videos == 0 => count(n, "photo"),
+            0 => count(n, "video"),
+            _ if n == 1 => "1 photo or video".to_string(),
+            _ => format!("{n} photos and videos"),
+        }
+    }
+
     /// What to tell the user, and whether everything went well.
     fn summary(&self) -> (Vec<String>, bool) {
         let (done, there) = (self.done.load(Ordering::Relaxed), self.there.load(Ordering::Relaxed));
         let missing = self.pictures.len() - done - there;
-        let mut lines = vec![format!("Imported {}", count(done, "photo"))];
+        let mut lines = vec![format!("Imported {}", self.count(done))];
         if self.known + there > 0 {
             let known = self.known + there;
             let verb = if known == 1 { "was" } else { "were" };
@@ -739,10 +759,8 @@ impl ImportJob {
         }
         if missing > 0 {
             let reason = if self.cancelled.load(Ordering::Relaxed) { ", because it was cancelled" } else { "" };
-            lines.push(format!("{} only on the card{reason}.", match missing {
-                1 => "1 photo is still".to_string(),
-                n => format!("{n} photos are still"),
-            }));
+            let verb = if missing == 1 { "is" } else { "are" };
+            lines.push(format!("{} {verb} still only on the card{reason}.", self.count(missing)));
         }
         lines.extend(self.left_out.clone());
         (lines, missing == 0)
@@ -1014,6 +1032,7 @@ impl AppCore {
     fn import_from(&mut self, source: PathBuf) {
         let library = self.library.as_ref().map(|l| l.known_photos());
         let send = self.tasks.clone();
+        let with_videos = self.config.library().videos;
         let Some(state) = self.import_state() else { return };
         // Ends the scan before.
         state.stop = Stop::default();
@@ -1023,7 +1042,7 @@ impl AppCore {
         state.plan();
         if let (Some(send), Some(library)) = (send, library) {
             let (id, stop) = (state.id, Arc::clone(&state.stop.0));
-            std::thread::spawn(move || scan_card(id, &source, &library, &stop, &send));
+            std::thread::spawn(move || scan_card(id, &source, with_videos, &library, &stop, &send));
         }
     }
 
@@ -1288,8 +1307,8 @@ impl AppCore {
                     continue;
                 }
                 Hit::Start => {
-                    let new = state.scan().map_or(0, |s| s.new_pictures().count());
-                    let label = if new > 0 { format!("Import {}", count(new, "photo")) } else { "Import".into() };
+                    let new = state.scan().filter(|s| s.new_pictures().next().is_some());
+                    let label = new.map_or("Import".into(), |s| format!("Import {}", s.new_text("")));
                     let can_start = state.can_start();
                     p.pill(rect, can_start, can_start && state.hovered == Some(hit));
                     p.text(rect, label, TextStyle::BodyCenter, if can_start { Ink::Text } else { Ink::Dim });
@@ -1337,7 +1356,7 @@ impl AppCore {
                 let text = match (new, known) {
                     (0, 0) => "No photos found".to_string(),
                     (0, _) => "All photos are in the library already".to_string(),
-                    _ => format!("{}, {size}, into {}", count(new, "new photo"), count(folders, "folder")),
+                    _ => format!("{}, {size}, into {}", scan.new_text("new "), count(folders, "folder")),
                 };
                 line(1, text, Ink::Text);
                 if new > 0 && known > 0 {
@@ -1380,7 +1399,7 @@ impl AppCore {
 mod tests {
     use super::*;
     use crate::core::catalog::Selection;
-    use crate::core::config::AppConfig;
+    use crate::core::config::{AppConfig, ShowVideos};
     use crate::core::metadata::{write_image_metadata, MetaEdit, MetadataWorker, RecentSelfWrite};
     use std::sync::mpsc::channel;
 
@@ -1604,6 +1623,24 @@ mod tests {
     }
 
     #[test]
+    fn videos_are_taken_from_the_whole_card() {
+        let dir = TempDir::new("videos");
+        jpeg(&dir.card("a.jpg"), 1);
+        fs::write(dir.card("a.mov"), b"of the moment").unwrap();
+        fs::write(dir.card("b.mp4"), b"video").unwrap();
+        fs::write(dir.card("b.mp4.xmp"), b"<x/>").unwrap();
+        let clips = dir.0.join("card/PRIVATE/M4ROOT/CLIP");
+        fs::create_dir_all(&clips).unwrap();
+        fs::write(clips.join("C0001.MP4"), b"video").unwrap();
+        fs::write(clips.join("C0001M01.XML"), b"<x/>").unwrap();
+        let scan = list_card(&dir.0.join("card"), true, &AtomicBool::new(false));
+        let mut files: Vec<usize> = scan.pictures.iter().map(|p| p.picture.files.len()).collect();
+        files.sort_unstable();
+        assert_eq!((files, scan.left_out()), (vec![1, 2, 2], None));
+        assert_eq!(scan.new_text("new "), "1 new photo and 2 videos");
+    }
+
+    #[test]
     fn the_popup_imports_what_the_library_does_not_have() {
         let dir = TempDir::new("popup");
         jpeg(&dir.card("a.jpg"), 1);
@@ -1618,6 +1655,7 @@ mod tests {
         let config = AppConfig {
             library_folders: vec![dir.lib()],
             import_pattern: "{Folder}".into(),
+            videos: ShowVideos::Off,
             ..Default::default()
         };
         let mut core = AppCore::new(config, RecentSelfWrite::default(), None, false);

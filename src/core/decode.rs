@@ -19,7 +19,6 @@ use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::time::{SystemTime, UNIX_EPOCH};
 use zune_core::bytestream::ZCursor;
 use zune_core::colorspace::ColorSpace as ZuneColorSpace;
 use zune_core::options::DecoderOptions as ZuneOptions;
@@ -506,6 +505,9 @@ fn read_exif_blocks(path: &Path, embedded: Option<&[u8]>) -> Vec<exif::Exif> {
 /// Capture date (`2026/05/01 12:30:00`) and camera data, read from the header of the file only.
 /// `embedded` is the EXIF block if the caller has it already.
 pub fn read_capture_info(path: &Path, embedded: Option<&[u8]>) -> (Option<String>, Shot) {
+    if crate::core::video::is_video(path) {
+        return (crate::core::video::date_taken(path), Shot::default());
+    }
     let is_cr3 = embedded.is_none() && is_cr3_extension(path);
     let summary = if is_cr3 {
         crate::core::cr3::parse_cr3_header(path, false)
@@ -2559,30 +2561,7 @@ fn decode_cur_bytes(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>, bool), String> {
 
 fn format_file_mtime(path: &Path) -> Option<String> {
     let modified = fs::metadata(path).ok()?.modified().ok()?;
-    format_system_time_utc_approx(modified)
-}
-
-pub fn format_system_time_utc_approx(t: SystemTime) -> Option<String> {
-    let secs = t.duration_since(UNIX_EPOCH).ok()?.as_secs();
-    let days = (secs / 86_400) as i64;
-    let rem = secs % 86_400;
-    let hour = rem / 3_600;
-    let minute = (rem % 3_600) / 60;
-    let second = rem % 60;
-
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + if m <= 2 { 1 } else { 0 };
-    Some(format!(
-        "{year:04}/{m:02}/{d:02} {hour:02}:{minute:02}:{second:02}"
-    ))
+    crate::core::dates::local_time(modified)
 }
 
 #[cfg(windows)]

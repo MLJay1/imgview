@@ -1,6 +1,7 @@
 use crate::core::cr3::{read_tiff_u16 as read_u16_e, read_tiff_u32 as read_u32_e};
 use crate::core::decode::contain_decoder_panic;
 use crate::core::tags::{read_label, read_tags, write_label, write_tags, ColorLabel, KeepRule, TagSet};
+use crate::core::video::{is_media, is_video};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -198,20 +199,24 @@ pub fn supports_embedded_metadata(path: &Path) -> bool {
 
 fn find_existing_sidecar(path: &Path) -> Option<PathBuf> {
     let stem_sidecar = path.with_extension("xmp");
-    if stem_sidecar.is_file() {
+    if !is_video(path) && stem_sidecar.is_file() {
         return Some(stem_sidecar);
     }
+    Some(full_sidecar_path(path)).filter(|p| p.is_file())
+}
+
+/// `CLIP.MP4.xmp`, which belongs to nothing but `CLIP.MP4`.
+fn full_sidecar_path(path: &Path) -> PathBuf {
     let mut appended = path.as_os_str().to_os_string();
     appended.push(".xmp");
-    let full_sidecar = PathBuf::from(appended);
-    if full_sidecar.is_file() {
-        return Some(full_sidecar);
-    }
-    None
+    PathBuf::from(appended)
 }
 
 fn target_sidecar_path(path: &Path) -> PathBuf {
-    find_existing_sidecar(path).unwrap_or_else(|| path.with_extension("xmp"))
+    // Phones store a short video under the name of the photo it was taken with, and `NAME.xmp`
+    // is the photo's.
+    let new = || if is_video(path) { full_sidecar_path(path) } else { path.with_extension("xmp") };
+    find_existing_sidecar(path).unwrap_or_else(new)
 }
 
 // ============================================================================
@@ -2616,7 +2621,7 @@ pub fn should_report_watch_file(file_name: &str, recent_self_write: &RecentSelfW
     {
         return false;
     }
-    lower.ends_with(".xmp") || crate::core::decode::is_supported_extension(Path::new(file_name))
+    lower.ends_with(".xmp") || is_media(Path::new(file_name))
 }
 
 /// Dedicated serial background metadata worker:

@@ -9,8 +9,8 @@ use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 /// Scans `dir` for supported image/RAW files and sorts them naturally.
-pub fn scan_folder_natural(dir: &Path) -> Vec<PathBuf> {
-    scan_folder_natural_portable(dir)
+pub fn scan_folder_natural(dir: &Path, videos: bool) -> Vec<PathBuf> {
+    scan_folder_natural_portable(dir, videos)
 }
 
 /// `on_change` receives every image file that was added, removed, renamed or rewritten.

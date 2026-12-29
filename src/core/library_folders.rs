@@ -11,6 +11,8 @@ pub struct LibraryFolders {
     pub shown: Vec<PathBuf>,
     /// Can only be inside a shown folder.
     pub hidden: Vec<PathBuf>,
+    /// Whether the videos in them belong to the library as well.
+    pub videos: bool,
 }
 
 /// What adding a folder came to.
@@ -55,7 +57,7 @@ impl LibraryFolders {
     /// For comparing with paths from `path_key`.
     pub fn keyed(&self) -> Self {
         let keys = |list: &[PathBuf]| list.iter().map(|f| path_key(f).into()).collect();
-        Self { shown: keys(&self.shown), hidden: keys(&self.hidden) }
+        Self { shown: keys(&self.shown), hidden: keys(&self.hidden), videos: self.videos }
     }
 
     /// `folder` written like the folders that are known: Windows doesn't care about upper and
@@ -142,7 +144,7 @@ mod tests {
 
     fn library(shown: &[&str], hidden: &[&str]) -> LibraryFolders {
         let paths = |list: &[&str]| list.iter().map(PathBuf::from).collect();
-        LibraryFolders { shown: paths(shown), hidden: paths(hidden) }
+        LibraryFolders { shown: paths(shown), hidden: paths(hidden), videos: false }
     }
 
     fn has(folders: &LibraryFolders, dir: &str) -> bool {

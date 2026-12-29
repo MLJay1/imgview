@@ -19,6 +19,7 @@ use crate::core::popup::PopupOutcome;
 use crate::core::thumb_cache::decode_cached_thumbnail;
 use crate::core::thumbnails::{decode_overview_thumbnail, DecodedThumbnail};
 use crate::core::ui::{truncate_middle, DipRect, TOOLBAR_HEIGHT_DIP};
+use crate::core::video::is_video;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -309,6 +310,9 @@ impl AppCore {
             (false, true) if busy => ViewChange::Refused(BUSY),
             (false, true) => {
                 let picked = self.overview_focused_path().filter(|_| in_grid);
+                if picked.as_deref().is_some_and(is_video) {
+                    return ViewChange::Refused("Select an image to see its folder, not a video");
+                }
                 match picked.or_else(|| self.current_path.clone()) {
                     Some(image) => ViewChange::FolderOf(image),
                     None => ViewChange::Refused("Select an image first to see its folder"),

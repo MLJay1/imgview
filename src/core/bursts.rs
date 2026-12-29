@@ -15,6 +15,7 @@ use crate::core::metadata::{ImageRatingMeta, PICK_REJECTED};
 use crate::core::overview::{base_len, fold_name, FileOp};
 use crate::core::thumbnails::decode_overview_thumbnail;
 use crate::core::ui::{DipRect, GalleryItemLayout};
+use crate::core::video::{badge_text, is_video};
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
@@ -289,11 +290,21 @@ impl FolderIndex {
             Some((place, count)) => format!("{place}/{count} ▾"),
             None => format!("{} ▸", self.stacks.closed.get(path)?.len() + 1),
         };
-        let w = 10.0 + 6.0 * label.chars().count() as f32;
-        // Left of the dot for accepted and rejected photos.
-        let right = card.thumb_rect.right - 14.0;
-        Some((DipRect::new(right - w, card.thumb_rect.top + 3.0, w, 16.0), label))
+        Some(place_badge(card, label))
     }
+
+    /// The mark of a stack or a video.
+    pub fn card_badge(&self, card: &GalleryItemLayout, path: &Path) -> Option<(DipRect, String)> {
+        let video = || is_video(path).then(|| place_badge(card, badge_text(path)));
+        self.stack_badge(card, path).or_else(video)
+    }
+}
+
+fn place_badge(card: &GalleryItemLayout, label: String) -> (DipRect, String) {
+    let w = 10.0 + 6.0 * label.chars().count() as f32;
+    // Left of the dot for accepted and rejected photos.
+    let right = card.thumb_rect.right - 14.0;
+    (DipRect::new(right - w, card.thumb_rect.top + 3.0, w, 16.0), label)
 }
 
 impl AppCore {

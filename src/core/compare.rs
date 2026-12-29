@@ -12,6 +12,7 @@ use crate::core::overview::RatingEdit;
 use crate::core::paint::{Ink, Panel, Shape, TextStyle};
 use crate::core::popup::{TaskMessage, TaskSender};
 use crate::core::ui::DipRect;
+use crate::core::video::is_video;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -196,21 +197,24 @@ impl AppCore {
             .as_ref()
             .map(|ov| ov.ui.selected_paths(&self.folder_index.items))
             .unwrap_or_default();
+        if selected.iter().any(|p| is_video(p)) {
+            return Err("Videos can't be compared");
+        }
         let (paths, focus) = match selected.len() {
             0 | 1 => {
                 let first = match self.overview {
                     Some(_) => self.overview_focused_path(),
                     None => self.current_path.clone(),
                 };
-                let items = &self.folder_index.items;
-                let at = first.as_ref().and_then(|p| items.iter().position(|i| i == p));
+                let items: Vec<&PathBuf> = self.folder_index.items.iter().filter(|p| !is_video(p)).collect();
+                let at = first.as_ref().and_then(|p| items.iter().position(|i| *i == p));
                 let (Some(first), Some(at)) = (first, at) else {
                     return Err("There is nothing to compare");
                 };
                 let Some(second) = items.get(at + 1).or(items.get(at.wrapping_sub(1))) else {
                     return Err("There is nothing to compare");
                 };
-                (vec![first, second.clone()], 1)
+                (vec![first, (*second).clone()], 1)
             }
             2..=MAX_COMPARED => (selected, 0),
             _ => return Err("Select two to four images to compare"),

@@ -1771,7 +1771,7 @@ impl D2DRenderer {
                 };
                 self.draw_card(
                     &card,
-                    (folder.card_name(path), folder.stack_badge(&card, path)),
+                    (folder.card_name(path), folder.card_badge(&card, path)),
                     self.thumb_cache.get(path),
                     ratings.get(path).unwrap_or(&unread),
                     highlight,
@@ -2009,7 +2009,7 @@ impl D2DRenderer {
                     .or_else(|| self.thumb_cache.get(path));
                 self.draw_card(
                     &card,
-                    (folder.card_name(path), folder.stack_badge(&card, path)),
+                    (folder.card_name(path), folder.card_badge(&card, path)),
                     entry,
                     ratings.get(path).unwrap_or(&unread),
                     highlight,

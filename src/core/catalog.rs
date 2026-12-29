@@ -6,12 +6,13 @@ use crate::core::albums::{path_key, AlbumImages};
 use crate::core::bursts::{find_bursts, read_look, to_look_at, Frame, Look};
 use crate::core::config::{SortKey, SortOrder};
 use crate::core::dates::{date_label, day_number, file_date, is_date, Days};
-use crate::core::decode::{contain_decoder_panic, is_supported_extension, read_capture_info};
+use crate::core::decode::{contain_decoder_panic, read_capture_info};
 use crate::core::folder::natural_cmp_fallback;
 use crate::core::library_folders::LibraryFolders;
 use crate::core::metadata::{read_metadata_and_exif, ImageRatingMeta};
 use crate::core::shot::{Setting, Shot, ShotRange};
 use crate::core::tags::{ColorLabel, TagSet};
+use crate::core::video::is_listed;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::hash_map::DefaultHasher;
@@ -27,7 +28,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Raise when the stored form or the meaning of a field changes; older files are then rebuilt.
-const INDEX_VERSION: u32 = 2;
+const INDEX_VERSION: u32 = 3;
 const READ_THREADS: usize = 4;
 const READ_CHUNK: usize = 32;
 /// The list on screen is refreshed this often while new files are being read.
@@ -905,7 +906,7 @@ impl Worker {
         let known_count = known.len();
         let images: Vec<&DirItem> = items
             .iter()
-            .filter(|i| !i.is_dir && is_supported_extension(Path::new(&i.name)))
+            .filter(|i| !i.is_dir && is_listed(Path::new(&i.name), self.folders.videos))
             .filter(|i| only.as_ref().is_none_or(|only| only.contains(&path_key(Path::new(&i.name)))))
             .collect();
         let mut photos = Vec::with_capacity(images.len());
@@ -1417,7 +1418,7 @@ mod tests {
         fn open(dir: &Path) -> (CatalogWorker, Receiver<CatalogEvent>) {
             let (send, events) = channel();
             let index = dir.join("cache/index.json");
-            let folders = LibraryFolders { shown: vec![dir.join("photos")], hidden: Vec::new() };
+            let folders = LibraryFolders { shown: vec![dir.join("photos")], ..Default::default() };
             let worker =
                 CatalogWorker::start(Some(index), folders, move |e| {
                     let _ = send.send(e);
@@ -1670,7 +1671,7 @@ mod tests {
     fn a_folder_taken_out_disappears_and_comes_back() {
         let mut lib = Lib::new("hide");
         let photos = lib.dir.join("photos");
-        let all = LibraryFolders { shown: vec![photos.clone()], hidden: Vec::new() };
+        let all = LibraryFolders { shown: vec![photos.clone()], ..Default::default() };
         let mut folders = all.clone();
         lib.show(&Selection::default(), SortKey::Name);
         folders.remove(&photos.join("2026"));
@@ -1735,7 +1736,7 @@ mod tests {
             look: None,
         };
         let root = PathBuf::from("root");
-        let folders = LibraryFolders { shown: vec![root.clone()], hidden: Vec::new() };
+        let folders = LibraryFolders { shown: vec![root.clone()], ..Default::default() };
         let index = Index {
             version: INDEX_VERSION,
             folders: BTreeMap::from([(

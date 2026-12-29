@@ -73,6 +73,7 @@ features = [
     "Win32_System_Registry",
     "Win32_System_Shutdown",
     "Win32_System_Threading",
+    "Win32_System_Time",
     "Win32_System_Variant",
     "Win32_UI_Controls",
     "Win32_UI_HiDpi",
@@ -88,6 +89,7 @@ arboard = { version = "3", features = ["wayland-data-control", "image-data"] }
 bytemuck = { version = "1", features = ["derive"] }
 glyphon = "0.12"
 libc = "0.2"
+md5 = "0.8"
 notify = "9"
 pollster = "0.4"
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }

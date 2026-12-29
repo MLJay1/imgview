@@ -5,6 +5,7 @@
 use crate::core::config::Action;
 use crate::core::dates::Section;
 use crate::core::decode::{is_raw_extension, is_supported_extension};
+use crate::core::video::is_media;
 use crate::core::folder::GalleryFilter;
 use crate::core::metadata::{ImageRatingMeta, PICK_ACCEPTED, PICK_NONE, PICK_REJECTED};
 use crate::core::tags::ColorLabel;
@@ -930,7 +931,7 @@ impl FileOp {
 pub(crate) fn base_len(name: &Path) -> usize {
     let is_xmp = name.extension().is_some_and(|e| e.eq_ignore_ascii_case("xmp"));
     let stem = Path::new(name.file_stem().unwrap_or_default());
-    if is_xmp && is_supported_extension(stem) {
+    if is_xmp && is_media(stem) {
         stem.file_stem().unwrap_or_default().len()
     } else {
         stem.as_os_str().len()

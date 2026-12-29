@@ -1312,6 +1312,7 @@ pub fn compute_filter_menu_layout(
         FilterOption::PngFiles,
         FilterOption::ModernFiles,
         FilterOption::OtherFiles,
+        FilterOption::Videos,
     ] {
         hits.push(FilterMenuHitbox {
             rect: DipRect::new(x + PAD_X - 4.0, y, inner_w + 8.0, ROW_H),

@@ -9,7 +9,7 @@ use crate::core::canvas::{ViewTransform, ViewportRect};
 use crate::core::compare::{CompareOutcome, WindowSize};
 use crate::core::catalog::Selection;
 use crate::core::config::{
-    Action, AppConfig, DoubleClickAction, KeyChord, SortOrder, StartView, TrackpadZoomModifier,
+    Action, AppConfig, DoubleClickAction, KeyChord, ShowVideos, SortOrder, StartView, TrackpadZoomModifier,
     WheelBehavior,
 };
 use crate::core::decode::{
@@ -30,6 +30,7 @@ use crate::core::library::{LibraryMessage, SidebarOutcome, ViewChange};
 use crate::core::menu::{MenuCommand, MenuEntry};
 use crate::core::popup::{PopupOutcome, TaskMessage};
 use crate::core::toast::ToastState;
+use crate::core::video::is_video;
 use crate::core::rename::RenameJob;
 use crate::core::settings::SettingsHit;
 use crate::core::theme::Theme;
@@ -51,7 +52,7 @@ use crate::platform::windows::renderer::{
 };
 use crate::platform::windows::reveal::reveal_in_file_manager;
 use crate::platform::windows::shell_ops::{
-    confirm, copy_image_to_clipboard, open_with_dialog, read_text_from_clipboard,
+    confirm, copy_image_to_clipboard, open_with_default_app, open_with_dialog, read_text_from_clipboard,
     run_file_op, show_file_properties,
 };
 use crate::core::ui::{
@@ -291,12 +292,12 @@ fn spawn_folder_scan(
     hwnd: HWND,
     alive: Arc<AtomicBool>,
     folder: PathBuf,
-    order: SortOrder,
+    (order, videos): (SortOrder, bool),
     scan_gen: u64,
 ) {
     let hwnd_raw = hwnd.0 as isize;
     std::thread::spawn(move || {
-        sort_scanned(scan_folder_natural(&folder), order, |items, days| {
+        sort_scanned(scan_folder_natural(&folder, videos), order, |items, days| {
             let msg = FolderScanMsg { folder: folder.clone(), items, days, scan_gen };
             post_boxed(hwnd_raw, &alive, WM_APP_FOLDER_SCANNED, msg);
         });
@@ -369,6 +370,8 @@ enum DeferredOp {
     RunFileOp(FileOp),
     ShowFileProperties(PathBuf),
     OpenWith(PathBuf),
+    /// In the default program for it.
+    OpenVideo(PathBuf),
     RevealInExplorer {
         path: PathBuf,
         pref: crate::core::config::FileManagerPreference,
@@ -741,7 +744,7 @@ impl WindowState {
             self.hwnd,
             Arc::clone(&self.alive),
             folder,
-            self.config.sort_order(),
+            (self.config.sort_order(), self.config.videos == ShowVideos::Everywhere),
             self.folder_scan_gen,
         );
     }
@@ -1597,6 +1600,11 @@ impl WindowState {
         if out.rebuild_filter {
             self.rebuild_gallery_filter_and_search();
         }
+        if out.rescan_folder
+            && let Some(folder) = self.folder_index.folder.clone()
+        {
+            self.start_folder_scan(folder);
+        }
         if out.relayout_overview {
             self.relayout_overview();
         }
@@ -2132,7 +2140,7 @@ impl WindowState {
         }
         self.clear_tooltip();
         self.core.close_popups();
-        self.core.resort_shown();
+        self.core.grid_opening();
         self.dragging = false;
         self.gallery_drag = None;
         self.gallery_state.scrollbar_dragging = false;
@@ -2307,6 +2315,7 @@ impl WindowState {
         if self.overview.take().is_none() {
             return DeferredOp::None;
         }
+        self.core.grid_closed();
         self.renderer.clear_overview_thumbnails();
         self.core.close_popups();
         self.clear_tooltip();
@@ -2517,6 +2526,7 @@ impl WindowState {
 
     fn open_overview_selection(&mut self) -> DeferredOp {
         match self.overview_focused_path() {
+            Some(path) if is_video(&path) => DeferredOp::OpenVideo(path),
             Some(path) => {
                 if let (Some(prev), Some(next)) =
                     (self.folder_index.current_index, self.folder_index.find_index(&path))
@@ -5214,6 +5224,13 @@ fn execute_deferred(hwnd: HWND, cell: &Rc<RefCell<WindowState>>, deferred: Defer
         }
         DeferredOp::OpenWith(path) => {
             if let Err(err) = open_with_dialog(hwnd, &path)
+                && is_window_alive(cell)
+            {
+                cell.borrow_mut().show_toast(err);
+            }
+        }
+        DeferredOp::OpenVideo(path) => {
+            if let Err(err) = open_with_default_app(hwnd, &path)
                 && is_window_alive(cell)
             {
                 cell.borrow_mut().show_toast(err);

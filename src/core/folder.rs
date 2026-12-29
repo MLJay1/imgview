@@ -7,6 +7,7 @@ use crate::core::bursts::Stacks;
 use crate::core::pairs::combine_pairs;
 use crate::core::metadata::{ImageRatingMeta, PICK_ACCEPTED, PICK_REJECTED};
 use crate::core::tags::{tag_leaf, ColorLabel};
+use crate::core::video::{is_listed, is_video};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -34,11 +35,12 @@ pub enum FilterOption {
     PngFiles,
     ModernFiles,
     OtherFiles,
+    Videos,
 }
 
 impl FilterOption {
     /// Everything but the tags, which are picked by name.
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 21] = [
         Self::Accepted,
         Self::Rejected,
         Self::Unassigned,
@@ -59,6 +61,7 @@ impl FilterOption {
         Self::PngFiles,
         Self::ModernFiles,
         Self::OtherFiles,
+        Self::Videos,
     ];
 
     pub fn label(self) -> &'static str {
@@ -83,6 +86,7 @@ impl FilterOption {
             Self::PngFiles => "PNG / APNG",
             Self::ModernFiles => "Modern (WebP / JXL / AVIF / HEIC)",
             Self::OtherFiles => "Other (GIF / TIFF / PSD / …)",
+            Self::Videos => "Videos",
         }
     }
 }
@@ -105,6 +109,7 @@ pub struct GalleryFilter {
     pub png_files: bool,
     pub modern_files: bool,
     pub other_files: bool,
+    pub videos: bool,
 }
 
 impl GalleryFilter {
@@ -117,7 +122,12 @@ impl GalleryFilter {
     }
 
     pub fn has_format_filter(&self) -> bool {
-        self.raw_files || self.jpeg_files || self.png_files || self.modern_files || self.other_files
+        self.raw_files
+            || self.jpeg_files
+            || self.png_files
+            || self.modern_files
+            || self.other_files
+            || self.videos
     }
 
     fn has_label_filter(&self) -> bool {
@@ -170,6 +180,7 @@ impl GalleryFilter {
             FilterOption::PngFiles => self.png_files,
             FilterOption::ModernFiles => self.modern_files,
             FilterOption::OtherFiles => self.other_files,
+            FilterOption::Videos => self.videos,
         }
     }
 
@@ -193,6 +204,7 @@ impl GalleryFilter {
             FilterOption::PngFiles => self.png_files = !self.png_files,
             FilterOption::ModernFiles => self.modern_files = !self.modern_files,
             FilterOption::OtherFiles => self.other_files = !self.other_files,
+            FilterOption::Videos => self.videos = !self.videos,
         }
     }
 
@@ -236,12 +248,14 @@ impl GalleryFilter {
             let is_jpeg = is_jpeg_extension(path);
             let is_png = matches!(ext.as_str(), "png" | "apng");
             let is_modern = matches!(ext.as_str(), "webp" | "jxl" | "avif" | "heic" | "heif" | "hif");
-            let is_other = !is_raw && !is_jpeg && !is_png && !is_modern;
+            let is_video = is_video(path);
+            let is_other = !is_raw && !is_jpeg && !is_png && !is_modern && !is_video;
             let ok = (self.raw_files && is_raw)
                 || (self.jpeg_files && is_jpeg)
                 || (self.png_files && is_png)
                 || (self.modern_files && is_modern)
-                || (self.other_files && is_other);
+                || (self.other_files && is_other)
+                || (self.videos && is_video);
             if !ok {
                 return false;
             }
@@ -391,6 +405,10 @@ pub struct FolderIndex {
     pub pairs: HashMap<PathBuf, PathBuf>,
     /// Bursts shown as one image; only in the library.
     pub stacks: Stacks,
+    /// Set while a grid is open. A single image is viewed without the videos next to it.
+    pub show_videos: bool,
+    /// Videos in `all_items` that are left out because of that.
+    pub hidden_videos: usize,
     /// Only show these, in groups.
     pub duplicates: Option<DuplicateView>,
     pub current_index: Option<usize>,
@@ -492,7 +510,12 @@ impl FolderIndex {
         } else {
             HashMap::new()
         };
-        let hidden: HashSet<&PathBuf> = self.pairs.values().collect();
+        let mut hidden: HashSet<&PathBuf> = self.pairs.values().collect();
+        let paired = hidden.len();
+        if !self.show_videos {
+            hidden.extend(self.all_items.iter().filter(|p| is_video(p)));
+        }
+        self.hidden_videos = hidden.len() - paired;
         if !has_filter && tokens.is_empty() {
             self.items = self.all_items.iter().filter(|p| !hidden.contains(p)).cloned().collect();
         } else {
@@ -615,14 +638,16 @@ impl FolderIndex {
             .is_some_and(|p| !is_removed(p));
         self.all_items.retain(|p| !is_removed(p));
         self.items.retain(|p| !is_removed(p));
+        if self.hidden_videos > 0 {
+            self.hidden_videos = self.all_items.iter().filter(|p| is_video(p)).count();
+        }
         self.pairs.retain(|shown, hidden| !is_removed(shown) && !is_removed(hidden));
         self.update_sections();
         self.resume_index = kept_before;
         self.current_index = current_kept.then_some(kept_before);
-        self.items
-            .get(kept_before)
-            .or_else(|| self.items.last())
-            .cloned()
+        let (before, after) = self.items.split_at(kept_before.min(self.items.len()));
+        let mut others = after.iter().chain(before.iter().rev());
+        others.find(|p| !is_video(p)).cloned()
     }
 
     pub fn clear(&mut self, folder: PathBuf) {
@@ -634,6 +659,7 @@ impl FolderIndex {
         self.days.clear();
         self.sections = Arc::default();
         self.duplicates = None;
+        self.hidden_videos = 0;
         self.current_index = None;
         self.resume_index = 0;
     }
@@ -892,16 +918,16 @@ pub fn apply_sort_order(items: &mut Vec<PathBuf>, order: SortOrder) -> Vec<u128>
     Vec::new()
 }
 
-/// Scans `dir` for supported image/RAW files and sorts them with the pure-Rust natural comparator.
+/// Scans `dir` for supported image/RAW files (and videos if wanted) and sorts them with the pure-Rust natural comparator.
 #[cfg_attr(windows, allow(dead_code))]
-pub fn scan_folder_natural_portable(dir: &Path) -> Vec<PathBuf> {
+pub fn scan_folder_natural_portable(dir: &Path, videos: bool) -> Vec<PathBuf> {
     let Ok(read_dir) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
     let mut entries: Vec<(PathBuf, String)> = Vec::new();
     for entry in read_dir.flatten() {
         let path = entry.path();
-        if !crate::core::decode::is_supported_extension(&path) {
+        if !is_listed(&path, videos) {
             continue;
         }
         if let Ok(ft) = entry.file_type()
@@ -1004,9 +1030,9 @@ pub fn strip_verbatim_prefix(path: &Path) -> String {
 pub fn first_image_in_folder(
     dir: &Path,
     order: SortOrder,
-    scan: fn(&Path) -> Vec<PathBuf>,
+    scan: fn(&Path, bool) -> Vec<PathBuf>,
 ) -> Option<PathBuf> {
-    let mut items = scan(dir);
+    let mut items = scan(dir, false);
     apply_sort_order(&mut items, order);
     items.into_iter().next()
 }
@@ -1381,7 +1407,7 @@ mod tests {
             f.set_modified(t0 + std::time::Duration::from_secs(age)).unwrap();
         }
         let sorted = |key, descending| {
-            let mut items = scan_folder_natural_portable(&dir);
+            let mut items = scan_folder_natural_portable(&dir, false);
             apply_sort_order(&mut items, SortOrder { key, descending });
             items
                 .iter()

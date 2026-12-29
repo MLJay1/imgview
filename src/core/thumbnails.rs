@@ -5,6 +5,7 @@ use crate::core::decode::{
     has_fast_scrub_preview, is_jpeg_extension, is_raw_extension, try_decode_fast_scrub_preview,
     DecodedImage,
 };
+use crate::core::video::is_video;
 use rawler::decoders::RawDecodeParams;
 use rawler::rawsource::RawSource;
 use std::collections::{HashSet, VecDeque};
@@ -564,6 +565,9 @@ pub fn decode_thumbnail_with_max_dim(path: &Path, max_dim: u32) -> Option<Decode
 /// JPEGs on Windows (single open, zero full-res decode) and the ~1600 px embedded preview cameras
 /// store in RAW files, because the usual 160x120 EXIF thumbnail looks blurry at larger sizes.
 pub fn decode_overview_thumbnail(path: &Path, max_dim: u32) -> Option<DecodedThumbnail> {
+    if is_video(path) {
+        return crate::core::video::thumbnail(path, max_dim);
+    }
     #[cfg(windows)]
     if max_dim > 160
         && is_jpeg_extension(path)

@@ -107,7 +107,7 @@ impl FolderIndex {
 
     /// Images in the folder, before filtering. Pairs and closed stacks count once.
     pub fn total(&self) -> usize {
-        self.all_items.len() - self.pairs.len() - self.stacks.hidden_count()
+        self.all_items.len() - self.pairs.len() - self.stacks.hidden_count() - self.hidden_videos
     }
 }
 

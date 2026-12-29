@@ -8,6 +8,7 @@ use crate::core::overview::{base_len, fold_name};
 use crate::core::popup::{PopupOutcome, TaskMessage, TaskSender};
 use crate::core::thumb_cache::decode_cached_thumbnail;
 use crate::core::thumbnails::{decode_overview_thumbnail, DecodedThumbnail};
+use crate::core::video::is_video;
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::hash_map::DefaultHasher;
@@ -340,7 +341,11 @@ impl FolderIndex {
 impl AppCore {
     /// Starts comparing the visible images. The overview should be open.
     pub fn find_duplicates(&mut self, similar: bool) -> &'static str {
-        let paths = self.folder_index.items.clone();
+        let mut paths = self.folder_index.items.clone();
+        if similar {
+            // Many videos start with the same black frame.
+            paths.retain(|p| !is_video(p));
+        }
         let Some(send) = self.tasks.clone().filter(|_| paths.len() > 1) else {
             return "There is nothing to compare";
         };

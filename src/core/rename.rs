@@ -7,7 +7,7 @@
 use crate::core::app::AppCore;
 use crate::core::catalog::short_hash;
 use crate::core::dates::{is_date, month_name};
-use crate::core::decode::{contain_decoder_panic, format_system_time_utc_approx, read_capture_info};
+use crate::core::decode::{contain_decoder_panic, read_capture_info};
 use crate::core::overview::{base_len, fold_name, FileOp, FileOpKind};
 use crate::core::paint::{Ink, Panel, Shape, TextStyle};
 use crate::core::popup::{PopupOutcome, TaskMessage};
@@ -37,6 +37,10 @@ pub(crate) struct Picture {
 }
 
 impl Picture {
+    pub(crate) fn is_video(&self) -> bool {
+        self.files.first().is_some_and(|f| crate::core::video::is_video(f))
+    }
+
     /// Reads date and camera from the first file that has them. Blocking.
     pub(crate) fn read_capture_info(&mut self) {
         for file in &self.files {
@@ -58,7 +62,7 @@ impl Picture {
             self.taken = std::fs::metadata(&self.files[0])
                 .and_then(|m| m.modified())
                 .ok()
-                .and_then(format_system_time_utc_approx)
+                .and_then(crate::core::dates::local_time)
                 .unwrap_or_default();
         }
     }

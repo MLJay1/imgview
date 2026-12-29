@@ -3,6 +3,7 @@
 
 use crate::core::catalog::cache_dir;
 use crate::core::thumbnails::{decode_overview_thumbnail, DecodedThumbnail};
+use crate::core::video::is_video;
 use image::codecs::jpeg::JpegEncoder;
 use image::{ExtendedColorType, ImageFormat};
 use std::collections::hash_map::DefaultHasher;
@@ -81,6 +82,8 @@ fn decode_with(dir: &Path, path: &Path, max_dim: u32, slow: Duration) -> Option<
 /// Like `decode_overview_thumbnail`, but remembers what took long.
 pub fn decode_cached_thumbnail(path: &Path, max_dim: u32) -> Option<DecodedThumbnail> {
     match thumb_dir() {
+        // The system remembers those itself, and their length has to be read anyway.
+        _ if is_video(path) => decode_overview_thumbnail(path, max_dim),
         Some(dir) => decode_with(&dir, path, max_dim, SLOW),
         None => decode_overview_thumbnail(path, max_dim),
     }

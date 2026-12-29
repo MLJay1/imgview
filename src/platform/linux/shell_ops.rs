@@ -158,6 +158,20 @@ finally:\n\
         os.close(fd)\n\
 ";
 
+/// Opens `path` in the program that is set for this kind of file.
+pub fn open_with_default_app(path: PathBuf, on_error: impl FnOnce(String) + Send + 'static) {
+    std::thread::spawn(move || {
+        if !path.exists() {
+            return on_error("File no longer exists on disk".into());
+        }
+        let mut open = Command::new("xdg-open");
+        open.arg(&path).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        if !open.status().is_ok_and(|s| s.success()) {
+            on_error("This video could not be opened".into());
+        }
+    });
+}
+
 /// Opens a desktop "Open with…" app chooser on a background thread:
 /// 1. Tries `org.freedesktop.portal.OpenURI.OpenFile` (`ask=true`) via PyGObject (`Gio`).
 /// 2. If Python/PyGObject is unavailable, falls back to picking an application binary with `rfd`.

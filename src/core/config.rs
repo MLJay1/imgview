@@ -468,6 +468,15 @@ pub enum DateHeadings {
     Month,
 }
 
+/// Which grids list videos.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ShowVideos {
+    Off,
+    #[default]
+    Library,
+    Everywhere,
+}
+
 /// When the folders in the sidebar of the library have a button to remove them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum RemoveButton {
@@ -723,6 +732,7 @@ pub struct AppConfig {
     pub sort_key: SortKey,
     pub sort_descending: bool,
     pub date_headings: DateHeadings,
+    pub videos: ShowVideos,
     /// Show a RAW file and the JPEG next to it as one image.
     pub stack_pairs: bool,
     /// Show the photos of a burst as one image in the library.
@@ -795,6 +805,7 @@ impl Default for AppConfig {
             sort_key: SortKey::Name,
             sort_descending: false,
             date_headings: DateHeadings::Day,
+            videos: ShowVideos::Library,
             stack_pairs: false,
             stack_bursts: false,
             rename_pattern: crate::core::rename::DEFAULT_RENAME_PATTERN.to_string(),
@@ -980,7 +991,11 @@ impl AppConfig {
 
     pub fn library(&self) -> LibraryFolders {
         let (shown, hidden) = (&self.library_folders, &self.library_hidden_folders);
-        LibraryFolders { shown: shown.clone(), hidden: hidden.clone() }
+        LibraryFolders {
+            shown: shown.clone(),
+            hidden: hidden.clone(),
+            videos: self.videos != ShowVideos::Off,
+        }
     }
 
     pub fn set_library(&mut self, folders: LibraryFolders) {

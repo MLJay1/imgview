@@ -1,4 +1,4 @@
-use crate::core::decode::is_supported_extension;
+use crate::core::video::is_listed;
 use crate::core::metadata::{
     remove_stale_temp_files, should_report_watch_file, RecentSelfWrite, TMP_MARKER,
 };
@@ -26,11 +26,11 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Shell::StrCmpLogicalW;
 use windows::core::PCWSTR;
 
-/// Scans `dir` for supported image/RAW files and sorts them with Windows' native
+/// Scans `dir` for supported image/RAW files (and videos if wanted) and sorts them with Windows' native
 /// `StrCmpLogicalW` (matching Windows Explorer and RustyFiles natural sort order).
 ///
 /// Pre-encodes UTF-16 sort keys once per entry so sorting large folders avoids O(N log N) allocations.
-pub fn scan_folder_natural(dir: &Path) -> Vec<PathBuf> {
+pub fn scan_folder_natural(dir: &Path, videos: bool) -> Vec<PathBuf> {
     let Ok(read_dir) = fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -38,7 +38,7 @@ pub fn scan_folder_natural(dir: &Path) -> Vec<PathBuf> {
     let mut leftovers = Vec::new();
     for entry in read_dir.flatten() {
         let path = entry.path();
-        if !is_supported_extension(&path) {
+        if !is_listed(&path, videos) {
             if entry.file_name().to_string_lossy().contains(TMP_MARKER) {
                 leftovers.push(path);
             }
@@ -397,7 +397,7 @@ mod tests {
         if !dir.exists() {
             return;
         }
-        let items = scan_folder_natural(dir);
+        let items = scan_folder_natural(dir, false);
         assert!(items.len() >= 8, "expected all 8 test_assets including CR3/ARW/JPG/JXL");
         // Verify CR3, ARW, JPG, and Unicode JXL are all discovered
         assert!(items.iter().any(|p| p.to_string_lossy().contains("1L3A0076.CR3")));

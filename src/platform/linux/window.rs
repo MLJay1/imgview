@@ -10,7 +10,7 @@ use crate::core::canvas::{ViewTransform, ViewportRect};
 use crate::core::catalog::Selection;
 use crate::core::compare::{CompareOutcome, WindowSize};
 use crate::core::config::{
-    Action, AppConfig, DoubleClickAction, KeyChord, SortOrder, StartView, TrackpadZoomModifier,
+    Action, AppConfig, DoubleClickAction, KeyChord, ShowVideos, SortOrder, StartView, TrackpadZoomModifier,
     WheelBehavior,
 };
 use crate::core::decode::{
@@ -29,6 +29,7 @@ use crate::core::library::{LibraryMessage, SidebarOutcome, ViewChange};
 use crate::core::menu::{MenuCommand, MenuEntry};
 use crate::core::popup::{PopupOutcome, TaskMessage};
 use crate::core::toast::ToastState;
+use crate::core::video::is_video;
 use crate::core::rename::RenameJob;
 use crate::core::settings::SettingsHit;
 use crate::core::thumbnails::{
@@ -51,7 +52,7 @@ use crate::platform::linux::register::{register_default_app_async, unregister_de
 use crate::platform::linux::renderer::{RenderFrameParams, RenderOutcome, WgpuRenderer};
 use crate::platform::linux::reveal::reveal_in_file_manager;
 use crate::platform::linux::shell_ops::{
-    open_with_dialog, run_file_op, show_file_properties, LinuxClipboard,
+    open_with_default_app, open_with_dialog, run_file_op, show_file_properties, LinuxClipboard,
 };
 use std::collections::HashSet;
 use std::ops::{Deref, DerefMut};
@@ -186,11 +187,11 @@ pub fn first_image_in_folder(dir: &Path, config: &AppConfig) -> Option<PathBuf> 
 fn spawn_folder_scan(
     proxy: EventLoopProxy<AppUserEvent>,
     folder: PathBuf,
-    order: SortOrder,
+    (order, videos): (SortOrder, bool),
     scan_gen: u64,
 ) {
     std::thread::spawn(move || {
-        sort_scanned(scan_folder_natural(&folder), order, |items, days| {
+        sort_scanned(scan_folder_natural(&folder, videos), order, |items, days| {
             let folder = folder.clone();
             let _ = proxy.send_event(AppUserEvent::FolderScanned { folder, items, days, scan_gen });
         });
@@ -534,7 +535,7 @@ impl LinuxState {
         spawn_folder_scan(
             self.proxy.clone(),
             folder,
-            self.config.sort_order(),
+            (self.config.sort_order(), self.config.videos == ShowVideos::Everywhere),
             self.folder_scan_gen,
         );
     }
@@ -1185,6 +1186,11 @@ impl LinuxState {
         if out.rebuild_filter {
             self.rebuild_gallery_filter_and_search();
         }
+        if out.rescan_folder
+            && let Some(folder) = self.folder_index.folder.clone()
+        {
+            self.start_folder_scan(folder);
+        }
         if out.relayout_overview {
             self.relayout_overview();
         }
@@ -1801,7 +1807,7 @@ impl LinuxState {
         }
         self.clear_tooltip();
         self.core.close_popups();
-        self.core.resort_shown();
+        self.core.grid_opening();
         self.dragging = false;
         self.timer_anim_frame = None;
         self.gallery_drag = None;
@@ -1961,6 +1967,7 @@ impl LinuxState {
         if self.overview.take().is_none() {
             return;
         }
+        self.core.grid_closed();
         self.renderer.clear_overview_thumbnails();
         self.core.close_popups();
         self.clear_tooltip();
@@ -2183,6 +2190,13 @@ impl LinuxState {
 
     fn open_overview_selection(&mut self) {
         if let Some(path) = self.overview_focused_path() {
+            if is_video(&path) {
+                let proxy = self.proxy.clone();
+                open_with_default_app(path, move |error| {
+                    let _ = proxy.send_event(AppUserEvent::Toast(error));
+                });
+                return;
+            }
             if let (Some(prev), Some(next)) =
                 (self.folder_index.current_index, self.folder_index.find_index(&path))
             {

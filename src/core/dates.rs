@@ -3,13 +3,13 @@
 
 use crate::core::catalog::short_hash;
 use crate::core::config::DateHeadings;
-use crate::core::decode::{contain_decoder_panic, format_system_time_utc_approx, read_capture_info};
+use crate::core::decode::{contain_decoder_panic, read_capture_info};
 use crate::core::metadata::read_metadata_and_exif;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const READ_THREADS: usize = 4;
 /// More files than this take long enough to show the list by file date first.
@@ -41,7 +41,63 @@ pub fn day_number(date: &str) -> u32 {
 
 pub fn file_date(nanos: u128) -> String {
     let time = UNIX_EPOCH + Duration::from_nanos(u64::try_from(nanos).unwrap_or(0));
-    format_system_time_utc_approx(time).unwrap_or_default()
+    local_time(time).unwrap_or_default()
+}
+
+/// How far the local clock is ahead of UTC at a time (seconds since 1970), in seconds.
+#[cfg(windows)]
+pub fn local_offset(at: u64) -> i64 {
+    use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows::Win32::System::Time::{
+        FileTimeToSystemTime, SystemTimeToFileTime, SystemTimeToTzSpecificLocalTime,
+    };
+    const EPOCH_1601: u64 = 11_644_473_600;
+    let convert = || {
+        let ticks = at.checked_add(EPOCH_1601)?.checked_mul(10_000_000)?;
+        let utc = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
+        let (mut time, mut local, mut out) = (SYSTEMTIME::default(), SYSTEMTIME::default(), FILETIME::default());
+        // SAFETY: all of them outlive the calls.
+        unsafe {
+            FileTimeToSystemTime(&utc, &mut time).ok()?;
+            SystemTimeToTzSpecificLocalTime(None, &time, &mut local).ok()?;
+            SystemTimeToFileTime(&local, &mut out).ok()?;
+        }
+        let out = u64::from(out.dwHighDateTime) << 32 | u64::from(out.dwLowDateTime);
+        Some((out as i64 - ticks as i64) / 10_000_000)
+    };
+    convert().unwrap_or(0)
+}
+
+#[cfg(not(windows))]
+pub fn local_offset(at: u64) -> i64 {
+    let Ok(at) = libc::time_t::try_from(at) else { return 0 };
+    // SAFETY: a zeroed `tm` is valid, and both outlive the call.
+    unsafe {
+        let mut time: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&at, &mut time).is_null() { 0 } else { i64::from(time.tm_gmtoff) }
+    }
+}
+
+/// `2026/05/01 12:30:00`, on the clock of this computer like the times that cameras write.
+pub fn local_time(time: SystemTime) -> Option<String> {
+    let seconds = time.duration_since(UNIX_EPOCH).ok()?.as_secs();
+    Some(civil_time(i64::try_from(seconds).ok()? + local_offset(seconds)))
+}
+
+/// Seconds since 1970 as a date, without regard to time zones.
+pub fn civil_time(seconds: i64) -> String {
+    let (days, rest) = (seconds.div_euclid(86_400), seconds.rem_euclid(86_400));
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    let (hour, minute, second) = (rest / 3_600, rest % 3_600 / 60, rest % 60);
+    format!("{year:04}/{month:02}/{day:02} {hour:02}:{minute:02}:{second:02}")
 }
 
 pub(crate) fn month_name(month: u32) -> Option<&'static str> {

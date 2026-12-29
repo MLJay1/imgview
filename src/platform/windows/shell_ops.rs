@@ -715,6 +715,24 @@ pub fn show_file_properties(hwnd: HWND, path: &Path) -> Result<(), String> {
     }
 }
 
+/// Opens `path` in the program that is set for this kind of file.
+pub fn open_with_default_app(hwnd: HWND, path: &Path) -> Result<(), String> {
+    use windows::core::{w, HSTRING};
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    if !path.exists() {
+        return Err("File no longer exists on disk".into());
+    }
+    let file = HSTRING::from(clean_windows_path(path));
+    // SAFETY: the strings are NUL-terminated and outlive the call.
+    let result = unsafe { ShellExecuteW(Some(hwnd), w!("open"), &file, None, None, SW_SHOWNORMAL) };
+    match result.0 as usize {
+        0..=30 => Err("This video could not be opened".into()),
+        31 => open_with_dialog(hwnd, path),
+        _ => Ok(()),
+    }
+}
+
 /// Opens the native Windows "Open with" app chooser dialog for `path`.
 pub fn open_with_dialog(hwnd: HWND, path: &Path) -> Result<(), String> {
     if !path.exists() {

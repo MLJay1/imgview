@@ -11,6 +11,7 @@ use crate::core::paint::{Ink, Panel, TextStyle};
 use crate::core::popup::{PopupOutcome, TaskMessage, TaskSender};
 use crate::core::rename::rename_no_replace;
 use crate::core::ui::{DipRect, TextKey, TOOLBAR_HEIGHT_DIP};
+use crate::core::video::is_video;
 use exif::{Field, In, Tag, Value};
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
@@ -366,11 +367,15 @@ impl AppCore {
             job.cancel();
             return Err("Cancelling the export…");
         }
-        let images = if self.edits_selection() {
+        let mut images = if self.edits_selection() {
             self.chosen_with_stacked()?
         } else {
             self.edited_path().map(|p| vec![p]).ok_or("No image open")?
         };
+        images.retain(|p| !is_video(p));
+        if images.is_empty() {
+            return Err("Videos can't be exported");
+        }
         self.close_menus();
         self.close_popups();
         let options = self.config.export;
