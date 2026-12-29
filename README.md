@@ -1,18 +1,30 @@
 # imgview
 
-A fast, lightweight image viewer for **Windows** and **Linux** written in Rust. Built for browsing folders, viewing standard/JXL/AVIF/HEIC/RAW images, and culling photos with star ratings and accept/reject flags.
+[![CI](https://github.com/MLJay1/imgview/actions/workflows/ci.yml/badge.svg)](https://github.com/MLJay1/imgview/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/MLJay1/imgview)](https://github.com/MLJay1/imgview/releases)
+[![License: GPL v3](https://img.shields.io/badge/license-GPLv3-blue.svg)](LICENSE)
+
+A fast, lightweight image viewer and photo library for **Windows** and **Linux**, written in Rust. It opens JPEG, JXL, AVIF, HEIC, and camera RAW files right away, steps through folders without waiting, and helps you cull, tag, and organize photos. Ratings and tags are stored in the photos themselves, where other programs find them.
+
+[Features](#features) · [Library](#folder-overview-and-library) · [Your files are safe](#your-files-are-safe) · [Install](#install) · [Controls](#basic-controls) · [Limitations](#limitations) · [Development](#development)
 
 - **Windows backend:** Native Win32, Direct2D, Direct3D 11, and WIC fallback.
 - **Linux backend:** `winit` (Wayland & X11) + `wgpu` (**Vulkan** primary, **OpenGL** automatic fallback) + `glyphon` text rendering + XDG Desktop Portal file dialogs.
 
 ## Features
 
+### Formats
+
 - Standard formats: JPEG, PNG/APNG, WebP, GIF, BMP, TIFF, ICO/CUR, TGA, QOI, PNM/PPM/PGM/PBM/PAM, Radiance HDR (`.hdr`), DDS (`.dds`), Farbfeld (`.ff`), and Adobe Photoshop (`.psd`/`.psb` merged composite)
-- JPEG XL (`.jxl`, including animated JXL) via `jxl-oxide`
+- JPEG XL (`.jxl`) via `jxl-oxide`
 - AVIF (`.avif`, with ICC profile and rotation/mirror transform support) out of the box on **both Windows and Linux** via pure-Rust `avif-parse` + `rav1d` + `yuv` (release builds enable `--features avif-asm` for AVX2/AVX-512 speed)
 - HEIC/HEIF (`.heic`, `.heif`, `.hif`) out of the box on **both Windows and Linux** via pure-Rust `heic-rs`
 - JPEG XR (`.jxr`) via Windows Imaging Component (WIC) on Windows
 - Camera RAW formats (CR2, CR3, CRW, NEF, NRW, ARW, SRF, SR2, DNG, RAF, ORF, ORI, RW2, RWL, PEF, SRW, 3FR, FFF, ERF, KDC, K25, DCR, MRW, MDC, IIQ, MEF, MOS, X3F, ARI): loads the embedded JPEG preview by default, with optional direct demosaicing (`D`)
+- Animated GIF, WebP, APNG, and JPEG XL
+
+### Culling and organizing
+
 - Star ratings (1–5) and accept/reject flags (`XMP:Rating`, `MicrosoftPhoto:Rating`, `digiKam:PickLabel`)
 - Tags (`K`), nested if you like (`Places/Austria`), and color labels, stored in the images in the fields that Windows Explorer, digiKam, Lightroom, and darktable read (`dc:subject`, `lr:hierarchicalSubject`, `digiKam:TagsList`, `MicrosoftPhoto:LastKeywordXMP`, `xmp:Label`). Find them with `#tag` in the search or under *Browse*
 - Folder overview (`Shift+G`): the folder of the current image as a grid of thumbnails, with the same filters, search, and sorting. Select many images to rate, flag, tag, rename, export, move, copy, or delete them together
@@ -26,6 +38,9 @@ A fast, lightweight image viewer for **Windows** and **Linux** written in Rust. 
 - Find identical files (`Ctrl+D`) and similar images (`Ctrl+Shift+D`)
 - Import from a memory card (`Ctrl+I`) into dated folders, without the photos you already have
 - Export (`Ctrl+E`) as JPEG or PNG, in a smaller size if wanted, with camera data and tags but without the GPS position
+
+### Viewing and settings
+
 - Gallery thumbnail strip with rating/flag filtering, EXIF + histogram overlay (`I`), and basic slideshow
 - Sort by name, date taken, date modified, size, or rating, in either direction, with date headings in the grids
 - Images edited or replaced by another program refresh on their own
@@ -41,21 +56,43 @@ Both have a button in the toolbar, next to each other: the overview shows the fo
 
 To set up the library, press `Ctrl+L` or start imgview with `--library`, then add your photo folders in the sidebar. The files stay where they are, and ratings, labels, and tags are always stored in the images (or their XMP sidecars), never only in the library. To remove a folder or just one of its subfolders, point at it and click the ✕, or right-click it; its files aren't touched, and *Undo* in the message (or `Ctrl+Z`) brings it back. Whether the ✕ is always shown, only when you point at the folder, or never, is up to you (*Settings → General*). Adding a folder whose parent is in the library already doesn't list it twice: if you had removed it, it comes back in its place, otherwise it is selected. A double-click expands or collapses a folder. If another program has changed a photo since the library last looked at it, moving or deleting it is refused until you have seen the current version.
 
+### Finding photos
+
 The sidebar says *where* the photos are, everything else is chosen above them. *Browse* in the toolbar lists all tags, dates, and camera data (model, lens, ISO, aperture, and focal length) with the number of photos. Choose as many as you like: several tags add up, and a date or lens narrows them down further. The focal length is the one written on the lens, not the 35 mm equivalent. In a folder overview, *Browse* only has the tags of that folder. The bar above the photos always shows the folder and what they are narrowed down to, including the stars, flags, labels, and file types from the filter menu. Click an entry there to take it back, or *Clear all*.
-
-To import photos from a **memory card**, press `Ctrl+I` or click *Import…* at the bottom of the sidebar. imgview finds cards by their `DCIM` folder; you can also choose any other folder. The photos are copied into subfolders named by the capture date, `2026/2026-05-01` unless you change the pattern: the ▾ next to it has a list of common ones, and the one you used last is kept for the next import. RAW, JPEG, and XMP files of a picture stay together. Photos the library already has are left out, even if they were renamed or rated since; this is decided by what is in the files, not by their names. Every copy is read back and compared before it counts as imported, nothing in the library is replaced, and the card is only read, never changed. If something couldn't be imported, a list tells you what. Videos are imported as well, wherever the camera keeps them on the card, unless you have turned videos off in the settings; then imgview tells you how many are left on the card. Photos you have deleted from the library count as new. Phones that Windows shows without a drive letter can't be read.
-
-**Bursts** can be shown as one image: turn on *Stack Bursts* in the main menu (`Ctrl+U`). Photos are stacked if the same camera took them within a second of each other *and* they look alike; in doubt they stay apart. The mark on the stack shows how many photos it has. Click it or press `U` to see all of them, and again to close the stack, which then shows the one you rated best. Ratings, labels, and tags only go to the photo that is shown. Moving, copying, exporting, renaming, and deleting include the whole closed stack, and deleting asks first. A stack never contains photos that the current filter leaves out. Exposure brackets look like bursts and are stacked as well.
-
-**Videos** are listed in the library, with their length; *Settings → General → Videos* also shows them in the folder overview, or hides them everywhere. A double-click or `Enter` opens them in your video player. You can move, copy, rename, and delete them, sort them by date, and put them into albums like photos. imgview never writes to a video: ratings, labels, and tags go into a sidecar such as `CLIP.MP4.xmp`, which has to be turned on in the settings. Stepping through images skips videos. The thumbnails come from the system; on Linux, only videos that your file manager has already made a thumbnail for have one.
-
-Below the folders, the sidebar has your **albums** and **saved searches**. `J` puts the current image or the selection into an album, or takes it out again; type a new name to create one. An album is only a list: the photos stay in their folders, which don't have to be part of the library, and deleting an album keeps them. Renaming or moving photos in imgview keeps them in their albums. Photos that another program has moved, or that are on a drive that isn't connected, are counted as *not found* until they are back or you right-click the album to forget them. Pressing `Del` in an album asks whether to remove the photo from the album or to delete the file. The **+** next to *Saved searches* stores the current folder or album with everything it is narrowed down to; opening it later shows what matches then.
-
-Albums and saved searches can't be created again from the photos. They are in `albums.json` next to the settings, so include that file in your backups.
 
 While a grid is sorted by date, there is a heading for every day. *Settings → Thumbnails* changes that to every month or none. Photos without a date taken count by their file date.
 
+### Importing from a memory card
+
+To import photos from a memory card, press `Ctrl+I` or click *Import…* at the bottom of the sidebar. imgview finds cards by their `DCIM` folder; you can also choose any other folder. The photos are copied into subfolders named by the capture date, `2026/2026-05-01` unless you change the pattern: the ▾ next to it has a list of common ones, and the one you used last is kept for the next import. RAW, JPEG, and XMP files of a picture stay together. Photos the library already has are left out, even if they were renamed or rated since; this is decided by what is in the files, not by their names. Every copy is read back and compared before it counts as imported, nothing in the library is replaced, and the card is only read, never changed. If something couldn't be imported, a list tells you what. Videos are imported as well, wherever the camera keeps them on the card, unless you have turned videos off in the settings; then imgview tells you how many are left on the card. Photos you have deleted from the library count as new. Phones that Windows shows without a drive letter can't be read.
+
+### Bursts
+
+Bursts can be shown as one image: turn on *Stack Bursts* in the main menu (`Ctrl+U`). Photos are stacked if the same camera took them within a second of each other *and* they look alike; in doubt they stay apart. The mark on the stack shows how many photos it has. Click it or press `U` to see all of them, and again to close the stack, which then shows the one you rated best. Ratings, labels, and tags only go to the photo that is shown. Moving, copying, exporting, renaming, and deleting include the whole closed stack, and deleting asks first. A stack never contains photos that the current filter leaves out. Exposure brackets look like bursts and are stacked as well.
+
+### Videos
+
+Videos are listed in the library, with their length; *Settings → General → Videos* also shows them in the folder overview, or hides them everywhere. A double-click or `Enter` opens them in your video player. You can move, copy, rename, and delete them, sort them by date, and put them into albums like photos. imgview never writes to a video: ratings, labels, and tags go into a sidecar such as `CLIP.MP4.xmp`, which has to be turned on in the settings. Stepping through images skips videos. The thumbnails come from the system; on Linux, only videos that your file manager has already made a thumbnail for have one.
+
+### Albums and saved searches
+
+Below the folders, the sidebar has your albums and saved searches. `J` puts the current image or the selection into an album, or takes it out again; type a new name to create one. An album is only a list: the photos stay in their folders, which don't have to be part of the library, and deleting an album keeps them. Renaming or moving photos in imgview keeps them in their albums. Photos that another program has moved, or that are on a drive that isn't connected, are counted as *not found* until they are back or you right-click the album to forget them. Pressing `Del` in an album asks whether to remove the photo from the album or to delete the file. The **+** next to *Saved searches* stores the current folder or album with everything it is narrowed down to; opening it later shows what matches then.
+
+Albums and saved searches can't be created again from the photos. They are in `albums.json` next to the settings, so include that file in your backups.
+
+### Cache
+
 To open quickly, the library keeps an index and thumbnails of images that are slow to decode (up to 512 MB) in `%LOCALAPPDATA%\imgview` on Windows and `$XDG_CACHE_HOME/imgview` (default `~/.cache/imgview`) on Linux. Both can be deleted at any time and are created again. Viewing single images never uses them.
+
+## Your files are safe
+
+- **Metadata.** A rating or tag is written to a copy, the copy is checked, and only then does it take the place of the original. Everything else in the file stays as it was. If a file is locked, or its metadata has a structure imgview doesn't know, it is left alone and you are told.
+- **RAW files and videos** are never written to. Their ratings and tags go into XMP sidecars.
+- **Moving, copying, renaming, importing.** Nothing is ever replaced because of a name clash. RAW, JPEG, and XMP files of a picture stay together. When moving to another drive, the copy is compared with the original before the original is removed.
+- **Deleting** goes to the Recycle Bin or trash, and imgview asks first for more than one image. If a drive has no Recycle Bin, it asks before anything is deleted for good.
+- **Other programs.** The library refuses to move or delete a photo that has changed since you last saw it.
+
+As with any program that handles your photos: keep backups.
 
 ## Install
 
@@ -152,8 +189,19 @@ All shortcuts can be changed in Settings (`Ctrl+,`). Right-click for a menu; *Se
 - **8-bit sRGB output only.** Embedded ICC profiles are converted to sRGB. No HDR or wide-gamut display output.
 - **View-only transforms.** Rotation and flipping do not modify the file on disk. There are no image editing tools; only exported copies are turned and resized.
 - **RAW export** uses the embedded JPEG preview unless direct demosaicing is on for that image.
-- **Animation support.** Animated GIF, WebP, APNG (`.png`/`.apng`), and animated JPEG XL (`.jxl`) are supported; animated AVIF sequences are not.
+- **Animated AVIF** sequences don't play.
+- **Videos** open in your video player; imgview doesn't play them itself.
+- **Less tested on Linux.** Development happens on Windows. The Linux version is built and tested automatically, but has seen far less real use, so [reports](https://github.com/MLJay1/imgview/issues) are welcome.
 - **Large images.** Images wider or taller than 16,384 px (or the GPU's `max_texture_dimension_2d` on older OpenGL drivers) are downscaled to fit texture limits.
+
+## Development
+
+Logic, layout, and metadata handling are shared in `src/core`; `src/platform/windows` and `src/platform/linux` only draw and talk to the system. [AGENTS.md](AGENTS.md) has the rules for changes, for people as well as for AI tools.
+
+```bash
+cargo check --all-targets --locked
+cargo test --locked
+```
 
 ## License
 
