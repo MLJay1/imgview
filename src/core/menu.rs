@@ -407,7 +407,11 @@ impl AppCore {
         let on_canvas = |item, checked| entry(config, item, checked, !grid);
         let filtered = self.is_list_narrowed();
         let several = self.folder_index.items.len() > 1;
-        let mut m = vec![action("Open File…", Action::OpenFile), MenuEntry::Separator];
+        let mut m = vec![action("Open File…", Action::OpenFile)];
+        if config.grid_views.has_library() {
+            m.push(action("Import from Memory Card…", Action::ImportPhotos));
+        }
+        m.push(MenuEntry::Separator);
         if config.grid_views.has_overview() {
             m.push(entry(config, FolderOverview, grid && self.library.is_none(), true));
         }

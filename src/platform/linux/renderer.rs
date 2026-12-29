@@ -496,7 +496,6 @@ pub struct RenderFrameParams<'a> {
     pub current_meta: Option<&'a ImageMeta>,
     pub anim_frame_info: Option<(usize, usize)>,
     pub histogram: Option<&'a HistogramData>,
-    pub toast_message: Option<&'a str>,
     pub tooltip: Option<&'a TooltipState>,
     pub popup_menu: Option<&'a PopupMenu>,
     pub interactive_motion: bool,
@@ -2393,28 +2392,6 @@ impl WgpuRenderer {
                     }
                 }
             }
-        }
-
-        // Toast
-        if let Some(msg) = p.toast_message {
-            let tw = (msg.chars().count() as f32 * 7.2 + 28.0).clamp(140.0, client_w_dip - 40.0);
-            let bot = if bottom_bar_h > 0.0 {
-                client_h_dip - bottom_bar_h - 14.0
-            } else {
-                client_h_dip - 20.0
-            };
-            let tr = DipRect::new((client_w_dip - tw) * 0.5, bot - 30.0, tw, 30.0);
-            push_rect(&mut rects, tr, full_clip, col_toast_bg, col_border, 15.0, 1.0);
-            texts.push(TextSpec {
-                text: msg.to_string(),
-                rect: tr,
-                clip: full_clip,
-                font_size_dip: 12.0,
-                color: txt_primary,
-                bold: false,
-                center_h: true,
-                center_v: true,
-            });
         }
 
         // In-canvas Popup Menu (right-click & hamburger)

@@ -1,7 +1,7 @@
 use crate::core::app::{
     AppCore, EditToast, OverviewCore, OverviewRatingOutcome, OverviewUndoOutcome,
     SearchKeyOutcome, SingleRatingOutcome, UndoSingleOutcome, OVERVIEW_REBUILD_DELAY_MS, PREFETCH_AHEAD, PREFETCH_PROMOTE_DELAY_MS,
-    RAPID_SCRUB_WINDOW_MS, SETTLE_HQ_DELAY_MS, TITLEBAR_THROTTLE_MS, TOAST_DURATION_MS,
+    RAPID_SCRUB_WINDOW_MS, SETTLE_HQ_DELAY_MS, TITLEBAR_THROTTLE_MS,
     TOOLTIP_DELAY_MS,
 };
 use crate::core::cache::{CacheKey, DecodeEvent, DecodeScheduler, PrefetchCandidate};
@@ -29,6 +29,7 @@ use crate::core::overview::{
 use crate::core::library::{LibraryMessage, SidebarOutcome, ViewChange};
 use crate::core::menu::{MenuCommand, MenuEntry};
 use crate::core::popup::{PopupOutcome, TaskMessage};
+use crate::core::toast::ToastState;
 use crate::core::rename::RenameJob;
 use crate::core::settings::SettingsHit;
 use crate::core::theme::Theme;
@@ -56,7 +57,7 @@ use crate::platform::windows::shell_ops::{
 use crate::core::ui::{
     compute_search_bar_layout, directional_scrub_thumb_indices, hit_test_sort_menu,
     overview_tooltip, prioritize_thumbnail_indices, toolbar_tooltip, GalleryDragState, SearchBarState,
-    SortMenuLayout, TextKey, ToastState, ToolbarIcon, ToolbarLayout, TooltipState, TrackpadScrollDetector,
+    SortMenuLayout, TextKey, ToolbarIcon, ToolbarLayout, TooltipState, TrackpadScrollDetector,
     GALLERY_HEIGHT_DIP, TOOLBAR_HEIGHT_DIP,
 };
 use std::cell::RefCell;
@@ -346,6 +347,8 @@ enum DeferredOp {
     OpenFileDialog,
     PickRustyFiles,
     PickLibraryFolder,
+    /// Title and where to start; for the import.
+    AskFolder(&'static str, Option<PathBuf>),
     ExportConfig,
     ImportConfig,
     ShowMenu {
@@ -536,9 +539,14 @@ impl WindowState {
 
     /// For problems with the user's files, which must be visible even with toasts turned off.
     fn show_warning(&mut self, msg: impl Into<String>) {
-        self.toast = Some(ToastState::show(msg));
+        self.set_toast(ToastState::show(msg));
+    }
+
+    fn set_toast(&mut self, toast: ToastState) {
+        let timer = toast.timer().as_millis() as u32;
+        self.toast = Some(toast);
         unsafe {
-            let _ = SetTimer(Some(self.hwnd), TIMER_TOAST_EXPIRE, TOAST_DURATION_MS as u32, None);
+            let _ = SetTimer(Some(self.hwnd), TIMER_TOAST_EXPIRE, timer, None);
         }
         self.invalidate();
     }
@@ -1378,6 +1386,7 @@ impl WindowState {
                 self.invalidate();
                 DeferredOp::PickFolder(op)
             }
+            PopupOutcome::AskFolder(title, start) => DeferredOp::AskFolder(title, start),
             PopupOutcome::FileOp(op) => {
                 self.invalidate();
                 self.start_file_op(op)
@@ -1389,6 +1398,10 @@ impl WindowState {
             }
             PopupOutcome::Toast(message) => {
                 self.show_toast(message);
+                DeferredOp::None
+            }
+            PopupOutcome::UndoToast(message) => {
+                self.set_toast(ToastState::with_undo(message));
                 DeferredOp::None
             }
         }
@@ -1465,7 +1478,6 @@ impl WindowState {
         let has_alpha = c.current_meta.as_ref().is_some_and(|m| m.has_alpha);
         let (w_dip, h_dip) = self.renderer.client_size_dip();
         let toolbar = c.toolbar_layout(w_dip);
-        let toast_message = c.active_toast_text().map(str::to_string);
         let compared = c.compare_frames(self.window_size());
         let overview = c.overview_frame(w_dip, h_dip).filter(|_| compared.is_none());
         // Nothing of the image is drawn below what covers the canvas.
@@ -1501,7 +1513,6 @@ impl WindowState {
             current_meta: c.current_meta.as_ref(),
             anim_frame_info: c.anim_frame_info(),
             histogram,
-            toast_message: toast_message.as_deref(),
             tooltip: c.active_tooltip.as_ref(),
             interactive_motion: c.interactive_motion,
             status_hint: c.status_hint.as_deref().filter(|_| !covered),
@@ -1638,6 +1649,11 @@ impl WindowState {
             }
         }
         if action == Action::UndoMetadata
+            && let Some(outcome) = self.core.undo_folder_removal()
+        {
+            return self.apply_popup_outcome(outcome);
+        }
+        if action == Action::UndoMetadata
             && let Some(op) = self.core.undo_rename()
         {
             return self.start_file_op(op);
@@ -1676,6 +1692,7 @@ impl WindowState {
                 self.invalidate();
                 DeferredOp::None
             }
+            Action::ImportPhotos => self.open_import(),
             Action::TogglePairs => {
                 let message = self.core.toggle_pairs();
                 self.rebuild_gallery_filter_and_search();
@@ -2354,6 +2371,28 @@ impl WindowState {
         }
     }
 
+    /// Opens the import, for which the library has to be open, or stops the one that is running.
+    fn open_import(&mut self) -> DeferredOp {
+        if let Some(message) = self.core.cancel_import() {
+            self.show_warning(message);
+            return DeferredOp::None;
+        }
+        if !self.config.grid_views.has_library() {
+            self.show_warning("Photos are imported into the library, which is turned off in Settings");
+            return DeferredOp::None;
+        }
+        let op = if self.library.is_none() {
+            self.change_view(Action::ToggleLibrary)
+        } else {
+            DeferredOp::None
+        };
+        if self.library.is_some() {
+            self.core.open_import();
+            self.invalidate();
+        }
+        op
+    }
+
     fn open_library(&mut self, selection: Selection) -> DeferredOp {
         if self.overview.take().is_some() {
             self.renderer.clear_overview_thumbnails();
@@ -2534,6 +2573,7 @@ impl WindowState {
             | Action::TogglePairs
             | Action::RenameFiles
             | Action::Export
+            | Action::ImportPhotos
             | Action::FindIdentical
             | Action::FindSimilar
             | Action::SelectExtraCopies
@@ -2662,7 +2702,7 @@ impl WindowState {
     fn overview_mouse_down(&mut self, x_dip: f32, y_dip: f32, wparam: WPARAM, double: bool) -> DeferredOp {
         let (ctrl, shift) = ((wparam.0 & 0x0008) != 0, (wparam.0 & 0x0004) != 0);
         let (client_w_dip, client_h_dip) = self.renderer.client_size_dip();
-        match self.core.sidebar_click(client_w_dip, client_h_dip, x_dip, y_dip) {
+        match self.core.sidebar_click(client_w_dip, client_h_dip, x_dip, y_dip, double) {
             SidebarOutcome::Outside => {}
             SidebarOutcome::Redraw => {
                 self.invalidate();
@@ -2673,8 +2713,13 @@ impl WindowState {
                 return DeferredOp::SetTitle(self.format_current_title());
             }
             SidebarOutcome::PickFolder => return DeferredOp::PickLibraryFolder,
+            SidebarOutcome::Import => return self.handle_action(Action::ImportPhotos),
             SidebarOutcome::Toast(message) => {
                 self.show_toast(message);
+                return DeferredOp::None;
+            }
+            SidebarOutcome::UndoToast(message) => {
+                self.set_toast(ToastState::with_undo(message));
                 return DeferredOp::None;
             }
         }
@@ -2863,8 +2908,15 @@ impl WindowState {
             }
             return self.format_current_title();
         }
+        if let FileOpKind::Import(job) = &op.kind {
+            if let Some(message) = self.core.finish_import(job, result.err()) {
+                self.show_warning(message);
+            }
+            self.invalidate();
+            return self.format_current_title();
+        }
         let removed = match op.kind {
-            FileOpKind::Rename(_) | FileOpKind::Export(_) => return self.format_current_title(),
+            FileOpKind::Rename(_) | FileOpKind::Export(_) | FileOpKind::Import(_) => return self.format_current_title(),
             FileOpKind::Copy(_) => HashSet::new(),
             FileOpKind::Move(_) | FileOpKind::Recycle => op.removed_paths(),
         };
@@ -2937,9 +2989,7 @@ impl WindowState {
     /// background, so for those it disappears right away.
     fn request_close(&mut self) -> DeferredOp {
         self.closing = true;
-        if let Some(export) = &self.running_export {
-            export.cancel();
-        }
+        self.core.cancel_background_jobs();
         if self.file_op_running || self.pending_file_op.is_some() {
             self.show_warning("Closing as soon as the files are done…");
             return DeferredOp::None;
@@ -2960,9 +3010,7 @@ impl WindowState {
 
     /// Windows is about to log off or shut down. Returns whether it may go ahead.
     fn prepare_shutdown(&mut self) -> bool {
-        if let Some(export) = &self.running_export {
-            export.cancel();
-        }
+        self.core.cancel_background_jobs();
         let reason = if self.file_op_running || self.pending_file_op.is_some() {
             w!("Images are still being moved, copied or deleted.")
         } else if !self.meta_worker.wait_for_writes(SHUTDOWN_SAVE_TIME) {
@@ -3912,7 +3960,10 @@ unsafe extern "system" fn wnd_proc(
             let (x_dip, y_dip) = state.px_to_dip(pt.0, pt.1);
             let (client_w_dip, client_h_dip) = state.renderer.client_size_dip();
 
-            if state.settings.open {
+            if let Some(outcome) = state.core.toast_click(client_w_dip, client_h_dip, x_dip, y_dip) {
+                let op = state.apply_popup_outcome(outcome);
+                (Some(LRESULT(0)), op)
+            } else if state.settings.open {
                 let op = state.handle_settings_click(x_dip, y_dip);
                 (Some(LRESULT(0)), op)
             } else if state.sort_menu.open {
@@ -5079,6 +5130,15 @@ fn execute_deferred(hwnd: HWND, cell: &Rc<RefCell<WindowState>>, deferred: Defer
                 let mut st = cell.borrow_mut();
                 let message = st.core.add_library_folder(folder);
                 st.show_toast(message);
+            }
+        }
+        DeferredOp::AskFolder(title, start) => {
+            if let Some(folder) = pick_folder_dialog(hwnd, title, start.as_deref())
+                && is_window_alive(cell)
+            {
+                let mut st = cell.borrow_mut();
+                st.core.import_folder_chosen(folder);
+                st.invalidate();
             }
         }
         DeferredOp::PickFolder(op) => {

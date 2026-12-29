@@ -6,7 +6,8 @@
 
 use crate::core::app::AppCore;
 use crate::core::catalog::short_hash;
-use crate::core::decode::{format_system_time_utc_approx, read_capture_info};
+use crate::core::dates::is_date;
+use crate::core::decode::{contain_decoder_panic, format_system_time_utc_approx, read_capture_info};
 use crate::core::overview::{base_len, fold_name, FileOp, FileOpKind};
 use crate::core::paint::{Ink, Panel, Shape, TextStyle};
 use crate::core::popup::{PopupOutcome, TaskMessage};
@@ -28,11 +29,39 @@ type Renames = Vec<(PathBuf, PathBuf)>;
 
 /// The files of one picture: images first, then sidecars.
 #[derive(Debug, Clone, Default)]
-struct Picture {
-    files: Vec<PathBuf>,
+pub(crate) struct Picture {
+    pub(crate) files: Vec<PathBuf>,
     /// `2026/05/01 12:30:00`; the file date if the image has none.
-    taken: String,
-    camera: String,
+    pub(crate) taken: String,
+    pub(crate) camera: String,
+}
+
+impl Picture {
+    /// Reads date and camera from the first file that has them. Blocking.
+    pub(crate) fn read_capture_info(&mut self) {
+        for file in &self.files {
+            let (taken, shot) = contain_decoder_panic(Default::default(), || {
+                let embedded = crate::core::metadata::read_metadata_and_exif(file).ok().and_then(|m| m.1);
+                read_capture_info(file, embedded.as_deref())
+            });
+            if self.taken.is_empty() {
+                self.taken = taken.filter(|date| is_date(date)).unwrap_or_default();
+            }
+            if self.camera.is_empty() {
+                self.camera = shot.camera;
+            }
+            if !self.taken.is_empty() {
+                break;
+            }
+        }
+        if self.taken.is_empty() {
+            self.taken = std::fs::metadata(&self.files[0])
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(format_system_time_utc_approx)
+                .unwrap_or_default();
+        }
+    }
 }
 
 /// Everything about the selected files that has to be read from disk.
@@ -77,28 +106,7 @@ impl RenameSource {
                 }
             }
         }
-        for picture in &mut pictures {
-            for file in &picture.files {
-                let embedded = crate::core::metadata::read_metadata_and_exif(file).ok().and_then(|m| m.1);
-                let (taken, shot) = read_capture_info(file, embedded.as_deref());
-                if picture.taken.is_empty() {
-                    picture.taken = taken.unwrap_or_default();
-                }
-                if picture.camera.is_empty() {
-                    picture.camera = shot.camera;
-                }
-                if !picture.taken.is_empty() {
-                    break;
-                }
-            }
-            if picture.taken.is_empty() {
-                picture.taken = std::fs::metadata(&picture.files[0])
-                    .and_then(|m| m.modified())
-                    .ok()
-                    .and_then(format_system_time_utc_approx)
-                    .unwrap_or_default();
-            }
-        }
+        pictures.iter_mut().for_each(Picture::read_capture_info);
         Self { pictures, taken_names }
     }
 
@@ -138,7 +146,7 @@ impl RenameSource {
 }
 
 #[derive(Debug, PartialEq)]
-enum Part {
+pub(crate) enum Part {
     Text(String),
     /// Characters of the capture date.
     Date(std::ops::Range<usize>),
@@ -149,7 +157,7 @@ enum Part {
     Folder,
 }
 
-fn parse_pattern(pattern: &str) -> Result<Vec<Part>, String> {
+pub(crate) fn parse_pattern(pattern: &str) -> Result<Vec<Part>, String> {
     let mut parts = Vec::new();
     let mut rest = pattern.trim();
     if rest.is_empty() {
@@ -197,7 +205,7 @@ fn parse_pattern(pattern: &str) -> Result<Vec<Part>, String> {
 }
 
 /// `index` counts the pictures from 0.
-fn expand(parts: &[Part], picture: &Picture, index: usize) -> String {
+pub(crate) fn expand(parts: &[Part], picture: &Picture, index: usize) -> String {
     let clean = |text: &str| -> String {
         text.chars().map(|c| if is_forbidden(c) { '-' } else { c }).collect()
     };
@@ -228,7 +236,7 @@ fn is_forbidden(c: char) -> bool {
     c.is_control() || r#"\/:*?"<>|"#.contains(c)
 }
 
-fn check_name(base: &str) -> Result<(), String> {
+pub(crate) fn check_name(base: &str) -> Result<(), String> {
     if let Some(c) = base.chars().find(|&c| is_forbidden(c)) {
         return Err(format!("{c} is not allowed in file names"));
     }
@@ -285,7 +293,7 @@ pub(crate) fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
 }
 
 /// Renames all files of a picture, or none of them.
-fn rename_picture(files: &Renames) -> std::io::Result<()> {
+pub(crate) fn rename_picture(files: &Renames) -> std::io::Result<()> {
     for (i, (from, to)) in files.iter().enumerate() {
         if from == to {
             continue;
@@ -300,7 +308,7 @@ fn rename_picture(files: &Renames) -> std::io::Result<()> {
     Ok(())
 }
 
-fn file_label(path: &Path) -> String {
+pub(crate) fn file_label(path: &Path) -> String {
     path.file_name().unwrap_or_default().to_string_lossy().into_owned()
 }
 
@@ -391,7 +399,7 @@ fn rename_all(plan: &[Renames]) -> (Vec<Renames>, Vec<String>) {
     (done, errors)
 }
 
-fn explain(e: &Error) -> String {
+pub(crate) fn explain(e: &Error) -> String {
     match e.kind() {
         ErrorKind::AlreadyExists => "the new name is already in use".into(),
         ErrorKind::NotFound => "the file no longer exists".into(),

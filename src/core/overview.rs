@@ -9,6 +9,7 @@ use crate::core::folder::GalleryFilter;
 use crate::core::metadata::{ImageRatingMeta, PICK_ACCEPTED, PICK_NONE, PICK_REJECTED};
 use crate::core::tags::ColorLabel;
 use crate::core::export::ExportJob;
+use crate::core::import::ImportJob;
 use crate::core::rename::RenameJob;
 use crate::core::ui::{DipRect, GalleryItemLayout};
 use std::collections::{HashMap, HashSet};
@@ -759,6 +760,8 @@ pub enum FileOpKind {
     Rename(Arc<RenameJob>),
     /// Copies in another format or size are saved.
     Export(Arc<ExportJob>),
+    /// Photos of a memory card are copied into the library.
+    Import(Arc<ImportJob>),
 }
 
 /// A batch file operation on images the user selected.
@@ -776,6 +779,7 @@ impl FileOp {
         match &self.kind {
             FileOpKind::Rename(job) => Some(Box::new(|| job.run())),
             FileOpKind::Export(job) => Some(Box::new(|| job.run())),
+            FileOpKind::Import(job) => Some(Box::new(|| job.run())),
             FileOpKind::Move(_) | FileOpKind::Copy(_) | FileOpKind::Recycle => None,
         }
     }
@@ -821,6 +825,7 @@ impl FileOp {
             FileOpKind::Copy(d) => format!("Copied {what} to {}", folder(d)),
             FileOpKind::Rename(_) => format!("Renamed {what}"),
             FileOpKind::Export(_) => format!("Exported {what}"),
+            FileOpKind::Import(_) => format!("Imported {what}"),
             #[cfg(windows)]
             FileOpKind::Recycle => format!("Moved {what} to Recycle Bin"),
             #[cfg(not(windows))]
@@ -889,7 +894,7 @@ impl FileOp {
                 let goes_along = match (&self.kind, sibling) {
                     (FileOpKind::Copy(_), _) | (_, None) => true,
                     (FileOpKind::Move(_) | FileOpKind::Rename(_), Some(raw_stays)) => is_raw_extension(p) && !raw_stays,
-                    (FileOpKind::Recycle | FileOpKind::Export(_), Some(_)) => false,
+                    (FileOpKind::Recycle | FileOpKind::Export(_) | FileOpKind::Import(_), Some(_)) => false,
                 };
                 if goes_along
                     && let Some(shared) = sidecars.remove(&format!("{}.xmp", fold_name(stem)))

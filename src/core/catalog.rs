@@ -7,6 +7,7 @@ use crate::core::config::{SortKey, SortOrder};
 use crate::core::dates::{date_label, day_number, file_date, is_date, Days};
 use crate::core::decode::{contain_decoder_panic, is_supported_extension, read_capture_info};
 use crate::core::folder::natural_cmp_fallback;
+use crate::core::library_folders::LibraryFolders;
 use crate::core::metadata::{read_metadata_and_exif, ImageRatingMeta};
 use crate::core::shot::{Setting, Shot, ShotRange};
 use crate::core::tags::{ColorLabel, TagSet};
@@ -297,8 +298,8 @@ fn list_dir(dir: &Path) -> io::Result<Vec<DirItem>> {
     Ok(out)
 }
 
-fn is_skipped_dir(name: &str) -> bool {
-    name.starts_with('.') || name.starts_with('$') || name == "System Volume Information"
+pub(crate) fn is_skipped_dir(name: &str) -> bool {
+    name.starts_with(['.', '$']) || name.eq_ignore_ascii_case("System Volume Information")
 }
 
 /// Reads what the index keeps of one image. Blocking.
@@ -460,8 +461,18 @@ pub enum CatalogEvent {
     Changed(Vec<PathBuf>),
 }
 
+/// For finding out whether a photo is in the library already.
+#[derive(Debug, Clone)]
+pub struct KnownPhoto {
+    pub path: PathBuf,
+    pub size: u64,
+    pub taken: String,
+}
+
 enum Command {
-    SetRoots(Vec<PathBuf>),
+    /// Answered when all folders have been looked at.
+    List(Sender<Vec<KnownPhoto>>),
+    SetFolders(LibraryFolders),
     Show(Query),
     Rescan,
     /// These images are gone.
@@ -494,7 +505,7 @@ fn clock_ms() -> u64 {
 impl CatalogWorker {
     pub fn start(
         index_file: Option<PathBuf>,
-        roots: Vec<PathBuf>,
+        folders: LibraryFolders,
         on_event: impl Fn(CatalogEvent) + Send + 'static,
     ) -> Self {
         let (commands, inbox) = channel();
@@ -506,7 +517,7 @@ impl CatalogWorker {
             Worker {
                 index,
                 index_file,
-                roots,
+                folders,
                 inbox,
                 on_event: Box::new(on_event),
                 pause_until: pause,
@@ -519,6 +530,7 @@ impl CatalogWorker {
                 refresh: HashSet::new(),
                 own_writes: HashSet::new(),
                 pass_again: false,
+                asked: Vec::new(),
                 progress: None,
                 view_due: false,
                 last_view: Instant::now(),
@@ -530,8 +542,8 @@ impl CatalogWorker {
         Self { commands, pause_until, stop }
     }
 
-    pub fn set_roots(&self, roots: Vec<PathBuf>) {
-        let _ = self.commands.send(Command::SetRoots(roots));
+    pub fn set_folders(&self, folders: LibraryFolders) {
+        let _ = self.commands.send(Command::SetFolders(folders));
     }
 
     pub fn show(
@@ -556,6 +568,13 @@ impl CatalogWorker {
         let _ = self.commands.send(Command::Forget(paths));
     }
 
+    /// Everything in the library, as soon as it is up to date. Fails if it closes before.
+    pub fn known_photos(&self) -> Receiver<Vec<KnownPhoto>> {
+        let (reply, answer) = channel();
+        let _ = self.commands.send(Command::List(reply));
+        answer
+    }
+
     /// Leaves the disk to the viewer for a moment.
     pub fn pause_briefly(&self) {
         self.pause_until.store(clock_ms() + 600, Atomic::Relaxed);
@@ -571,7 +590,7 @@ impl Drop for CatalogWorker {
 struct Worker {
     index: Index,
     index_file: Option<PathBuf>,
-    roots: Vec<PathBuf>,
+    folders: LibraryFolders,
     inbox: Receiver<Command>,
     on_event: Box<dyn Fn(CatalogEvent) + Send>,
     pause_until: Arc<AtomicU64>,
@@ -589,6 +608,8 @@ struct Worker {
     refresh: HashSet<PathBuf>,
     own_writes: HashSet<PathBuf>,
     pass_again: bool,
+    /// Waiting for the end of this pass.
+    asked: Vec<Sender<Vec<KnownPhoto>>>,
     progress: Option<usize>,
     view_due: bool,
     last_view: Instant,
@@ -629,6 +650,10 @@ impl Worker {
                 self.save();
             }
         }
+        // Until now, a folder taken out of the library could come back without reading it again.
+        let before = self.index.folders.len();
+        self.index.folders.retain(|dir, _| self.folders.contains(dir) || self.extra.contains_key(dir));
+        self.unsaved |= self.index.folders.len() != before;
         self.save();
         // After the work, where it delays nothing.
         if self.index_file.is_some() && !cfg!(test) {
@@ -663,8 +688,15 @@ impl Worker {
                 }
             };
             match command {
-                Command::SetRoots(roots) => {
-                    self.roots = roots;
+                Command::List(reply) => {
+                    self.asked.push(reply);
+                    if self.progress.is_none() {
+                        self.answer();
+                    }
+                }
+                Command::SetFolders(folders) => {
+                    self.folders = folders;
+                    self.verified.retain(|dir| self.folders.contains(dir));
                     self.follow_album();
                     self.start_pass();
                     self.send_view();
@@ -715,18 +747,10 @@ impl Worker {
     /// read for it.
     fn follow_album(&mut self) -> Vec<PathBuf> {
         let album = self.query.as_ref().and_then(|q| q.album.clone()).unwrap_or_default();
-        let roots: Vec<String> = self.roots.iter().map(|root| path_key(root)).collect();
-        let in_library = |dir: &Path| {
-            let dir = path_key(dir);
-            roots.iter().any(|root| {
-                Path::new(&dir)
-                    .strip_prefix(root)
-                    .is_ok_and(|rest| !rest.iter().any(|name| is_skipped_dir(&name.to_string_lossy())))
-            })
-        };
+        let folders = self.folders.keyed();
         let extra: HashMap<PathBuf, HashSet<String>> = album
             .folders()
-            .filter(|(dir, _)| !in_library(dir))
+            .filter(|(dir, _)| !folders.contains(Path::new(&path_key(dir))))
             .map(|(dir, images)| (dir.clone(), images.keys().cloned().collect()))
             .collect();
         let new = extra.iter().filter(|(dir, names)| self.extra.get(*dir) != Some(names));
@@ -739,8 +763,27 @@ impl Worker {
         new
     }
 
+    fn answer(&mut self) {
+        if self.asked.is_empty() {
+            return;
+        }
+        let folders = self.index.folders.iter().filter(|(dir, _)| self.folders.contains(dir));
+        let known: Vec<KnownPhoto> = folders
+            .flat_map(|(dir, photos)| {
+                photos.iter().map(|photo| KnownPhoto {
+                    path: dir.join(&photo.name),
+                    size: photo.stamps[0].0,
+                    taken: photo.taken.clone(),
+                })
+            })
+            .collect();
+        for reply in self.asked.drain(..) {
+            let _ = reply.send(known.clone());
+        }
+    }
+
     fn start_pass(&mut self) {
-        self.queue = top_level(&self.roots).into_iter().chain(self.extra.keys().cloned()).collect();
+        self.queue = top_level(&self.folders.shown).into_iter().chain(self.extra.keys().cloned()).collect();
         self.progress = Some(0);
         if self.queue.is_empty() {
             self.finish_pass();
@@ -750,19 +793,12 @@ impl Worker {
     }
 
     fn finish_pass(&mut self) {
-        // Folders outside the library are forgotten, but not those of an unplugged drive.
-        let roots = std::mem::take(&mut self.roots);
-        let before = self.index.folders.len();
-        self.index.folders.retain(|dir, _| {
-            roots.iter().any(|root| dir.starts_with(root)) || self.extra.contains_key(dir)
-        });
-        self.unsaved |= self.index.folders.len() != before;
-        self.roots = roots;
         if std::mem::take(&mut self.pass_again) {
             self.start_pass();
             return;
         }
         self.progress = None;
+        self.answer();
         // Counts of folders that turned out to be empty, and which files are up to date now.
         self.view_due = true;
         (self.on_event)(CatalogEvent::Progress(None));
@@ -788,7 +824,7 @@ impl Worker {
                 return;
             }
             Err(e) => {
-                if self.roots.iter().any(|r| r == dir) {
+                if self.folders.shown.iter().any(|r| r == dir) {
                     self.view_due |= self.offline.insert(dir.to_path_buf());
                 } else if e.kind() == io::ErrorKind::NotFound {
                     self.forget_below(dir, |_| false);
@@ -800,11 +836,14 @@ impl Worker {
         if with_subfolders {
             let subdirs: HashSet<PathBuf> = items
                 .iter()
-                .filter(|i| i.is_dir && !is_skipped_dir(&i.name))
+                .filter(|i| i.is_dir)
                 .map(|i| dir.join(&i.name))
                 .collect();
             self.forget_below(dir, |child| subdirs.contains(child));
-            self.queue.extend(subdirs);
+            self.queue.extend(subdirs.into_iter().filter(|child| self.folders.leads_to(child)));
+        }
+        if only.is_none() && !self.folders.contains(dir) {
+            return;
         }
 
         let fold = |name: &str| if cfg!(windows) { name.to_lowercase() } else { name.to_string() };
@@ -936,7 +975,7 @@ impl Worker {
         self.view_due = false;
         self.last_view = Instant::now();
         let Some(query) = &self.query else { return };
-        let mut view = build_view(&self.index, &self.roots, &self.offline, &self.extra, query);
+        let mut view = build_view(&self.index, &self.folders, &self.offline, &self.extra, query);
         view.query_id = query.id;
         view.unverified = view
             .items
@@ -1055,7 +1094,7 @@ pub fn tag_nodes<'a>(images: impl Iterator<Item = &'a TagSet>, chosen: &[String]
 /// kinds into account, so it always is what choosing only that one would show.
 fn build_view<'a>(
     index: &'a Index,
-    roots: &[PathBuf],
+    library: &LibraryFolders,
     offline: &HashSet<PathBuf>,
     extra: &HashMap<PathBuf, HashSet<String>>,
     query: &Query,
@@ -1137,7 +1176,7 @@ fn build_view<'a>(
         }
         in_others
     };
-    let roots = top_level(roots);
+    let roots = top_level(&library.shown);
     for root in &roots {
         let is_offline = offline.contains(root);
         let mut folders = Counts { exact_case: !cfg!(windows), ..Default::default() };
@@ -1146,7 +1185,9 @@ fn build_view<'a>(
             .folders
             .range(root.clone()..)
             .take_while(|(dir, _)| dir.starts_with(root))
-            .filter(|(dir, _)| !is_offline && !extra.contains_key(*dir));
+            .filter(|(dir, _)| {
+                !is_offline && !extra.contains_key(*dir) && library.contains(dir)
+            });
         for (dir, photos) in below {
             let in_others = look_in(dir, photos);
             view.total += in_others;
@@ -1292,8 +1333,9 @@ mod tests {
         fn open(dir: &Path) -> (CatalogWorker, Receiver<CatalogEvent>) {
             let (send, events) = channel();
             let index = dir.join("cache/index.json");
+            let folders = LibraryFolders { shown: vec![dir.join("photos")], hidden: Vec::new() };
             let worker =
-                CatalogWorker::start(Some(index), vec![dir.join("photos")], move |e| {
+                CatalogWorker::start(Some(index), folders, move |e| {
                     let _ = send.send(e);
                 });
             (worker, events)
@@ -1489,6 +1531,45 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_taken_out_disappears_and_comes_back() {
+        let mut lib = Lib::new("hide");
+        let photos = lib.dir.join("photos");
+        let all = LibraryFolders { shown: vec![photos.clone()], hidden: Vec::new() };
+        let mut folders = all.clone();
+        lib.show(&Selection::default(), SortKey::Name);
+        folders.remove(&photos.join("2026"));
+        lib.worker.set_folders(folders.clone());
+        let (view, _) = lib.show(&Selection::default(), SortKey::Name);
+        assert_eq!((Lib::names(&view), view.total), (vec!["c.jpg".to_string()], 1));
+        let removed = Facet::Folder(photos.join("2026"));
+        assert!(!view.nodes.iter().any(|n| n.facet == removed));
+        // One folder inside it is wanted after all, and is found below its parents.
+        folders.add(&photos.join("2026/trip"));
+        lib.worker.set_folders(folders.clone());
+        let (view, _) = lib.show(&Selection::default(), SortKey::Name);
+        assert_eq!(Lib::names(&view), ["b.png", "c.jpg"]);
+        assert_eq!((node(&view, "2026").count, node(&view, "trip").count), (1, 1));
+        // The images of an album are shown wherever they are.
+        lib.album = Some(vec![photos.join("2026/a9.jpg")]);
+        let album = Selection { album: Some("Best".into()), ..Default::default() };
+        assert_eq!(Lib::names(&lib.show(&album, SortKey::Name).0), ["a9.jpg"]);
+        lib.album = None;
+        lib.worker.set_folders(all);
+        let (view, changed) = lib.show(&Selection::default(), SortKey::Name);
+        assert_eq!((view.items.len(), changed.len()), (4, 0));
+        assert!(view.unverified.is_empty());
+
+        folders.remove(&photos.join("2026"));
+        lib.worker.set_folders(folders);
+        lib.show(&Selection::default(), SortKey::Name);
+        lib.worker.stop.store(true, Atomic::Release);
+        lib.worker.rescan();
+        std::thread::sleep(Duration::from_millis(200));
+        let index = Index::load(&lib.dir.join("cache/index.json"));
+        assert_eq!(index.folders.into_keys().collect::<Vec<_>>(), [photos.join("old")]);
+    }
+
+    #[test]
     fn an_unplugged_folder_is_hidden_but_not_forgotten() {
         let mut lib = Lib::new("offline");
         let (photos, away) = (lib.dir.join("photos"), lib.dir.join("away"));
@@ -1517,6 +1598,7 @@ mod tests {
             meta: Some(ImageRatingMeta::default()),
         };
         let root = PathBuf::from("root");
+        let folders = LibraryFolders { shown: vec![root.clone()], hidden: Vec::new() };
         let index = Index {
             version: INDEX_VERSION,
             folders: BTreeMap::from([(
@@ -1531,7 +1613,7 @@ mod tests {
         let view = |selection: &Selection, key| {
             let order = SortOrder { key, descending: false };
             let query = Query { id: 0, selection: selection.clone(), album: None, order };
-            build_view(&index, std::slice::from_ref(&root), &HashSet::new(), &HashMap::new(), &query)
+            build_view(&index, &folders, &HashSet::new(), &HashMap::new(), &query)
         };
         let all = view(&Selection::default(), SortKey::DateTaken);
         assert_eq!(Lib::names(&all), ["b", "c", "a"]);

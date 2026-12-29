@@ -99,7 +99,7 @@ pub fn run_file_op(
     let missing = files.len() < op.paths.len() + sidecars.len();
     let done = match &op.kind {
         FileOpKind::Recycle => recycle(hwnd, &files)?,
-        FileOpKind::Rename(_) | FileOpKind::Export(_) => true,
+        FileOpKind::Rename(_) | FileOpKind::Export(_) | FileOpKind::Import(_) => true,
         FileOpKind::Move(dest) => transfer(hwnd, &files, dest, false, moved, on_check)?,
         FileOpKind::Copy(dest) => transfer(hwnd, &files, dest, true, moved, on_check)?,
     };

@@ -116,7 +116,7 @@ impl AppCore {
     /// Settings from a file that doesn't mention any library folders leave the present ones alone.
     pub fn replace_config(&mut self, mut config: AppConfig) {
         if config.library_folders.is_empty() {
-            config.library_folders = std::mem::take(&mut self.config.library_folders);
+            config.set_library(self.config.library());
         }
         self.config = config;
         self.folder_index.follow_config(&self.config);

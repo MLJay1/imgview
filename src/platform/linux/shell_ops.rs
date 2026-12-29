@@ -24,7 +24,7 @@ where
         let result = match &op.kind {
             FileOpKind::Move(dest) => summarize(transfer_files(&files, dest, false, &mut moved)),
             FileOpKind::Copy(dest) => summarize(transfer_files(&files, dest, true, &mut moved)),
-            FileOpKind::Rename(_) | FileOpKind::Export(_) => Ok(()),
+            FileOpKind::Rename(_) | FileOpKind::Export(_) | FileOpKind::Import(_) => Ok(()),
             FileOpKind::Recycle => {
                 // One missing file would make the whole batch fail.
                 files.retain(|f| f.symlink_metadata().is_ok());

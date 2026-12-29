@@ -63,6 +63,9 @@ pub struct BrowseState {
     folded: HashSet<&'static str>,
     /// First visible row of every column.
     first_rows: [usize; 3],
+    /// The panel doesn't get smaller while it is open: choices make entries of other columns
+    /// disappear, and it would shrink away from below the mouse.
+    min_rows: usize,
     /// Column the mouse is over.
     column: usize,
     hovered: Option<BrowseHit>,
@@ -74,6 +77,7 @@ impl BrowseState {
         self.open = false;
         self.nodes.clear();
         self.hovered = None;
+        self.min_rows = 0;
     }
 }
 
@@ -229,7 +233,7 @@ impl AppCore {
             dropdown_origin(&toolbar, ToolbarIcon::Browse, w, client_w_dip, self.is_toolbar_shown());
         let room = (client_h_dip - top - HEAD_H - FOOT_H - 8.0) / ROW_H;
         let longest = (0..columns).map(|c| self.browse_rows(c).len()).max().unwrap_or(0);
-        let rows = (room.max(3.0) as usize).min(longest.clamp(MIN_ROWS, MAX_ROWS));
+        let rows = (room.max(3.0) as usize).min(longest.clamp(MIN_ROWS.max(self.browse.min_rows), MAX_ROWS));
         let list_h = rows as f32 * ROW_H;
         let column_w = (w - PAD) / columns as f32 - PAD;
         let lists = (0..columns)
@@ -248,6 +252,12 @@ impl AppCore {
         }
     }
 
+    /// First row shown in a column; the list may have become shorter since it was scrolled.
+    fn browse_first_row(&self, column: usize, visible: usize) -> usize {
+        let max = self.browse_rows(column).len().saturating_sub(visible);
+        self.browse.first_rows[column].min(max)
+    }
+
     fn browse_hit(&self, w: f32, h: f32, x: f32, y: f32) -> Option<BrowseHit> {
         let layout = self.browse_layout(w, h);
         if layout.clear.contains(x, y) {
@@ -256,7 +266,7 @@ impl AppCore {
         let column = layout.lists.iter().position(|list| list.contains(x, y))?;
         let slot = ((y - layout.lists[column].top) / ROW_H) as usize;
         let rows = self.browse_rows(column);
-        let node = match *rows.get(self.browse.first_rows[column] + slot)? {
+        let node = match *rows.get(self.browse_first_row(column, layout.rows) + slot)? {
             BrowseRow::Heading(heading) => return Some(BrowseHit::Heading(heading)),
             BrowseRow::Node(node) => node,
         };
@@ -271,6 +281,7 @@ impl AppCore {
     /// Updates what the mouse points at; `true` to redraw.
     pub fn browse_hover(&mut self, w: f32, h: f32, x: f32, y: f32) -> bool {
         let layout = self.browse_layout(w, h);
+        self.browse.min_rows = layout.rows;
         if let Some(column) = layout.lists.iter().position(|list| x < list.right + PAD * 0.5) {
             self.browse.column = column;
         }
@@ -283,8 +294,8 @@ impl AppCore {
         let visible = self.browse_layout(w, h).rows;
         let column = self.browse.column.min(self.browse_columns() - 1);
         let max = self.browse_rows(column).len().saturating_sub(visible);
-        let first = &mut self.browse.first_rows[column];
-        *first = first.saturating_add_signed(rows).min(max);
+        let first = self.browse_first_row(column, visible);
+        self.browse.first_rows[column] = first.saturating_add_signed(rows).min(max);
     }
 
     pub fn browse_key(&mut self, key: &TextKey) -> PopupOutcome {
@@ -295,6 +306,7 @@ impl AppCore {
     }
 
     pub fn browse_click(&mut self, w: f32, h: f32, x: f32, y: f32) -> PopupOutcome {
+        self.browse.min_rows = self.browse_layout(w, h).rows;
         match self.browse_hit(w, h, x, y) {
             Some(BrowseHit::Clear) => {
                 self.folder_index.filter.tags.clear();
@@ -361,7 +373,7 @@ impl AppCore {
             if rows.is_empty() {
                 p.text(layout.row(column, 0), nothing, TextStyle::Small, Ink::Dim);
             }
-            let first = self.browse.first_rows[column].min(rows.len().saturating_sub(layout.rows));
+            let first = self.browse_first_row(column, layout.rows);
             for (slot, row) in rows.iter().skip(first).take(layout.rows).enumerate() {
                 let r = layout.row(column, slot);
                 match row {

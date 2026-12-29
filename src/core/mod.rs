@@ -16,6 +16,8 @@ pub mod export;
 pub mod folder;
 pub mod histogram;
 pub mod library;
+pub mod library_folders;
+pub mod import;
 pub mod menu;
 pub mod metadata;
 pub mod overview;
@@ -31,6 +33,7 @@ pub mod tags;
 pub mod theme;
 pub mod thumb_cache;
 pub mod thumbnails;
+pub mod toast;
 pub mod ui;
 #[cfg(target_os = "linux")]
 pub mod xattr;

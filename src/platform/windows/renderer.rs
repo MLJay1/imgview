@@ -255,7 +255,6 @@ pub struct RenderFrameParams<'a> {
     pub current_meta: Option<&'a ImageMeta>,
     pub anim_frame_info: Option<(usize, usize)>,
     pub histogram: Option<&'a HistogramData>,
-    pub toast_message: Option<&'a str>,
     pub tooltip: Option<&'a TooltipState>,
     pub interactive_motion: bool,
     pub status_hint: Option<&'a str>,
@@ -1435,7 +1434,6 @@ impl D2DRenderer {
             || !p.panels.is_empty()
             || p.search_bar.open
             || p.info_hud_visible
-            || p.toast_message.is_some()
             || p.tooltip.is_some()
             || p.overview.is_some()
         {
@@ -1592,10 +1590,6 @@ impl D2DRenderer {
 
             for panel in p.panels {
                 self.draw_panel(panel);
-            }
-
-            if let Some(toast) = p.toast_message {
-                self.draw_toast(client_w_dip, client_h_dip, bottom_bar_h, p.search_bar.open, toast);
             }
 
             if let Some(tip) = p.tooltip {
@@ -2234,6 +2228,7 @@ impl D2DRenderer {
             Ink::Backdrop => &d.modal_backdrop_brush,
             Ink::Knob => self.color_brush(self.theme.knob),
             Ink::Canvas => self.color_brush(self.theme.canvas_muted),
+            Ink::Toast => &d.toast_bg_brush,
             Ink::Rgb([r, g, b]) => self.color_brush([r, g, b, 1.0]),
         }
     }
@@ -2490,45 +2485,6 @@ impl D2DRenderer {
                 );
                 y += line_h;
             }
-        }
-    }
-
-    unsafe fn draw_toast(
-        &self,
-        client_w_dip: f32,
-        client_h_dip: f32,
-        bottom_bar_h: f32,
-        search_open: bool,
-        message: &str,
-    ) {
-        let Some(tr) = &self.text_res else {
-            return;
-        };
-        let ctx = &self.dev.d2d_context;
-        let max_pill_w = (client_w_dip - 40.0).max(160.0);
-        let pill_w = ((message.chars().count() as f32) * 7.2 + 32.0).clamp(160.0, max_pill_w);
-        let pill_h = 32.0;
-        let search_extra = if search_open {
-            SEARCH_BAR_HEIGHT_DIP + 10.0
-        } else {
-            0.0
-        };
-        let bottom_margin = if bottom_bar_h > 0.0 {
-            bottom_bar_h + 16.0 + search_extra
-        } else {
-            20.0 + search_extra
-        };
-        let rect = DipRect::new(
-            (client_w_dip - pill_w) * 0.5,
-            (client_h_dip - bottom_margin - pill_h).max(TOOLBAR_HEIGHT_DIP + 10.0),
-            pill_w,
-            pill_h,
-        );
-        let rr = to_rounded(rect, 16.0);
-        unsafe {
-            ctx.FillRoundedRectangle(&rr, &self.dev.brushes.toast_bg_brush);
-            ctx.DrawRoundedRectangle(&rr, &self.dev.brushes.border_brush, 1.0, None);
-            draw_text(ctx, message, &tr.ui_center, rect, &self.dev.brushes.text_brush, true);
         }
     }
 
@@ -2899,7 +2855,6 @@ mod tests {
                 current_meta: None,
                 anim_frame_info: None,
                 histogram: None,
-                toast_message: None,
                 tooltip: None,
                 interactive_motion: false,
                 status_hint: None,

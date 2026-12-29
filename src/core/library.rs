@@ -5,20 +5,24 @@
 use crate::core::albums::{Album, AlbumImages, AlbumStore, Entry, SavedSearch};
 use crate::core::app::AppCore;
 use crate::core::catalog::{
-    cache_dir, is_as_shown, CatalogEvent, CatalogWorker, Facet, FacetNode, LibraryView, Selection,
+    cache_dir, is_as_shown, CatalogEvent, CatalogWorker, Facet, FacetNode, KnownPhoto, LibraryView,
+    Selection,
 };
-use crate::core::config::Action;
+use crate::core::config::{Action, RemoveButton};
 use crate::core::dates::date_text;
+use crate::core::library_folders::{Added, LibraryFolders};
 use crate::core::menu::{MenuCommand, MenuEntry};
 use crate::core::metadata::MetadataWorker;
 use crate::core::paint::{Ink, Panel, Shape, TextStyle};
 use crate::core::overview::{FileOp, FileOpKind, OVERVIEW_BAR_HEIGHT_DIP};
+use crate::core::popup::PopupOutcome;
 use crate::core::thumb_cache::decode_cached_thumbnail;
 use crate::core::thumbnails::{decode_overview_thumbnail, DecodedThumbnail};
-use crate::core::ui::{DipRect, TOOLBAR_HEIGHT_DIP};
+use crate::core::ui::{truncate_middle, DipRect, TOOLBAR_HEIGHT_DIP};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -59,6 +63,8 @@ pub struct LibraryCore {
     /// Folders that show what is below them.
     expanded: HashSet<Facet>,
     scroll: f32,
+    /// Height of the list when it was used last.
+    list_h: f32,
     hovered: Option<SidebarHit>,
     /// What the open context menu is about.
     menu_target: Option<MenuTarget>,
@@ -79,6 +85,7 @@ pub struct LibraryCore {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SidebarHit {
     AddFolder,
+    Import,
     All,
     Node(Facet),
     Expander(Facet),
@@ -100,6 +107,8 @@ enum MenuTarget {
 pub enum LibraryCommand {
     /// These act on what `AppCore::sidebar_menu` was opened for.
     RemoveFolder,
+    /// Brings back the folders below it that were removed.
+    RestoreFolders,
     Rename,
     Delete,
     ForgetMissing,
@@ -141,7 +150,11 @@ pub enum SidebarOutcome {
     RebuildFilter,
     /// Ask for a folder and pass it to `add_library_folder`.
     PickFolder,
+    /// The same as `Action::ImportPhotos`.
+    Import,
     Toast(String),
+    /// As in `PopupOutcome`.
+    UndoToast(String),
 }
 
 #[derive(Debug, Default)]
@@ -209,6 +222,10 @@ impl LibraryCore {
         self.worker.show(self.query_id, self.selection.clone(), album, order);
     }
 
+    pub(crate) fn known_photos(&self) -> Receiver<Vec<KnownPhoto>> {
+        self.worker.known_photos()
+    }
+
     /// Images of the album that weren't found, once all folders have been looked at.
     pub(crate) fn missing(&self) -> &[PathBuf] {
         if self.progress.is_none() { &self.missing } else { &[] }
@@ -220,6 +237,7 @@ struct Layout {
     add: DipRect,
     list: DipRect,
     status: DipRect,
+    import: DipRect,
 }
 
 impl Layout {
@@ -231,7 +249,8 @@ impl Layout {
             card,
             add: DipRect::new(SIDEBAR_W - 108.0, card.top + 7.0, 98.0, 24.0),
             list: DipRect::new(0.0, card.top + TITLE_H, SIDEBAR_W, list_h),
-            status: DipRect::new(12.0, card.bottom - STATUS_H, SIDEBAR_W - 24.0, STATUS_H),
+            status: DipRect::new(12.0, card.bottom - STATUS_H, SIDEBAR_W - 84.0, STATUS_H),
+            import: DipRect::new(SIDEBAR_W - 68.0, card.bottom - STATUS_H + 2.0, 58.0, 21.0),
         }
     }
 
@@ -248,6 +267,11 @@ impl Layout {
 /// Left edge of the text of a tree entry; the arrow is before it.
 fn text_left(row: DipRect, depth: u8) -> f32 {
     row.left + 18.0 + f32::from(depth.min(8)) * INDENT
+}
+
+fn quoted_name(folder: &Path) -> String {
+    let name = folder.file_name().unwrap_or(folder.as_os_str()).to_string_lossy();
+    format!("\u{201c}{}\u{201d}", truncate_middle(&name, 32))
 }
 
 fn remove_button(row: DipRect) -> DipRect {
@@ -273,10 +297,9 @@ impl AppCore {
                 let mut selection = Selection::default();
                 if action == Action::ToggleOverview {
                     let folder = self.current_path.as_deref().and_then(Path::parent);
-                    let roots = &self.config.library_folders;
-                    selection.folder = folder
-                        .filter(|folder| roots.iter().any(|root| folder.starts_with(root)))
-                        .map(Path::to_path_buf);
+                    let folders = self.config.library();
+                    selection.folder =
+                        folder.filter(|folder| folders.contains(folder)).map(Path::to_path_buf);
                 }
                 ViewChange::OpenLibrary(selection)
             }
@@ -314,7 +337,7 @@ impl AppCore {
         let id = next_id();
         let roots = self.config.library_folders.clone();
         let index = cache_dir().filter(|_| !cfg!(test)).map(|dir| dir.join("library-index.json"));
-        let worker = CatalogWorker::start(index, roots.clone(), move |event| {
+        let worker = CatalogWorker::start(index, self.config.library(), move |event| {
             send(LibraryMessage { library: id, event });
         });
         let mut library = LibraryCore {
@@ -334,6 +357,7 @@ impl AppCore {
             selection,
             nodes: Vec::new(),
             scroll: 0.0,
+            list_h: 0.0,
             hovered: None,
             menu_target: None,
             progress: None,
@@ -504,31 +528,71 @@ impl AppCore {
 
     /// Call after `config.library_folders` changed.
     pub fn sync_library_folders(&mut self) {
-        let (roots, order) = (&self.config.library_folders, self.config.sort_order());
+        let (folders, order) = (self.config.library(), self.config.sort_order());
         if let Some(library) = &mut self.library {
-            library.worker.set_roots(roots.clone());
+            library.worker.set_folders(folders.clone());
             let chosen = &mut library.selection.folder;
-            if chosen.as_ref().is_some_and(|f| !roots.iter().any(|root| f.starts_with(root))) {
+            if chosen.as_ref().is_some_and(|f| !folders.leads_to(f)) {
                 *chosen = None;
                 library.query(order, &self.albums);
             }
         }
     }
 
-    pub fn add_library_folder(&mut self, folder: PathBuf) -> String {
-        let folders = &mut self.config.library_folders;
-        if let Some(outer) = folders.iter().find(|f| folder.starts_with(f)) {
-            return format!("Already part of the library: {}", outer.display());
-        }
-        // The new folder includes these.
-        folders.retain(|f| !f.starts_with(&folder));
-        folders.push(folder.clone());
+    fn change_library(&mut self, folders: LibraryFolders) {
+        self.config.set_library(folders);
         self.save_config();
-        if let Some(library) = &mut self.library {
-            library.expanded.insert(Facet::Folder(folder.clone()));
-        }
+        self.saved_library = self.config.library();
+        self.folder_undo = None;
         self.sync_library_folders();
-        format!("Added to the library: {}", folder.display())
+    }
+
+    /// Adds a folder, or brings it back if it had been removed. Returns what to tell the user.
+    pub fn add_library_folder(&mut self, folder: PathBuf) -> String {
+        let mut folders = self.config.library();
+        let folder = folders.respell(folder);
+        let added = folders.add(&folder);
+        let name = quoted_name(&folder);
+        if added == Added::Already {
+            return if self.reveal_folder(&folder) {
+                format!("{name} is in the library already")
+            } else {
+                format!("{name} is in the library already, but no photos were found in it")
+            };
+        }
+        if let Some(library) = &mut self.library {
+            // The way to it is open.
+            let inside = folder.ancestors().take_while(|f| folders.leads_to(f));
+            library.expanded.extend(inside.map(|f| Facet::Folder(f.to_path_buf())));
+        }
+        self.change_library(folders);
+        let count = |n: usize| if n == 1 { "1 folder".to_string() } else { format!("{n} folders") };
+        match added {
+            Added::New { still_hidden: 0 } | Added::Already => format!("Added {name} to the library"),
+            Added::New { still_hidden: n } => {
+                format!("Added {name} to the library, without the {} you removed before", count(n))
+            }
+            Added::Restored(n) => format!("{} in {name} shown again", count(n)),
+        }
+    }
+
+    /// Chooses a folder of the sidebar and scrolls to it. `false` if it isn't listed.
+    fn reveal_folder(&mut self, folder: &Path) -> bool {
+        let facet = Facet::Folder(folder.to_path_buf());
+        let Some(library) = &mut self.library else { return true };
+        if !library.nodes.iter().any(|n| n.facet == facet) {
+            return false;
+        }
+        library.expanded.extend(folder.ancestors().skip(1).map(|f| Facet::Folder(f.to_path_buf())));
+        let rows = library.rows(true, &self.albums);
+        let index = rows.iter().position(|r| matches!(r, Row::Node(n) if n.facet == facet));
+        let max = (rows.len() as f32 * ROW_H + 8.0 - library.list_h).max(0.0);
+        let middle = index.unwrap_or(0) as f32 * ROW_H - library.list_h * 0.5;
+        library.scroll = middle.clamp(0.0, max);
+        if !library.selection.contains(&facet) {
+            self.choose_in_library(&facet);
+        }
+        true
     }
 
     /// Context menu for the sidebar entry at this place; empty if there is none.
@@ -542,13 +606,22 @@ impl AppCore {
             Some(SidebarHit::Saved(entry)) => return self.saved_menu(entry),
             _ => return Vec::new(),
         };
-        let root = self.config.library_folders.iter().find(|root| folder.starts_with(root)).cloned();
-        let (Some(root), Some(library)) = (root, &mut self.library) else { return Vec::new() };
-        // Named, because the click may have been on a folder inside it.
-        let name = root.file_name().unwrap_or(root.as_os_str()).to_string_lossy();
-        let label = format!("Remove \u{201c}{name}\u{201d} from Library");
-        library.menu_target = Some(MenuTarget::Folder(root));
-        vec![Self::sidebar_menu_entry(label, LibraryCommand::RemoveFolder)]
+        let Some(library) = &mut self.library else { return Vec::new() };
+        let label = format!("Remove {} from Library", quoted_name(&folder));
+        let mut menu = vec![Self::sidebar_menu_entry(label, LibraryCommand::RemoveFolder)];
+        match self.config.library().hidden_below(&folder) {
+            0 => {}
+            1 => menu.push(Self::sidebar_menu_entry(
+                "Show the Removed Folder Again",
+                LibraryCommand::RestoreFolders,
+            )),
+            n => menu.push(Self::sidebar_menu_entry(
+                format!("Show {n} Removed Folders Again"),
+                LibraryCommand::RestoreFolders,
+            )),
+        }
+        library.menu_target = Some(MenuTarget::Folder(folder));
+        menu
     }
 
     fn sidebar_menu_entry(label: impl Into<String>, command: LibraryCommand) -> MenuEntry {
@@ -584,20 +657,49 @@ impl AppCore {
         }
     }
 
+    pub(crate) fn take_menu_folder(&mut self) -> Option<PathBuf> {
+        match self.library.as_mut()?.menu_target.take()? {
+            MenuTarget::Folder(folder) => Some(folder),
+            MenuTarget::Entry(_) => None,
+        }
+    }
+
     /// For `LibraryCommand::RemoveFolder`; returns what to tell the user.
     pub(crate) fn remove_menu_folder(&mut self) -> Option<String> {
-        let MenuTarget::Folder(folder) = self.library.as_mut()?.menu_target.take()? else {
-            return None;
-        };
-        self.forget_selected_images();
+        let folder = self.take_menu_folder()?;
         Some(self.remove_library_folder(&folder))
     }
 
+    /// Takes a folder and everything below it out of the library.
     fn remove_library_folder(&mut self, folder: &Path) -> String {
-        self.config.library_folders.retain(|f| f != folder);
-        self.save_config();
-        self.sync_library_folders();
-        "Removed from the library. The files stay where they are.".to_string()
+        self.forget_selected_images();
+        let before = self.config.library();
+        let chosen = self.library.as_ref().and_then(|l| l.selection.folder.clone());
+        let mut folders = before.clone();
+        folders.remove(folder);
+        self.change_library(folders);
+        self.folder_undo = Some((before, chosen));
+        format!("Removed {} from the library. Its files stay where they are.", quoted_name(folder))
+    }
+
+    /// Brings back the folder that was removed last, as long as the message about it is shown.
+    pub fn undo_folder_removal(&mut self) -> Option<PopupOutcome> {
+        if !self.has_undo_toast() {
+            return None;
+        }
+        let (folders, chosen) = self.folder_undo.take()?;
+        self.forget_selected_images();
+        self.change_library(folders);
+        let order = self.config.sort_order();
+        if let Some(library) = &mut self.library
+            && library.selection.folder.is_none()
+            && library.selection.album.is_none()
+            && chosen.is_some()
+        {
+            library.selection.folder = chosen;
+            library.query(order, &self.albums);
+        }
+        Some(PopupOutcome::Toast("The folder is back in the library".into()))
     }
 
     /// How the overview gets its thumbnails; the library keeps slow ones on disk.
@@ -670,6 +772,9 @@ impl AppCore {
         if layout.add.contains(x, y) {
             return Some(SidebarHit::AddFolder);
         }
+        if layout.import.contains(x, y) {
+            return Some(SidebarHit::Import);
+        }
         if !layout.list.contains(x, y) {
             return None;
         }
@@ -687,7 +792,7 @@ impl AppCore {
             Row::Node(node) => {
                 let rect = layout.row(index, library.scroll);
                 if let Facet::Folder(path) = &node.facet
-                    && node.depth == 0
+                    && self.config.library_remove_button != RemoveButton::Off
                     && remove_button(rect).contains(x, y)
                 {
                     SidebarHit::Remove(path.clone())
@@ -723,6 +828,7 @@ impl AppCore {
         let layout = self.sidebar_layout(client_h_dip);
         let has_folders = !self.config.library_folders.is_empty();
         if let Some(library) = &mut self.library {
+            library.list_h = layout.list.height();
             let max = layout.max_scroll(library.rows(has_folders, &self.albums).len());
             library.scroll = (library.scroll + lines * ROW_H).clamp(0.0, max);
         }
@@ -770,6 +876,7 @@ impl AppCore {
         client_h_dip: f32,
         x: f32,
         y: f32,
+        double: bool,
     ) -> SidebarOutcome {
         if !self.is_over_sidebar(client_w_dip, client_h_dip, x, y) {
             return self.context_bar_click(client_w_dip, x, y);
@@ -777,6 +884,7 @@ impl AppCore {
         match self.sidebar_hit(client_h_dip, x, y) {
             None => {}
             Some(SidebarHit::AddFolder) => return SidebarOutcome::PickFolder,
+            Some(SidebarHit::Import) => return SidebarOutcome::Import,
             Some(SidebarHit::Expander(facet)) => {
                 if let Some(library) = &mut self.library
                     && !library.expanded.remove(&facet)
@@ -785,8 +893,7 @@ impl AppCore {
                 }
             }
             Some(SidebarHit::Remove(path)) => {
-                self.forget_selected_images();
-                return SidebarOutcome::Toast(self.remove_library_folder(&path));
+                return SidebarOutcome::UndoToast(self.remove_library_folder(&path));
             }
             Some(SidebarHit::All) => {
                 let chosen = self.library.as_ref().and_then(|l| {
@@ -801,6 +908,18 @@ impl AppCore {
             Some(SidebarHit::SaveSearch) => return self.ask_to_save_search(),
             Some(SidebarHit::Saved(Entry::Album(name))) => self.choose_album(&name),
             Some(SidebarHit::Saved(Entry::Search(name))) => return self.open_search(&name),
+            Some(SidebarHit::Node(facet)) if double => {
+                // The first click may have taken the choice back.
+                if self.library.as_ref().is_some_and(|l| !l.selection.contains(&facet)) {
+                    self.choose_in_library(&facet);
+                }
+                if let Some(library) = &mut self.library
+                    && library.nodes.iter().any(|n| n.facet == facet && n.has_children)
+                    && !library.expanded.remove(&facet)
+                {
+                    library.expanded.insert(facet);
+                }
+            }
             Some(SidebarHit::Node(facet)) => {
                 self.choose_in_library(&facet);
             }
@@ -866,8 +985,15 @@ impl AppCore {
                         let ink = if hovered { Ink::Text } else { Ink::Muted };
                         p.text(DipRect::new(left, r.top, 14.0, ROW_H), arrow, TextStyle::SmallCenter, ink);
                     }
-                    if let (Facet::Folder(path), 0) = (&node.facet, node.depth) {
-                        let on_button = library.hovered == Some(SidebarHit::Remove(path.clone()));
+                    let Facet::Folder(path) = &node.facet else { continue };
+                    let on_button = library.hovered == Some(SidebarHit::Remove(path.clone()));
+                    let on_row = matches!(&library.hovered,
+                        Some(SidebarHit::Node(f) | SidebarHit::Expander(f)) if *f == node.facet);
+                    if match self.config.library_remove_button {
+                        RemoveButton::Always => true,
+                        RemoveButton::Hover => on_button || on_row,
+                        RemoveButton::Off => false,
+                    } {
                         let ink = if on_button { Ink::Red } else { Ink::Muted };
                         p.text(remove_button(r), "✕", TextStyle::SmallCenter, ink);
                     }
@@ -896,6 +1022,9 @@ impl AppCore {
             None => "Up to date".to_string(),
         };
         p.text(layout.status, status, TextStyle::Small, Ink::Dim);
+        let fill = if library.hovered == Some(SidebarHit::Import) { Ink::Hover } else { Ink::Pill };
+        p.boxed(layout.import, 5.0, Some(fill), Some((Ink::Border, 1.0)));
+        p.text(layout.import, "Import…", TextStyle::SmallCenter, Ink::Text);
         let max = layout.max_scroll(rows.len());
         if max > 0.0 {
             let h = layout.list.height();
@@ -927,9 +1056,11 @@ impl AppCore {
         let ink = if on || hovered { Ink::Text } else { Ink::Muted };
         // The renderers cut off text at the panel, not at its own box.
         let room = ((r.right - 58.0 - left) / 6.4).max(3.0) as usize;
-        let label = crate::core::ui::truncate_middle(label, room);
+        let label = truncate_middle(label, room);
         p.text(DipRect::new(left, r.top, r.right - 54.0 - left, ROW_H), label, TextStyle::Small, ink);
-        let right = if matches!(hit, SidebarHit::Node(Facet::Folder(_))) && depth == 0 { 22.0 } else { 4.0 };
+        let has_button = self.config.library_remove_button != RemoveButton::Off
+            && matches!(hit, SidebarHit::Node(Facet::Folder(_)));
+        let right = if has_button { 22.0 } else { 4.0 };
         let number = DipRect::new(r.right - right - 44.0, r.top, 44.0, ROW_H);
         p.shapes.push(Shape::Text {
             rect: number,
@@ -950,7 +1081,7 @@ mod tests {
     use crate::core::shot::{Setting, Shot, ShotRange};
     use crate::core::tags::TagSet;
     use crate::core::ui::TextKey;
-    use std::sync::mpsc::{channel, Receiver};
+    use std::sync::mpsc::channel;
 
     const W: f32 = 1200.0;
     const H: f32 = 800.0;
@@ -1009,7 +1140,25 @@ mod tests {
                     _ => None,
                 })
                 .unwrap_or_else(|| panic!("no entry {label}"));
-            self.core.sidebar_click(W, H, rect.left + 2.0, rect.top + 4.0)
+            self.core.sidebar_click(W, H, rect.left + 2.0, rect.top + 4.0, false)
+        }
+
+        fn sidebar_texts(&self) -> Vec<(String, DipRect)> {
+            let shapes = self.core.sidebar_panel(W, H).unwrap().shapes.into_iter();
+            let texts = shapes.filter_map(|s| match s {
+                Shape::Text { rect, text, .. } => Some((text, rect)),
+                _ => None,
+            });
+            texts.collect()
+        }
+
+        /// Points at the entry with this label and clicks it, or `x` in its row.
+        fn point_and_click(&mut self, label: &str, x: Option<f32>, double: bool) -> SidebarOutcome {
+            let texts = self.sidebar_texts();
+            let rect = texts.iter().find(|(t, _)| t == label).unwrap_or_else(|| panic!("{texts:?}")).1;
+            let (x, y) = (x.unwrap_or(rect.left + 2.0), rect.top + 12.0);
+            self.core.sidebar_hover(W, H, x, y);
+            self.core.sidebar_click(W, H, x, y, double)
         }
 
         fn shown(&self) -> Vec<String> {
@@ -1036,7 +1185,7 @@ mod tests {
         assert_eq!(w.click("+ Add folder"), SidebarOutcome::PickFolder);
         let two = w.dir.join("two");
         assert!(w.core.add_library_folder(two.clone()).starts_with("Added"));
-        assert!(w.core.add_library_folder(two.join("sub")).starts_with("Already"));
+        assert!(w.core.add_library_folder(two.join("sub")).contains("no photos were found"));
         w.settle();
         assert_eq!(w.shown(), ["one/a.jpg", "one/b.jpg", "two/a.jpg"]);
         assert_eq!(w.click("two"), SidebarOutcome::Redraw);
@@ -1047,8 +1196,128 @@ mod tests {
         w.settle();
         assert_eq!(w.shown(), ["one/a.jpg", "one/b.jpg"]);
         assert!(two.join("a.jpg").exists());
-        assert_eq!(w.core.sidebar_click(W, H, SIDEBAR_W + 5.0, 300.0), SidebarOutcome::Outside);
+        assert_eq!(w.core.sidebar_click(W, H, SIDEBAR_W + 5.0, 300.0, false), SidebarOutcome::Outside);
         assert_eq!(w.core.library_sidebar_w(500.0), 0.0, "no room in a small window");
+    }
+
+    #[test]
+    fn subfolders_can_be_removed_and_brought_back() {
+        let mut w = Window::new("subfolders");
+        let day = w.dir.join("one").join("day");
+        std::fs::create_dir_all(day.join("raw")).unwrap();
+        for file in ["one/day/c.jpg", "one/day/raw/d.jpg"] {
+            std::fs::copy(w.dir.join("one/a.jpg"), w.dir.join(file)).unwrap();
+        }
+        w.core.sync_library_folders();
+        w.settle();
+        let all = ["one/a.jpg", "one/b.jpg", "one/day/c.jpg", "one/day/raw/d.jpg"];
+        assert_eq!(w.shown(), all);
+
+        // A double-click chooses a folder and opens it, another one closes it.
+        let listed = |w: &Window, label: &str| w.sidebar_texts().iter().any(|(t, _)| t == label);
+        w.core.library.as_mut().unwrap().expanded.clear();
+        for open in [true, false, true] {
+            w.point_and_click("one", None, false);
+            w.point_and_click("one", None, true);
+            assert_eq!(listed(&w, "day"), open);
+            let one = Some(w.dir.join("one"));
+            assert_eq!(w.core.library.as_ref().unwrap().selection.folder, one);
+        }
+
+        // The button is only there if it is wanted.
+        let x = w.core.sidebar_layout(H).list.right - 10.0;
+        w.core.config.library_remove_button = RemoveButton::Off;
+        w.core.sidebar_hover(W, H, x, 300.0);
+        assert!(!listed(&w, "✕"));
+        w.core.config.library_remove_button = RemoveButton::Always;
+        assert_eq!(w.sidebar_texts().iter().filter(|(t, _)| t == "✕").count(), 2);
+        w.core.config.library_remove_button = RemoveButton::Hover;
+        assert!(!listed(&w, "✕"));
+
+        w.point_and_click("day", None, false);
+        w.settle();
+        assert_eq!(w.shown(), all[2..]);
+        let SidebarOutcome::UndoToast(text) = w.point_and_click("day", Some(x), false) else {
+            panic!("not removed");
+        };
+        assert!(text.contains("day") && text.contains("stay"), "{text}");
+        w.settle();
+        assert_eq!(w.shown(), all[..2]);
+        assert!(!listed(&w, "day") && day.join("c.jpg").exists());
+
+        // Only while the message is there
+        assert_eq!(w.core.undo_folder_removal(), None);
+        w.core.toast = Some(crate::core::toast::ToastState::with_undo(text));
+        let panel = w.core.toast_panel(W, H).unwrap();
+        let undo = panel.shapes.iter().find_map(|s| match s {
+            Shape::Text { rect, text, .. } if text == "Undo" => Some(*rect),
+            _ => None,
+        });
+        let undo = undo.unwrap();
+        assert_eq!(w.core.toast_click(W, H, undo.left - 9.0, undo.top + 4.0), Some(PopupOutcome::Redraw));
+        assert!(!w.core.config.library_hidden_folders.is_empty());
+        let outcome = w.core.toast_click(W, H, undo.left + 9.0, undo.top + 4.0);
+        assert!(matches!(outcome, Some(PopupOutcome::Toast(_))), "{outcome:?}");
+        w.settle();
+        assert_eq!(w.shown(), all[2..], "the folder is chosen again");
+
+        // Adding the inner folder of a removed one brings back only that.
+        w.core.remove_library_folder(&day);
+        w.settle();
+        assert!(w.core.add_library_folder(day.join("raw")).starts_with("Added"));
+        w.core.choose_in_library(&Facet::Folder(w.dir.join("one")));
+        w.settle();
+        assert_eq!(w.shown(), ["one/a.jpg", "one/b.jpg", "one/day/raw/d.jpg"]);
+        assert!(listed(&w, "raw"), "the way to it is open");
+        let text = w.core.add_library_folder(w.dir.join("one"));
+        assert!(text.contains("shown again"), "{text}");
+        w.settle();
+        assert_eq!(w.shown(), all);
+        assert_eq!(w.core.config.library_folders, [w.dir.join("one")]);
+        // Already there: chosen
+        assert!(w.core.add_library_folder(day.clone()).contains("already"));
+        assert_eq!(w.core.library.as_ref().unwrap().selection.folder, Some(day));
+    }
+
+    /// Choosing something can make entries of other columns disappear.
+    #[test]
+    fn browse_entries_are_clicked_where_they_are_shown() {
+        let mut w = Window::new("aligned");
+        w.settle();
+        w.core.toggle_browse(&w.worker);
+        let lenses = |count: usize| {
+            let node = |i: usize| FacetNode {
+                facet: Facet::Lens(format!("L{i}")),
+                label: format!("L{i}"),
+                depth: 0,
+                has_children: false,
+                count: 1,
+                offline: false,
+            };
+            (0..count).map(node).collect::<Vec<_>>()
+        };
+        let list = |core: &AppCore| {
+            let shapes = core.browse_panel(W, H).shapes.into_iter();
+            let texts = shapes.filter_map(|s| match s {
+                Shape::Text { rect, text, .. } if text.starts_with('L') && text != "Lens" => Some((text, rect)),
+                _ => None,
+            });
+            texts.collect::<Vec<_>>()
+        };
+        w.core.library.as_mut().unwrap().nodes = lenses(40);
+        let (_, at) = list(&w.core)[0].clone();
+        w.core.browse_hover(W, H, at.left, at.top + 5.0);
+        w.core.browse_scroll(W, H, 30);
+        let height = w.core.browse_panel(W, H).card.height();
+        for left in [20, 5] {
+            w.core.library.as_mut().unwrap().nodes = lenses(left);
+            assert_eq!(w.core.browse_panel(W, H).card.height(), height, "it stays below the mouse");
+            for (label, rect) in list(&w.core) {
+                w.core.library.as_mut().unwrap().selection = Selection::default();
+                w.core.popup_click(W, H, rect.left + 2.0, rect.top + 5.0);
+                assert_eq!(w.core.chosen().lenses, [label]);
+            }
+        }
     }
 
     /// Clicks the entry with this text in the Browse panel or the bar above the images.
@@ -1063,7 +1332,7 @@ mod tests {
         if in_panel {
             core.popup_click(W, H, x, y);
         } else {
-            assert_eq!(core.sidebar_click(W, H, x, y), SidebarOutcome::RebuildFilter, "{label}");
+            assert_eq!(core.sidebar_click(W, H, x, y, false), SidebarOutcome::RebuildFilter, "{label}");
             core.resort_shown();
         }
     }
@@ -1219,7 +1488,7 @@ mod tests {
     }
 
     #[test]
-    fn the_context_menu_removes_the_library_folder_but_no_files() {
+    fn the_context_menu_removes_the_clicked_folder_but_no_files() {
         let mut w = Window::new("menu");
         std::fs::create_dir_all(w.dir.join("one").join("sub")).unwrap();
         std::fs::copy(w.dir.join("one/a.jpg"), w.dir.join("one/sub/c.jpg")).unwrap();
@@ -1239,10 +1508,12 @@ mod tests {
         assert_eq!(w.core.remove_menu_folder(), None);
         let (x, y) = place("sub");
         let menu = w.core.sidebar_menu(H, x, y);
-        assert!(matches!(&menu[..], [MenuEntry::Item { label, .. }] if label.contains("one")));
+        assert!(matches!(&menu[..], [MenuEntry::Item { label, .. }] if label.contains("sub")));
         assert!(w.core.remove_menu_folder().unwrap().contains("stay"));
         w.settle();
-        assert_eq!(w.shown(), ["two/a.jpg"]);
+        assert_eq!(w.shown(), ["one/a.jpg", "one/b.jpg", "two/a.jpg"]);
+        let (x, y) = place("one");
+        assert_eq!(w.core.sidebar_menu(H, x, y).len(), 2, "it can be shown again");
         assert!(w.dir.join("one/sub/c.jpg").exists() && w.dir.join("one/a.jpg").exists());
     }
 

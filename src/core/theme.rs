@@ -318,6 +318,7 @@ impl Theme {
             Ink::AccentBorder => self.accent_border,
             Ink::Backdrop => self.backdrop,
             Ink::Canvas => self.canvas_muted,
+            Ink::Toast => self.toast,
             Ink::Knob => self.knob,
             Ink::Gold => self.gold,
             Ink::Green => self.green,

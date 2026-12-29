@@ -1,4 +1,5 @@
 use crate::core::export::ExportOptions;
+use crate::core::library_folders::LibraryFolders;
 use crate::core::menu::{MenuItem, HIDDEN_BY_DEFAULT};
 use crate::core::theme::{CustomColor, InterfaceTheme};
 use serde::{Deserialize, Serialize};
@@ -196,6 +197,7 @@ pub enum Action {
     Compare,
     Export,
     AddToAlbum,
+    ImportPhotos,
 }
 
 impl Action {
@@ -264,6 +266,7 @@ impl Action {
             Self::FindSimilar => "Find Similar Images",
             Self::SelectExtraCopies => "Select Extra Copies",
             Self::AddToAlbum => "Add to Album",
+            Self::ImportPhotos => "Import from Memory Card",
         }
     }
 }
@@ -286,7 +289,7 @@ impl Action {
             | EditTags | AddToAlbum | LabelRed | LabelYellow | LabelGreen | LabelBlue | LabelPurple
             | UndoMetadata => Self::GROUPS[2],
             CopyImage | CopyPath | DeleteToRecycleBin | FileProperties | RevealInExplorer
-            | OpenFile | MoveToFolder | RenameFiles | Export => Self::GROUPS[3],
+            | OpenFile | MoveToFolder | RenameFiles | Export | ImportPhotos => Self::GROUPS[3],
             ToggleGallery | ToggleToolbar | ToggleOverview | ToggleLibrary | Compare
             | ToggleFullscreen | ToggleAlwaysOnTop | OpenSettings | CloseWindow => Self::GROUPS[4],
         }
@@ -459,6 +462,15 @@ pub enum DateHeadings {
     #[default]
     Day,
     Month,
+}
+
+/// When the folders in the sidebar of the library have a button to remove them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum RemoveButton {
+    Always,
+    #[default]
+    Hover,
+    Off,
 }
 
 /// Which of the two grids are offered. The shortcut of the other one opens the one that is left.
@@ -713,10 +725,16 @@ pub struct AppConfig {
     pub rename_pattern: String,
     /// Used last for exporting.
     pub export: ExportOptions,
+    /// Used last for importing.
+    pub import_folder: Option<PathBuf>,
+    pub import_pattern: String,
     /// Tags assigned last, newest first; offered in every folder.
     pub recent_tags: Vec<String>,
     /// Folders shown in the library, including everything below them.
     pub library_folders: Vec<PathBuf>,
+    /// Folders inside them that were taken out of the library.
+    pub library_hidden_folders: Vec<PathBuf>,
+    pub library_remove_button: RemoveButton,
     pub window_x: Option<i32>,
     pub window_y: Option<i32>,
     pub window_width: u32,
@@ -774,8 +792,12 @@ impl Default for AppConfig {
             stack_pairs: false,
             rename_pattern: crate::core::rename::DEFAULT_RENAME_PATTERN.to_string(),
             export: ExportOptions::default(),
+            import_folder: None,
+            import_pattern: crate::core::import::DEFAULT_IMPORT_PATTERN.to_string(),
             recent_tags: Vec::new(),
             library_folders: Vec::new(),
+            library_hidden_folders: Vec::new(),
+            library_remove_button: RemoveButton::default(),
             window_x: None,
             window_y: None,
             window_width: 1280,
@@ -921,6 +943,7 @@ pub fn default_keybinds() -> BTreeMap<Action, KeyChord> {
     map.insert(Action::TogglePairs, KeyChord::ctrl("J"));
     map.insert(Action::Compare, KeyChord::new("C"));
     map.insert(Action::Export, KeyChord::ctrl("E"));
+    map.insert(Action::ImportPhotos, KeyChord::ctrl("I"));
     map.insert(Action::FindIdentical, KeyChord::ctrl("D"));
     map.insert(Action::FindSimilar, KeyChord::ctrl_shift("D"));
     map.insert(Action::SelectExtraCopies, KeyChord::ctrl_shift("A"));
@@ -944,6 +967,15 @@ impl AppConfig {
             StartView::Library if !self.grid_views.has_library() => StartView::Overview,
             view => view,
         }
+    }
+
+    pub fn library(&self) -> LibraryFolders {
+        let (shown, hidden) = (&self.library_folders, &self.library_hidden_folders);
+        LibraryFolders { shown: shown.clone(), hidden: hidden.clone() }
+    }
+
+    pub fn set_library(&mut self, folders: LibraryFolders) {
+        (self.library_folders, self.library_hidden_folders) = (folders.shown, folders.hidden);
     }
 
     pub fn sort_order(&self) -> SortOrder {

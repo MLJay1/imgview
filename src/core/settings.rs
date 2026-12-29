@@ -4,7 +4,7 @@
 use crate::core::app::AppCore;
 use crate::core::config::{
     toggle_in, AccentColor, Action, AppConfig, CanvasBackground, DoubleClickAction,
-    DateHeadings, FileManagerPreference, GridViews, StartView, TitlebarField, ToolbarItem, TrackpadZoomModifier,
+    DateHeadings, FileManagerPreference, GridViews, RemoveButton, StartView, TitlebarField, ToolbarItem, TrackpadZoomModifier,
     WheelBehavior,
 };
 use crate::core::menu::{MenuItem, HIDDEN_BY_DEFAULT, MENU_GROUPS};
@@ -160,6 +160,7 @@ pub enum SettingsHit {
     SetGridViews(GridViews),
     SetStartView(StartView),
     SetDateHeadings(DateHeadings),
+    SetRemoveButton(RemoveButton),
     SetTheme(InterfaceTheme),
     SetBackground(CanvasBackground),
     SetAccent(AccentColor),
@@ -608,6 +609,19 @@ impl Page<'_> {
                     "Offer",
                     views.map(|(l, v)| (l, c.grid_views == v, Hit::SetGridViews(v))).to_vec(),
                 );
+                if c.grid_views.has_library() {
+                    let when = [
+                        ("Always", RemoveButton::Always),
+                        ("When pointed at", RemoveButton::Hover),
+                        ("Never", RemoveButton::Off),
+                    ];
+                    let shown = c.library_remove_button;
+                    self.choice(
+                        "Library: ✕ to remove folders",
+                        when.map(|(l, v)| (l, shown == v, Hit::SetRemoveButton(v))).to_vec(),
+                    );
+                    self.note("A right-click on a folder removes it as well. Files are never touched.");
+                }
                 self.heading("Start");
                 let effective = c.start_view_for(false);
                 let views = [
@@ -1082,6 +1096,7 @@ impl AppCore {
             }
             SettingsHit::SetGridViews(views) => config.grid_views = views,
             SettingsHit::SetStartView(view) => config.start_view = view,
+            SettingsHit::SetRemoveButton(when) => config.library_remove_button = when,
             SettingsHit::SetDateHeadings(headings) => {
                 config.date_headings = headings;
                 self.folder_index.follow_config(&self.config);
@@ -1158,6 +1173,7 @@ impl AppCore {
             SettingsHit::ResetAll => {
                 let defaults = AppConfig {
                     library_folders: std::mem::take(&mut config.library_folders),
+                    library_hidden_folders: std::mem::take(&mut config.library_hidden_folders),
                     recent_tags: std::mem::take(&mut config.recent_tags),
                     ..AppConfig::default()
                 };

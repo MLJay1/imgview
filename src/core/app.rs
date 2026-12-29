@@ -13,9 +13,12 @@ use crate::core::config::{Action, AppConfig, KeyChord, StartView};
 use crate::core::decode::{is_raw_extension, DecodedAnimation, DecodeMode, ImageMeta};
 use crate::core::duplicates::DuplicateSearch;
 use crate::core::export::{ExportJob, ExportState};
+use crate::core::import::{ImportJob, ImportPopup};
 use crate::core::folder::FolderIndex;
 use crate::core::histogram::HistogramData;
 use crate::core::library::LibraryCore;
+use crate::core::library_folders::{merge_changes, LibraryFolders};
+use crate::core::toast::ToastState;
 use crate::core::metadata::{
     cached_or_read_rating, record_self_write, supports_embedded_metadata, ImageRatingMeta,
     MetaEdit, MetadataEvent, MetadataWorker, RecentSelfWrite, UndoStep, WriteOutcome,
@@ -35,7 +38,7 @@ use crate::core::ui::{
     compute_filter_menu_layout, compute_overview_toolbar_layout, compute_search_bar_layout,
     compute_sort_menu_layout, compute_toolbar_layout, format_titlebar, hit_test_filter_menu,
     hit_test_sort_menu, FilterMenuHit, FilterMenuLayout, FilterMenuState, GalleryDragState,
-    GalleryState, SearchBarState, SortMenuLayout, SortMenuState, TextKey, ToastState, ToolbarIcon,
+    GalleryState, SearchBarState, SortMenuLayout, SortMenuState, TextKey, ToolbarIcon,
     ToolbarLayout, TooltipState, GALLERY_HEIGHT_DIP, TOOLBAR_HEIGHT_DIP,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -46,7 +49,6 @@ use std::time::{Duration, Instant};
 pub const SETTLE_HQ_DELAY_MS: u64 = 60;
 pub const PREFETCH_PROMOTE_DELAY_MS: u64 = 50;
 pub const RAPID_SCRUB_WINDOW_MS: u64 = 180;
-pub const TOAST_DURATION_MS: u64 = 2450;
 pub const TOOLTIP_DELAY_MS: u64 = 450;
 pub const TITLEBAR_THROTTLE_MS: u64 = 50;
 /// How often the overview catches up with ratings still being read from disk.
@@ -253,7 +255,9 @@ pub struct AppCore {
     pub(crate) last_rename: Option<(u64, Vec<Vec<(PathBuf, PathBuf)>>)>,
     pub duplicate_search: Option<DuplicateSearch>,
     pub export: Option<Box<ExportState>>,
+    pub import: Option<Box<ImportPopup>>,
     pub running_export: Option<Arc<ExportJob>>,
+    pub running_import: Option<Arc<ImportJob>>,
     /// The light table; covers everything else while it is open.
     pub compare: Option<Box<CompareState>>,
     /// Files are being renamed, so what the disk looks like at the moment doesn't count.
@@ -277,6 +281,8 @@ pub struct AppCore {
     pub folder_scan_in_flight: bool,
     pub folder_scan_pending: bool,
     pub toast: Option<ToastState>,
+    /// The library before a folder was removed, and the folder that was chosen in it.
+    pub(crate) folder_undo: Option<(LibraryFolders, Option<PathBuf>)>,
     pub pending_tooltip: Option<TooltipState>,
     pub active_tooltip: Option<TooltipState>,
     pub dragging: bool,
@@ -288,8 +294,8 @@ pub struct AppCore {
     pub library: Option<Box<LibraryCore>>,
     /// Waits until changed ratings are saved before starting a batch file operation.
     pub pending_file_op: Option<Box<FileOp>>,
-    /// The folders of the library when this window was opened.
-    initial_library_folders: Vec<PathBuf>,
+    /// The folders of the library when this window was opened or last changed them.
+    pub(crate) saved_library: LibraryFolders,
     pub last_transfer_dir: Option<PathBuf>,
     pub last_export_dir: Option<PathBuf>,
 }
@@ -305,7 +311,7 @@ impl AppCore {
             ram_cache: DecodedRamCache::new(DEFAULT_RAM_CACHE_BYTES),
             folder_index: FolderIndex::new(&config),
             recent_self_write,
-            initial_library_folders: config.library_folders.clone(),
+            saved_library: config.library(),
             config,
             camera: CanvasCamera::default(),
             current_path: initial_path,
@@ -341,6 +347,8 @@ impl AppCore {
             duplicate_search: None,
             export: None,
             running_export: None,
+            running_import: None,
+            import: None,
             compare: None,
             tasks: None,
             settings: SettingsState::default(),
@@ -359,6 +367,7 @@ impl AppCore {
             folder_scan_in_flight: false,
             folder_scan_pending: false,
             toast: None,
+            folder_undo: None,
             pending_tooltip: None,
             active_tooltip: None,
             dragging: false,
@@ -676,9 +685,11 @@ impl AppCore {
         panels.extend(self.album_popup_panel(client_w_dip));
         panels.extend(self.rename_panel(client_w_dip));
         panels.extend(self.export_panel(client_w_dip));
+        panels.extend(self.import_panel(client_w_dip));
         if self.settings.open {
             panels.extend(self.settings_view(client_w_dip, client_h_dip).panels);
         }
+        panels.extend(self.toast_panel(client_w_dip, client_h_dip));
         panels
     }
 
@@ -687,6 +698,7 @@ impl AppCore {
         self.filter_menu.open
             || self.sort_menu.open
             || self.is_popup_open()
+            || self.is_over_toast(client_w_dip, client_h_dip, x, y)
             || (self.search_bar.open
                 && compute_search_bar_layout(client_w_dip, client_h_dip, self.bottom_bar_h_dip())
                     .bar_rect
@@ -695,7 +707,7 @@ impl AppCore {
 
     /// Updates what the mouse points at in the open popups; `true` to redraw.
     pub fn hover_popups(&mut self, client_w_dip: f32, client_h_dip: f32, x: f32, y: f32) -> bool {
-        let mut changed = false;
+        let mut changed = self.toast_hover(client_w_dip, client_h_dip, x, y);
         if self.sort_menu.open {
             let hit = hit_test_sort_menu(&self.sort_menu_layout(client_w_dip, client_h_dip), x, y);
             changed |= std::mem::replace(&mut self.sort_menu.hovered_hit, hit) != hit;
@@ -713,6 +725,9 @@ impl AppCore {
         }
         if self.album_popup.is_some() {
             changed |= self.album_popup_hover(client_w_dip, x, y);
+        }
+        if self.import.is_some() {
+            changed |= self.import_hover(client_w_dip, x, y);
         }
         if self.export.is_some() {
             changed |= self.export_hover(client_w_dip, x, y);
@@ -806,13 +821,6 @@ impl AppCore {
         })
     }
 
-    pub fn active_toast_text(&self) -> Option<&str> {
-        self.toast
-            .as_ref()
-            .filter(|t| t.is_active())
-            .map(|t| t.message.as_str())
-    }
-
     pub fn save_config(&self) {
         // Tests must not touch the settings of the installed app.
         if cfg!(test) {
@@ -821,23 +829,16 @@ impl AppCore {
         if let Some(path) = AppConfig::default_config_path() {
             let mut config = self.config.clone();
             if let Some(latest) = AppConfig::try_load(&path) {
-                config.library_folders = self.library_folders_to_save(latest.library_folders);
+                // Another window may have changed the library since, so only what was changed here
+                // is applied.
+                let (ours, before) = (self.config.library(), &self.saved_library);
+                config.library_folders =
+                    merge_changes(latest.library_folders, &ours.shown, &before.shown);
+                config.library_hidden_folders =
+                    merge_changes(latest.library_hidden_folders, &ours.hidden, &before.hidden);
             }
             let _ = config.save_to_path(&path);
         }
-    }
-
-    /// Another window may have added folders to the library since this one was opened, so only
-    /// what was changed here is applied to the `saved` ones.
-    fn library_folders_to_save(&self, mut saved: Vec<PathBuf>) -> Vec<PathBuf> {
-        let (ours, before) = (&self.config.library_folders, &self.initial_library_folders);
-        saved.retain(|f| ours.contains(f) || !before.contains(f));
-        for folder in ours.iter().filter(|f| !before.contains(f)) {
-            if !saved.contains(folder) {
-                saved.push(folder.clone());
-            }
-        }
-        saved
     }
 
     /// Saves updated window bounds without clobbering settings edited in another instance.
@@ -1053,9 +1054,18 @@ impl AppCore {
         Some((now, back))
     }
 
-    /// Whether the files must be left alone at the moment. An export only reads them.
+    /// Whether the files must be left alone at the moment. Exports and imports only read them.
     fn edits_blocked(&self, file_op_busy: bool) -> bool {
-        (file_op_busy && self.running_export.is_none()) || self.pending_file_op.is_some()
+        let only_reads = self.running_export.is_some() || self.running_import.is_some();
+        (file_op_busy && !only_reads) || self.pending_file_op.is_some()
+    }
+
+    /// Before the window closes. What is finished already stays.
+    pub fn cancel_background_jobs(&self) {
+        if let Some(export) = &self.running_export {
+            export.cancel();
+        }
+        self.cancel_import();
     }
 
     pub fn apply_single_rating_edit(
@@ -1547,6 +1557,9 @@ impl AppCore {
         if let FileOpKind::Export(job) = &op.kind {
             self.running_export = Some(Arc::clone(job));
         }
+        if let FileOpKind::Import(job) = &op.kind {
+            self.running_import = Some(Arc::clone(job));
+        }
     }
 
     /// Images that moving to `dest` would really move. The library may show some that are there.
@@ -1584,19 +1597,6 @@ mod tests {
         assert!(msg.contains("swapped"));
         assert_eq!(core.config.keybinds.get(&Action::ZoomFit), Some(&KeyChord::new("Z")));
         assert_eq!(core.config.keybinds.get(&Action::Zoom100), Some(&KeyChord::new("F")));
-    }
-
-    #[test]
-    fn library_folders_added_in_another_window_are_kept() {
-        let folders = |names: &[&str]| names.iter().map(PathBuf::from).collect::<Vec<_>>();
-        let config = AppConfig { library_folders: folders(&["a", "b"]), ..Default::default() };
-        let mut core = AppCore::new(config, RecentSelfWrite::default(), None, false);
-        // Any other setting was changed here.
-        assert_eq!(core.library_folders_to_save(folders(&["a", "b", "new"])), folders(&["a", "b", "new"]));
-        assert_eq!(core.library_folders_to_save(folders(&["b"])), folders(&["b"]));
-        core.config.library_folders = folders(&["b", "mine"]);
-        assert_eq!(core.library_folders_to_save(folders(&["a", "b", "new"])), folders(&["b", "new", "mine"]));
-        assert_eq!(core.library_folders_to_save(folders(&["b", "mine"])), folders(&["b", "mine"]));
     }
 
     #[test]

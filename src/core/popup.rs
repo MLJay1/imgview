@@ -1,8 +1,9 @@
-//! What the windows need to know about the popups (browse, tags, albums, rename, export): one place to
+//! What the windows need to know about the popups (browse, tags, albums, rename, export, import): one place to
 //! send keys, clicks and results of background work to, whichever of them is open.
 
 use crate::core::app::AppCore;
 use crate::core::decode::DecodedImage;
+use crate::core::import::ImportMessage;
 use crate::core::overview::{FileOp, RatingEdit};
 use crate::core::rename::RenameSource;
 use crate::core::ui::TextKey;
@@ -21,7 +22,12 @@ pub enum PopupOutcome {
     FileOp(FileOp),
     /// Ask for a folder and run this with it.
     PickFolder(FileOp),
+    /// Ask for a folder with this title, starting there, and pass it to
+    /// `AppCore::import_folder_chosen`.
+    AskFolder(&'static str, Option<PathBuf>),
     Toast(String),
+    /// Shown with a button for `AppCore::undo_folder_removal`.
+    UndoToast(String),
 }
 
 /// Results of background work started by `AppCore`, sent back through the window's event queue.
@@ -32,6 +38,7 @@ pub enum TaskMessage {
     /// Groups of files with their sizes.
     Duplicates { id: u64, similar: bool, groups: Vec<Vec<(u64, PathBuf)>> },
     ExportProgress { done: usize, total: usize },
+    Import(ImportMessage),
     ComparedImage { path: PathBuf, result: Result<Arc<DecodedImage>, String> },
 }
 
@@ -43,6 +50,7 @@ impl AppCore {
             || self.tag_picker.open
             || self.rename.is_some()
             || self.export.is_some()
+            || self.import.is_some()
             || self.album_popup.is_some()
     }
 
@@ -51,12 +59,15 @@ impl AppCore {
         self.tag_picker.close();
         self.rename = None;
         self.export = None;
+        self.import = None;
         self.album_popup = None;
     }
 
     pub fn popup_key(&mut self, key: &TextKey) -> PopupOutcome {
         if self.export.is_some() {
             self.export_key(key)
+        } else if self.import.is_some() {
+            self.import_key(key)
         } else if self.album_popup.is_some() {
             self.album_popup_key(key)
         } else if self.rename.is_some() {
@@ -77,6 +88,8 @@ impl AppCore {
     ) -> PopupOutcome {
         if self.export.is_some() {
             self.export_click(client_w_dip, x, y)
+        } else if self.import.is_some() {
+            self.import_click(client_w_dip, x, y)
         } else if self.album_popup.is_some() {
             self.album_popup_click(client_w_dip, x, y)
         } else if self.rename.is_some() {
@@ -111,6 +124,7 @@ impl AppCore {
                 self.duplicate_progress(id, done, total)
             }
             TaskMessage::ExportProgress { done, total } => self.export_progress(done, total),
+            TaskMessage::Import(message) => self.import_message(message),
             TaskMessage::ComparedImage { path, result } => {
                 self.compared_image_ready(&path, result);
                 PopupOutcome::Redraw

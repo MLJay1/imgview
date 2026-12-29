@@ -853,26 +853,6 @@ pub fn overview_tooltip(button: OverviewButton, config: &AppConfig) -> String {
     }
 }
 
-/// Non-blocking subtle bottom toast message.
-#[derive(Debug, Clone)]
-pub struct ToastState {
-    pub message: String,
-    pub expires_at: Instant,
-}
-
-impl ToastState {
-    pub fn show(message: impl Into<String>) -> Self {
-        Self {
-            message: message.into(),
-            expires_at: Instant::now() + Duration::from_millis(2400),
-        }
-    }
-
-    pub fn is_active(&self) -> bool {
-        Instant::now() < self.expires_at
-    }
-}
-
 /// Classifies Win32 `WM_MOUSEWHEEL` / `WM_MOUSEHWHEEL` events as coming from a laptop
 /// trackpad vs. a physical mouse wheel by correlating Raw Input events (`RIM_TYPEHID`
 /// Precision Touchpad reports and `RIM_TYPEMOUSE` wheel packets), kinetic inertia

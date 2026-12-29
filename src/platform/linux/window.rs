@@ -2,7 +2,7 @@ use crate::core::albums::AlbumStore;
 use crate::core::app::{
     AppCore, OverviewCore, OverviewRatingOutcome, OverviewUndoOutcome, SearchKeyOutcome,
     SingleRatingOutcome, UndoSingleOutcome, OVERVIEW_REBUILD_DELAY_MS, PREFETCH_AHEAD, PREFETCH_PROMOTE_DELAY_MS,
-    RAPID_SCRUB_WINDOW_MS, SETTLE_HQ_DELAY_MS, TITLEBAR_THROTTLE_MS, TOAST_DURATION_MS,
+    RAPID_SCRUB_WINDOW_MS, SETTLE_HQ_DELAY_MS, TITLEBAR_THROTTLE_MS,
     TOOLTIP_DELAY_MS,
 };
 use crate::core::cache::{CacheKey, DecodeEvent, DecodeScheduler, PrefetchCandidate};
@@ -28,6 +28,7 @@ use crate::core::overview::{
 use crate::core::library::{LibraryMessage, SidebarOutcome, ViewChange};
 use crate::core::menu::{MenuCommand, MenuEntry};
 use crate::core::popup::{PopupOutcome, TaskMessage};
+use crate::core::toast::ToastState;
 use crate::core::rename::RenameJob;
 use crate::core::settings::SettingsHit;
 use crate::core::thumbnails::{
@@ -37,7 +38,7 @@ use crate::core::thumbnails::{
 use crate::core::ui::{
     compute_search_bar_layout, directional_scrub_thumb_indices, hit_test_sort_menu,
     overview_tooltip, prioritize_thumbnail_indices, toolbar_tooltip, GalleryDragState,
-    GalleryState, SearchBarState, SortMenuLayout, TextKey, ToastState, ToolbarIcon, ToolbarLayout,
+    GalleryState, SearchBarState, SortMenuLayout, TextKey, ToolbarIcon, ToolbarLayout,
     TooltipState, GALLERY_HEIGHT_DIP, TOOLBAR_HEIGHT_DIP,
 };
 use crate::platform::linux::folder_watch::{scan_folder_natural, FolderWatcher};
@@ -299,8 +300,12 @@ impl LinuxState {
 
     /// Always shown, even when regular confirmation toasts are turned off.
     fn show_warning(&mut self, msg: impl Into<String>) {
-        self.toast = Some(ToastState::show(msg));
-        self.timer_toast_expire = Some(Instant::now() + Duration::from_millis(TOAST_DURATION_MS));
+        self.set_toast(ToastState::show(msg));
+    }
+
+    fn set_toast(&mut self, toast: ToastState) {
+        self.timer_toast_expire = Some(Instant::now() + toast.timer());
+        self.toast = Some(toast);
         self.request_redraw();
     }
 
@@ -961,6 +966,12 @@ impl LinuxState {
                 self.request_redraw();
                 self.pick_folder_for(op);
             }
+            PopupOutcome::AskFolder(title, start) => {
+                if let Some(folder) = pick_folder_dialog(title, start.as_deref()) {
+                    self.core.import_folder_chosen(folder);
+                }
+                self.request_redraw();
+            }
             PopupOutcome::FileOp(op) => {
                 self.request_redraw();
                 self.start_file_op(op);
@@ -971,6 +982,7 @@ impl LinuxState {
                 self.update_title(true);
             }
             PopupOutcome::Toast(message) => self.show_toast(message),
+            PopupOutcome::UndoToast(message) => self.set_toast(ToastState::with_undo(message)),
         }
     }
 
@@ -1221,6 +1233,12 @@ impl LinuxState {
             }
         }
         if action == Action::UndoMetadata
+            && let Some(outcome) = self.core.undo_folder_removal()
+        {
+            self.apply_popup_outcome(outcome);
+            return;
+        }
+        if action == Action::UndoMetadata
             && let Some(op) = self.core.undo_rename()
         {
             self.start_file_op(op);
@@ -1255,6 +1273,7 @@ impl LinuxState {
                 }
                 self.request_redraw();
             }
+            Action::ImportPhotos => self.open_import(),
             Action::TogglePairs => {
                 let message = self.core.toggle_pairs();
                 self.rebuild_gallery_filter_and_search();
@@ -1993,6 +2012,25 @@ impl LinuxState {
         }
     }
 
+    /// Opens the import, for which the library has to be open, or stops the one that is running.
+    fn open_import(&mut self) {
+        if let Some(message) = self.core.cancel_import() {
+            self.show_warning(message);
+            return;
+        }
+        if !self.config.grid_views.has_library() {
+            self.show_warning("Photos are imported into the library, which is turned off in Settings");
+            return;
+        }
+        if self.library.is_none() {
+            self.change_view(Action::ToggleLibrary);
+        }
+        if self.library.is_some() {
+            self.core.open_import();
+            self.request_redraw();
+        }
+    }
+
     fn open_library(&mut self, selection: Selection) {
         if self.overview.take().is_some() {
             self.renderer.clear_overview_thumbnails();
@@ -2027,7 +2065,14 @@ impl LinuxState {
     /// `true` if the click was meant for the sidebar of the library.
     fn sidebar_mouse_down(&mut self, x_dip: f32, y_dip: f32) -> bool {
         let (cw_dip, ch_dip) = self.renderer.client_size_dip();
-        match self.core.sidebar_click(cw_dip, ch_dip, x_dip, y_dip) {
+        let mut double = false;
+        if self.core.is_over_sidebar(cw_dip, ch_dip, x_dip, y_dip) {
+            double = self.take_double_click();
+            if !double {
+                self.last_left_click = Some((Instant::now(), self.last_mouse_px));
+            }
+        }
+        match self.core.sidebar_click(cw_dip, ch_dip, x_dip, y_dip, double) {
             SidebarOutcome::Outside => return false,
             SidebarOutcome::Redraw => self.request_redraw(),
             SidebarOutcome::RebuildFilter => self.rebuild_gallery_filter_and_search(),
@@ -2040,7 +2085,9 @@ impl LinuxState {
                     self.show_toast(message);
                 }
             }
+            SidebarOutcome::Import => self.open_import(),
             SidebarOutcome::Toast(message) => self.show_toast(message),
+            SidebarOutcome::UndoToast(message) => self.set_toast(ToastState::with_undo(message)),
         }
         true
     }
@@ -2190,6 +2237,7 @@ impl LinuxState {
             | Action::TogglePairs
             | Action::RenameFiles
             | Action::Export
+            | Action::ImportPhotos
             | Action::FindIdentical
             | Action::FindSimilar
             | Action::SelectExtraCopies
@@ -2318,14 +2366,19 @@ impl LinuxState {
         ov.ui.hit_test(&self.overview_grid(), &bar, x_dip, y_dip)
     }
 
+    /// Whether this click is the second one of a double-click.
+    fn take_double_click(&mut self) -> bool {
+        let at = self.last_mouse_px;
+        self.last_left_click.take().is_some_and(|(t, (x, y))| {
+            t.elapsed() < Duration::from_millis(DOUBLE_CLICK_MS)
+                && (at.0 - x).abs() < 6.0
+                && (at.1 - y).abs() < 6.0
+        })
+    }
+
     fn overview_mouse_down(&mut self, x_dip: f32, y_dip: f32) {
         let (ctrl, shift) = (self.modifiers.control_key(), self.modifiers.shift_key());
-        let now = Instant::now();
-        let double = self.last_left_click.take().is_some_and(|(t, (x, y))| {
-            now.duration_since(t) < Duration::from_millis(DOUBLE_CLICK_MS)
-                && (self.last_mouse_px.0 - x).abs() < 6.0
-                && (self.last_mouse_px.1 - y).abs() < 6.0
-        });
+        let double = self.take_double_click();
         let hit = self.overview_hit(x_dip, y_dip);
         let grid = self.overview_grid();
         let c = &mut self.core;
@@ -2342,7 +2395,7 @@ impl LinuxState {
             Some(OverviewHit::Card { index, on_check }) => {
                 ov.ui.click(items, index, ctrl || on_check, shift);
                 if !on_check && !ctrl && !shift {
-                    self.last_left_click = Some((now, self.last_mouse_px));
+                    self.last_left_click = Some((Instant::now(), self.last_mouse_px));
                 }
             }
             Some(OverviewHit::Scrollbar) => {
@@ -2563,8 +2616,15 @@ impl LinuxState {
             }
             return;
         }
+        if let FileOpKind::Import(job) = &op.kind {
+            if let Some(message) = self.core.finish_import(job, result.err()) {
+                self.show_warning(message);
+            }
+            self.request_redraw();
+            return;
+        }
         let removed = match op.kind {
-            FileOpKind::Rename(_) | FileOpKind::Export(_) => return,
+            FileOpKind::Rename(_) | FileOpKind::Export(_) | FileOpKind::Import(_) => return,
             FileOpKind::Copy(_) => HashSet::new(),
             FileOpKind::Move(_) | FileOpKind::Recycle => op.removed_paths(),
         };
@@ -3366,6 +3426,10 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                     }
                     (MouseButton::Left, ElementState::Pressed) => {
                         st.clear_tooltip();
+                        if let Some(outcome) = st.core.toast_click(cw_dip, ch_dip, x_dip, y_dip) {
+                            st.apply_popup_outcome(outcome);
+                            return;
+                        }
                         if st.settings.open {
                             st.handle_settings_click(x_dip, y_dip);
                             return;
@@ -3656,7 +3720,6 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                 let show_gallery = c.is_gallery_shown();
                 let transform = c.combined_transform();
                 let anim_frame_info = c.anim_frame_info();
-                let toast_message = c.active_toast_text().map(str::to_string);
                 let img_has_alpha = c.current_meta.as_ref().is_some_and(|m| m.has_alpha);
                 let hist = c
                     .cached_histogram
@@ -3697,7 +3760,6 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                     current_meta: c.current_meta.as_ref(),
                     anim_frame_info,
                     histogram: hist,
-                    toast_message: toast_message.as_deref(),
                     tooltip: c.active_tooltip.as_ref(),
                     popup_menu: st.popup_menu.as_ref(),
                     interactive_motion: c.interactive_motion,
@@ -3860,9 +3922,7 @@ pub fn run(
     // Closes the window, then drains pending metadata writes and lets any queued/running file
     // operation finish so nothing is dropped or left half-copied.
     if let Some(mut st) = app.state.take() {
-        if let Some(export) = &st.running_export {
-            export.cancel();
-        }
+        st.core.cancel_background_jobs();
         if let Some(thread) = st.file_op_thread.take() {
             let _ = thread.join();
         }

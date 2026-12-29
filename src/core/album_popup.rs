@@ -352,8 +352,8 @@ impl AppCore {
             return SidebarOutcome::Redraw;
         };
         // Showing more than what was saved would be misleading.
-        let roots = &self.config.library_folders;
-        if what.folder.as_ref().is_some_and(|f| !roots.iter().any(|root| f.starts_with(root))) {
+        let folders = self.config.library();
+        if what.folder.as_ref().is_some_and(|f| !folders.leads_to(f)) {
             return SidebarOutcome::Toast("The folder of this search isn't in the library".into());
         }
         if what.album.as_ref().is_some_and(|a| self.albums.album(a).is_none()) {
@@ -390,7 +390,11 @@ impl AppCore {
     pub fn library_command(&mut self, command: LibraryCommand) -> PopupOutcome {
         match command {
             LibraryCommand::RemoveFolder => {
-                self.remove_menu_folder().map_or(PopupOutcome::Redraw, PopupOutcome::Toast)
+                self.remove_menu_folder().map_or(PopupOutcome::Redraw, PopupOutcome::UndoToast)
+            }
+            LibraryCommand::RestoreFolders => {
+                let folder = self.take_menu_folder();
+                folder.map_or(PopupOutcome::Redraw, |f| PopupOutcome::Toast(self.add_library_folder(f)))
             }
             LibraryCommand::Rename => {
                 if let Some(entry) = self.take_menu_entry() {

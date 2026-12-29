@@ -30,6 +30,8 @@ pub enum Ink {
     Rgb([f32; 3]),
     /// Text directly on the background of the images.
     Canvas,
+    /// Behind the message at the bottom.
+    Toast,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

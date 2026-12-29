@@ -3709,9 +3709,11 @@ mod tests {
 
         for name in ["1L3A0076.CR3", "DSC00910.ARW", "DSC05828.JPG"] {
             let path = Path::new("test_assets").join(name);
-            let Ok((_, embedded)) = crate::core::metadata::read_metadata_and_exif(&path) else { continue };
+            if !path.exists() {
+                continue; // Not in the repository.
+            }
+            let (_, embedded) = crate::core::metadata::read_metadata_and_exif(&path).unwrap();
             let shot = read_capture_info(&path, embedded.as_deref()).1;
-            println!("{name}: {shot:?}");
             assert!(!shot.camera.is_empty() && !shot.lens.is_empty(), "{name}: {shot:?}");
             assert!(shot.iso > 0 && shot.aperture > 0 && shot.focal_length > 0, "{name}: {shot:?}");
         }
