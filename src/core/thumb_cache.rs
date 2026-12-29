@@ -2,6 +2,7 @@
 //! as fast as reading a cached thumbnail, so only images that were slow to decode are stored.
 
 use crate::core::catalog::cache_dir;
+use crate::core::config::replace_file_with;
 use crate::core::thumbnails::{decode_overview_thumbnail, DecodedThumbnail};
 use crate::core::video::is_video;
 use image::codecs::jpeg::JpegEncoder;
@@ -55,12 +56,7 @@ fn store(file: &Path, thumb: &DecodedThumbnail) -> Option<()> {
         .ok()?;
     fs::create_dir_all(file.parent()?).ok()?;
     // Complete or not there at all, also for a second window.
-    let tmp = file.with_extension(format!("{}.tmp", std::process::id()));
-    let written = fs::write(&tmp, bytes).and_then(|()| fs::rename(&tmp, file));
-    if written.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    written.ok()
+    replace_file_with(file, &bytes, false).ok()
 }
 
 fn decode_with(dir: &Path, path: &Path, max_dim: u32, slow: Duration) -> Option<DecodedThumbnail> {

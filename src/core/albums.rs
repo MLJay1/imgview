@@ -2,7 +2,7 @@
 //! photos, so they are stored with the settings. An album only lists files; nothing here ever
 //! touches a photo.
 
-use crate::core::config::{replace_file, AppConfig};
+use crate::core::config::{lock_file, replace_file, AppConfig};
 use crate::core::folder::{natural_cmp_fallback, FilterOption};
 use crate::core::shot::ShotRange;
 use serde::{Deserialize, Serialize};
@@ -141,26 +141,11 @@ fn read(file: &Path) -> Result<Stored, String> {
     Ok(stored)
 }
 
-/// Keeps other windows from changing the file between reading and writing it.
 fn lock(file: &Path) -> Result<fs::File, String> {
-    let failed = |e: std::io::Error| format!("The albums can't be saved: {e}");
-    if let Some(dir) = file.parent() {
-        fs::create_dir_all(dir).map_err(failed)?;
-    }
-    let lock = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(file.with_extension("lock"))
-        .map_err(failed)?;
-    for _ in 0..50 {
-        match lock.try_lock() {
-            Err(fs::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(20)),
-            // Some network folders can't lock files. That's no reason not to save.
-            Ok(()) | Err(fs::TryLockError::Error(_)) => return Ok(lock),
-        }
-    }
-    Err("Another window is changing the albums, try again in a moment".into())
+    lock_file(file).map_err(|e| match e.kind() {
+        ErrorKind::WouldBlock => "Another window is changing the albums, try again in a moment".into(),
+        _ => format!("The albums can't be saved: {e}"),
+    })
 }
 
 impl AlbumStore {

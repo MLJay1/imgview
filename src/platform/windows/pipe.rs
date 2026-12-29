@@ -3,6 +3,7 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_IO_PENDING, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GENERIC_WRITE, HANDLE,
     INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
@@ -14,13 +15,13 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, WaitNamedPipeW, PIPE_READMODE_BYTE,
-    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeServerProcessId,
+    WaitNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
 };
 use windows::Win32::System::Threading::{
     CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects, INFINITE,
 };
-use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY};
+use windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
 use windows::core::PCWSTR;
 
 /// Builds a per-user Named Pipe path so multiple users / sessions on the same machine never collide.
@@ -79,7 +80,10 @@ pub fn try_send_to_existing_instance(path: Option<&Path>) -> bool {
         }
 
         // Allow the existing instance to bring itself to the foreground on Windows 10/11.
-        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        let mut owner = 0u32;
+        if GetNamedPipeServerProcessId(handle, &mut owner).is_ok() {
+            let _ = AllowSetForegroundWindow(owner);
+        }
 
         // Transmit exact UTF-16LE bytes (preserves arbitrary Windows paths, spaces, and surrogates).
         let bytes: Vec<u8> = match abs_path {
@@ -192,6 +196,8 @@ impl SingleInstanceServer {
                         if connected {
                             let mut buf = Vec::new();
                             let mut chunk = [0u8; 4096];
+                            // For the whole message, or a slow sender would block everyone else.
+                            let deadline = Instant::now() + Duration::from_secs(2);
                             loop {
                                 let _ = ResetEvent(io_ev);
                                 let mut read_ov = OVERLAPPED {
@@ -208,7 +214,8 @@ impl SingleInstanceServer {
                                     Ok(()) => true,
                                     Err(err) if err.code() == ERROR_IO_PENDING.to_hresult() => {
                                         let handles = [io_ev, stop_ev];
-                                        let w = WaitForMultipleObjects(&handles, false, 2000);
+                                        let left = deadline.saturating_duration_since(Instant::now());
+                                        let w = WaitForMultipleObjects(&handles, false, left.as_millis() as u32);
                                         if w == WAIT_OBJECT_0 {
                                             GetOverlappedResult(pipe, &read_ov, &mut read, false)
                                                 .is_ok()

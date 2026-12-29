@@ -240,8 +240,9 @@ fn list_card(root: &Path, with_videos: bool, stop: &AtomicBool) -> CardScan {
                 continue;
             }
             let name = Path::new(&name);
-            let is_photo = folder.starts_with(&photos) && (is_supported_extension(name) || is_xmp(name));
-            if is_photo || (with_videos && is_video(name)) {
+            let is_photo = folder.starts_with(&photos) && is_supported_extension(name);
+            // Sidecars without an image or video are sorted out below.
+            if is_photo || is_xmp(name) || (with_videos && is_video(name)) {
                 let mut base = fold_name(name.as_os_str());
                 base.truncate(base_len(Path::new(&base)));
                 let picture = found.entry((folder.clone(), base)).or_default();
@@ -259,8 +260,8 @@ fn list_card(root: &Path, with_videos: bool, stop: &AtomicBool) -> CardScan {
     for (_, mut picture) in found {
         let files = &mut picture.picture.files;
         files.sort_by_key(|f| (is_xmp(f), is_video(f), f.clone()));
-        if files.first().is_some_and(|f| is_xmp(f)) {
-            scan.others += files.len();
+        if let Some(first) = files.first().filter(|f| is_xmp(f)) {
+            scan.others += if first.starts_with(&photos) { files.len() } else { 0 };
         } else {
             scan.pictures.push(picture);
         }
@@ -536,16 +537,26 @@ fn copy_verified(from: &Path, to: &Path, cancelled: &AtomicBool) -> Result<(), S
     }
     out.sync_all().map_err(text)?;
     drop(out);
-    let expected = (len, hash.finish());
-    // Not every drive can do it the strict way.
-    let found = match hash_from_disk(to) {
-        Ok(found) if found.0 == len => found,
-        _ => hash_file(to).map_err(text)?,
-    };
-    if found != expected {
+    if !has_arrived(to, (len, hash.finish())).map_err(text)? {
         return Err("the copy differs from the original".into());
     }
     Ok(())
+}
+
+/// Whether the disk holds what was written to `file`.
+fn has_arrived(file: &Path, expected: (u64, u64)) -> io::Result<bool> {
+    // Not every drive can do it the strict way.
+    let found = match hash_from_disk(file) {
+        Ok(found) if found.0 == expected.0 => found,
+        _ => hash_file(file)?,
+    };
+    Ok(found == expected)
+}
+
+/// Call after `copy` has been synced.
+#[cfg(any(not(windows), test))]
+pub(crate) fn is_identical_on_disk(original: &Path, copy: &Path) -> io::Result<bool> {
+    has_arrived(copy, hash_file(original)?)
 }
 
 /// Files that are removed again unless they got their final names.

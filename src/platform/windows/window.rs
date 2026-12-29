@@ -26,6 +26,7 @@ use crate::core::overview::{
     CursorMove, FileOp, FileOpKind, Moves, OverviewBar, OverviewButton, OverviewGrid, OverviewHit,
     OverviewState, RatingEdit,
 };
+use crate::core::album_popup::FileOpStart;
 use crate::core::library::{LibraryMessage, SidebarOutcome, ViewChange};
 use crate::core::menu::{MenuCommand, MenuEntry};
 use crate::core::popup::{PopupOutcome, TaskMessage};
@@ -52,7 +53,7 @@ use crate::platform::windows::renderer::{
 };
 use crate::platform::windows::reveal::reveal_in_file_manager;
 use crate::platform::windows::shell_ops::{
-    confirm, copy_image_to_clipboard, open_with_default_app, open_with_dialog, read_text_from_clipboard,
+    copy_image_to_clipboard, open_with_default_app, open_with_dialog, read_text_from_clipboard,
     run_file_op, show_file_properties,
 };
 use crate::core::ui::{
@@ -2423,7 +2424,6 @@ impl WindowState {
         if fx.items_changed {
             self.last_synced_gallery_index = None;
             self.sync_gallery_to_active();
-            self.sync_overview();
             if self.overview.is_none() {
                 self.schedule_neighbor_prefetch(false, false);
             }
@@ -2894,26 +2894,22 @@ impl WindowState {
 
     /// Starts `op` now, or as soon as pending rating changes are saved into the files.
     fn start_file_op(&mut self, op: FileOp) -> DeferredOp {
-        if self.core.asks_before_delete(&op) {
-            self.invalidate();
-            return DeferredOp::None;
+        let unsaved = self.meta_worker.has_pending_writes();
+        let start = self.core.begin_file_op(op, self.file_op_running, unsaved);
+        self.apply_file_op_start(start)
+    }
+
+    fn apply_file_op_start(&mut self, start: FileOpStart) -> DeferredOp {
+        match start {
+            FileOpStart::Run(op) => {
+                self.file_op_running = true;
+                return DeferredOp::RunFileOp(op);
+            }
+            FileOpStart::Waits(message) => self.show_toast(message),
+            FileOpStart::Refused(message) => self.show_warning(message),
+            FileOpStart::Asking => self.invalidate(),
         }
-        if self.file_op_running || self.pending_file_op.is_some() {
-            self.show_warning("Another file operation is still running");
-            return DeferredOp::None;
-        }
-        if self.meta_worker.has_pending_writes() {
-            self.show_toast("Saving ratings first…");
-            self.pending_file_op = Some(Box::new(op));
-            return DeferredOp::None;
-        }
-        if let Err(message) = self.core.check_library_files(&op) {
-            self.show_warning(message);
-            return DeferredOp::None;
-        }
-        self.file_op_running = true;
-        self.core.file_op_started(&op);
-        DeferredOp::RunFileOp(op)
+        DeferredOp::None
     }
 
     /// Forgets the files that are gone and returns the new title.
@@ -3002,7 +2998,6 @@ impl WindowState {
         }
         self.last_synced_gallery_index = None;
         self.sync_gallery_to_active();
-        self.sync_overview();
         self.invalidate();
         self.format_current_title()
     }
@@ -3095,6 +3090,15 @@ impl WindowState {
     }
 
     fn show_no_image(&mut self) {
+        // Whatever is still being decoded must not appear any more.
+        self.decode_generation = self.decode_generation.wrapping_add(1);
+        self.scheduler.set_generation(self.decode_generation);
+        self.scheduler.clear_prefetch();
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_PREFETCH_PROMOTE);
+        }
+        self.demosaicing_current = false;
+        self.loading_initial = false;
         self.renderer.clear_image();
         self.current_path = None;
         self.current_meta = None;
@@ -3462,6 +3466,7 @@ unsafe extern "system" fn wnd_proc(
                     let _ = KillTimer(Some(hwnd), TIMER_SLIDESHOW);
                 }
                 state.ram_cache.clear();
+                state.core.unload_compared();
                 state.renderer.trim_for_minimize();
                 (Some(LRESULT(0)), DeferredOp::None)
             } else {
@@ -3497,6 +3502,7 @@ unsafe extern "system" fn wnd_proc(
                         };
                     }
                     if restored_from_min {
+                        state.core.restore_compared();
                         if state.slideshow_active && !state.slideshow_paused {
                             let ms = state.config.slideshow_interval_ms.max(500);
                             unsafe {
@@ -3657,7 +3663,10 @@ unsafe extern "system" fn wnd_proc(
                 state.show_warning(msg);
             }
             let op = if let Some(pending) = fx.start_pending_file_op {
-                state.start_file_op(pending)
+                let unsaved = state.meta_worker.has_pending_writes();
+                let running = state.file_op_running;
+                let start = state.core.resume_file_op(pending, running, unsaved);
+                state.apply_file_op_start(start)
             } else if fx.update_title {
                 DeferredOp::SetTitle(state.format_current_title())
             } else {
@@ -4060,11 +4069,8 @@ unsafe extern "system" fn wnd_proc(
                     state.search_bar.select_all = false;
                 }
                 let count = state.folder_index.items.len();
-                if y_dip >= client_h_dip - 12.0
-                    && let Some((track, thumb)) =
-                        state
-                            .gallery_state
-                            .scrollbar_rects(count, client_w_dip, client_h_dip)
+                if let Some((track, thumb)) =
+                    state.gallery_state.scrollbar_at(y_dip, count, client_w_dip, client_h_dip)
                 {
                     let grab_offset = if x_dip >= thumb.left && x_dip <= thumb.right {
                         x_dip - thumb.left
@@ -4411,10 +4417,9 @@ unsafe extern "system" fn wnd_proc(
                 }
 
                 let next_sb_hover = state.is_gallery_shown()
-                    && y_dip >= client_h_dip - 12.0
                     && state
                         .gallery_state
-                        .scrollbar_rects(state.folder_index.items.len(), client_w_dip, client_h_dip)
+                        .scrollbar_at(y_dip, state.folder_index.items.len(), client_w_dip, client_h_dip)
                         .is_some();
                 if next_sb_hover != state.gallery_state.scrollbar_hovered {
                     state.gallery_state.scrollbar_hovered = next_sb_hover;
@@ -4526,6 +4531,7 @@ unsafe extern "system" fn wnd_proc(
                 || state.dragging
                 || state.gallery_drag.is_some()
                 || state.overview.is_some()
+                || state.core.is_menu_open()
             {
                 DeferredOp::None
             } else {
@@ -4557,6 +4563,9 @@ unsafe extern "system" fn wnd_proc(
                     };
                     drop(state);
                     execute_deferred(hwnd, &cell, op);
+                    return LRESULT(0);
+                }
+                if state.is_over_popup(pt) {
                     return LRESULT(0);
                 }
                 let entries = state.core.context_menu();
@@ -4613,6 +4622,8 @@ unsafe extern "system" fn wnd_proc(
                         -(delta * 3.0).round() as isize,
                     );
                     state.invalidate();
+                } else if state.core.is_menu_open() {
+                    // Scrolling must not change what is behind the open menu.
                 } else if state.core.is_over_sidebar(client_w_dip, client_h_dip, x_dip, y_dip) {
                     state.core.sidebar_scroll(client_h_dip, -(delta as f32) * 3.0);
                     state.invalidate();
@@ -5021,11 +5032,9 @@ fn execute_deferred(hwnd: HWND, cell: &Rc<RefCell<WindowState>>, deferred: Defer
                     let mut st = cell.borrow_mut();
                     match AppConfig::import_from_path(&path) {
                         Ok(new_cfg) => {
-                            let resort = new_cfg.sort_order() != st.config.sort_order();
-                            st.core.replace_config(new_cfg);
+                            let rescan = st.core.replace_config(new_cfg);
                             st.rebuild_gallery_filter_and_search();
-                            if resort
-                                && !st.core.resort_library()
+                            if rescan
                                 && let Some(folder) = st.folder_index.folder.clone()
                             {
                                 st.start_folder_scan(folder);
@@ -5185,21 +5194,12 @@ fn execute_deferred(hwnd: HWND, cell: &Rc<RefCell<WindowState>>, deferred: Defer
         }
         DeferredOp::RunFileOp(op) => {
             let mut moved = Moves::new();
-            let question = format!("Move {} to the Recycle Bin?", op.describe_files());
-            let result = if op.kind == FileOpKind::Recycle
-                && op.image_count() > 1
-                && !confirm(hwnd, &question, true)
-            {
-                Ok(false)
-            } else {
-                let sidecars = op.sidecars();
-                run_file_op(hwnd, &op, &sidecars, &mut moved, &mut |done, total| {
-                    if is_window_alive(cell) {
-                        cell.borrow_mut()
-                            .show_warning(format!("Checking copies… {done} of {total}"));
-                    }
-                })
-            };
+            let sidecars = op.sidecars();
+            let result = run_file_op(hwnd, &op, &sidecars, &mut moved, &mut |done, total| {
+                if is_window_alive(cell) {
+                    cell.borrow_mut().show_warning(format!("Checking copies… {done} of {total}"));
+                }
+            });
             if is_window_alive(cell) {
                 let (title, closing) = {
                     let mut st = cell.borrow_mut();

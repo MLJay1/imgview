@@ -1,4 +1,4 @@
-use crate::core::albums::AlbumStore;
+use crate::core::album_popup::FileOpStart;
 use crate::core::app::{
     AppCore, OverviewCore, OverviewRatingOutcome, OverviewUndoOutcome, SearchKeyOutcome,
     SingleRatingOutcome, UndoSingleOutcome, OVERVIEW_REBUILD_DELAY_MS, PREFETCH_AHEAD, PREFETCH_PROMOTE_DELAY_MS,
@@ -246,6 +246,8 @@ struct LinuxState {
 
     /// Set while a file operation runs. Joined on exit, so that no file is left half copied.
     file_op_thread: Option<std::thread::JoinHandle<()>>,
+    /// The user has closed the window, but a file operation isn't done yet.
+    closing: bool,
 }
 
 impl Deref for LinuxState {
@@ -1132,11 +1134,9 @@ impl LinuxState {
         if let Some(p) = import_config_dialog() {
             match AppConfig::import_from_path(&p) {
                 Ok(cfg) => {
-                    let resort = cfg.sort_order() != self.config.sort_order();
-                    self.core.replace_config(cfg);
+                    let rescan = self.core.replace_config(cfg);
                     self.rebuild_gallery_filter_and_search();
-                    if resort
-                        && !self.core.resort_library()
+                    if rescan
                         && let Some(folder) = self.folder_index.folder.clone()
                     {
                         self.start_folder_scan(folder);
@@ -2059,7 +2059,6 @@ impl LinuxState {
         if fx.items_changed {
             self.last_synced_gallery_index = None;
             self.sync_gallery_to_active();
-            self.sync_overview();
             if self.overview.is_none() {
                 self.schedule_neighbor_prefetch(false, false);
             }
@@ -2602,28 +2601,41 @@ impl LinuxState {
 
     /// Starts `op` now, or as soon as pending rating changes are saved into the files.
     fn start_file_op(&mut self, op: FileOp) {
-        if self.core.asks_before_delete(&op) {
-            self.request_redraw();
-            return;
-        }
-        if self.file_op_thread.is_some() || self.pending_file_op.is_some() {
-            self.show_warning("Another file operation is still running");
-            return;
-        }
-        if self.meta_worker.has_pending_writes() {
-            self.show_toast("Saving ratings first…");
-            self.pending_file_op = Some(Box::new(op));
-            return;
-        }
-        if let Err(message) = self.core.check_library_files(&op) {
-            self.show_warning(message);
-            return;
-        }
-        self.core.file_op_started(&op);
+        let (running, unsaved) = (self.file_op_thread.is_some(), self.meta_worker.has_pending_writes());
+        let start = self.core.begin_file_op(op, running, unsaved);
+        self.apply_file_op_start(start);
+    }
+
+    fn apply_file_op_start(&mut self, start: FileOpStart) {
+        let op = match start {
+            FileOpStart::Run(op) => op,
+            FileOpStart::Waits(message) => return self.show_toast(message),
+            FileOpStart::Refused(message) => return self.show_warning(message),
+            FileOpStart::Asking => return self.request_redraw(),
+        };
         let proxy = self.proxy.clone();
         self.file_op_thread = Some(run_file_op(op, move |op, result, moved| {
             let _ = proxy.send_event(AppUserEvent::FileOpDone(op, result, moved));
         }));
+    }
+
+    fn is_file_op_active(&self) -> bool {
+        self.file_op_thread.is_some() || self.pending_file_op.is_some()
+    }
+
+    /// Returns whether the app can close now. A file operation is finished first, with the
+    /// window hidden, so that everything that depends on its result is updated as well.
+    fn request_close(&mut self) -> bool {
+        self.should_close = false;
+        self.save_window_geometry();
+        self.core.cancel_background_jobs();
+        if !self.is_file_op_active() {
+            return true;
+        }
+        self.closing = true;
+        self.stop_anim_timer();
+        self.window.set_visible(false);
+        false
     }
 
     /// Forgets the files that are gone.
@@ -2710,7 +2722,6 @@ impl LinuxState {
         }
         self.last_synced_gallery_index = None;
         self.sync_gallery_to_active();
-        self.sync_overview();
         self.update_title(true);
         self.request_redraw();
     }
@@ -2836,6 +2847,7 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
             occluded: false,
             should_close: false,
             file_op_thread: None,
+            closing: false,
         };
 
         let proxy_tasks = self.proxy.clone();
@@ -2904,7 +2916,7 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
         self.state = Some(st);
     }
 
-    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: AppUserEvent) {
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: AppUserEvent) {
         let Some(st) = self.state.as_mut() else {
             return;
         };
@@ -3002,10 +3014,16 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                     st.show_warning(msg);
                 }
                 if let Some(pending) = fx.start_pending_file_op {
-                    st.start_file_op(pending);
+                    let (running, unsaved) =
+                        (st.file_op_thread.is_some(), st.meta_worker.has_pending_writes());
+                    let start = st.core.resume_file_op(pending, running, unsaved);
+                    st.apply_file_op_start(start);
                 }
             }
             AppUserEvent::ExternalOpen(path_opt) => {
+                if std::mem::take(&mut st.closing) {
+                    st.window.set_visible(true);
+                }
                 st.window.focus_window();
                 if let Some(p) = path_opt {
                     st.close_overview(None);
@@ -3029,6 +3047,9 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
             }
             AppUserEvent::Toast(msg) => st.show_toast(msg),
         }
+        if st.closing && !st.is_file_op_active() {
+            event_loop.exit();
+        }
     }
 
     fn window_event(
@@ -3042,26 +3063,28 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
         };
 
         if st.compare_input(&event) {
-            if st.should_close {
-                st.save_window_geometry();
+            if st.should_close && st.request_close() {
                 event_loop.exit();
             }
             return;
         }
         match event {
             WindowEvent::CloseRequested => {
-                st.save_window_geometry();
-                event_loop.exit();
+                if st.request_close() {
+                    event_loop.exit();
+                }
             }
             WindowEvent::Resized(size) => {
                 if size.width == 0 || size.height == 0 {
                     st.pause_playback_timers();
                     st.scheduler.clear_prefetch();
                     st.ram_cache.clear();
+                    st.core.unload_compared();
                     st.renderer.trim_for_minimize();
                     return;
                 }
                 st.renderer.resize(size.width, size.height);
+                st.core.restore_compared();
                 st.resume_playback_timers();
                 st.refit_if_needed();
                 st.last_synced_gallery_index = None;
@@ -3091,10 +3114,12 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                 st.pause_playback_timers();
                 st.scheduler.clear_prefetch();
                 st.ram_cache.clear();
+                st.core.unload_compared();
                 st.renderer.trim_for_minimize();
             }
             WindowEvent::Occluded(false) => {
                 st.occluded = false;
+                st.core.restore_compared();
                 st.resume_playback_timers();
                 // `trim_for_minimize` dropped the gallery thumbnails; fetch them again.
                 st.request_visible_thumbnails();
@@ -3161,9 +3186,12 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                 let PhysicalKey::Code(code) = event.physical_key else {
                     return;
                 };
-                if st.popup_menu.is_some() && code == KeyCode::Escape {
-                    st.popup_menu = None;
-                    st.request_redraw();
+                if st.popup_menu.is_some() {
+                    // Other keys must not change what is behind the open menu.
+                    if code == KeyCode::Escape {
+                        st.popup_menu = None;
+                        st.request_redraw();
+                    }
                     return;
                 }
                 if let Some(target_action) = st.settings.capturing_action {
@@ -3386,8 +3414,8 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                     }
                     let sb_hov = st
                         .gallery_state
-                        .scrollbar_rects(st.folder_index.items.len(), cw_dip, ch_dip)
-                        .is_some_and(|(track, _)| track.contains(x_dip, y_dip));
+                        .scrollbar_at(y_dip, st.folder_index.items.len(), cw_dip, ch_dip)
+                        .is_some();
                     if sb_hov != st.gallery_state.scrollbar_hovered {
                         st.gallery_state.scrollbar_hovered = sb_hov;
                         st.request_redraw();
@@ -3417,6 +3445,7 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                             && !st.dragging
                             && st.gallery_drag.is_none()
                             && st.overview.is_none()
+                            && !st.core.is_menu_open()
                         {
                             st.handle_action(if button == MouseButton::Back {
                                 Action::PrevImage
@@ -3426,7 +3455,7 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                         }
                     }
                     (MouseButton::Right, ElementState::Released) => {
-                        if st.settings.open {
+                        if st.settings.open || st.dragging || st.gallery_drag.is_some() {
                             return;
                         }
                         if st.overview.is_some() {
@@ -3444,6 +3473,9 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                             } else if !in_toolbar && !over_popup {
                                 st.show_overview_menu(x_dip, y_dip);
                             }
+                            return;
+                        }
+                        if st.core.is_over_popup(cw_dip, ch_dip, x_dip, y_dip) {
                             return;
                         }
                         let entries = st.core.context_menu();
@@ -3517,10 +3549,9 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                         if st.is_gallery_shown() && y_dip >= (ch_dip - GALLERY_HEIGHT_DIP).max(0.0) {
                             let count = st.folder_index.items.len();
                             if let Some((track, thumb)) =
-                                st.gallery_state.scrollbar_rects(count, cw_dip, ch_dip)
-                                && track.contains(x_dip, y_dip)
+                                st.gallery_state.scrollbar_at(y_dip, count, cw_dip, ch_dip)
                             {
-                                let grab = if thumb.contains(x_dip, y_dip) {
+                                let grab = if x_dip >= thumb.left && x_dip <= thumb.right {
                                     x_dip - thumb.left
                                 } else {
                                     let off = thumb.width() * 0.5;
@@ -3652,6 +3683,9 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                     st.core.popup_scroll(cw_dip, ch_dip, -(dy_lines * 3.0).round() as isize);
                     st.request_redraw();
                     return;
+                }
+                if st.core.is_menu_open() || st.popup_menu.is_some() {
+                    return; // Scrolling must not change what is behind the open menu.
                 }
                 if st.core.is_over_sidebar(cw_dip, ch_dip, x_dip, y_dip) {
                     st.core.sidebar_scroll(ch_dip, -dy_lines * 3.0);
@@ -3806,8 +3840,7 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
             _ => {}
         }
 
-        if st.should_close {
-            st.save_window_geometry();
+        if st.should_close && st.request_close() {
             event_loop.exit();
         }
     }
@@ -3944,18 +3977,11 @@ pub fn run(
     let result = event_loop
         .run_app(&mut app)
         .map_err(|e| format!("Event loop error: {e}"));
-    // Closes the window, then drains pending metadata writes and lets any queued/running file
-    // operation finish so nothing is dropped or left half-copied.
+    // Normally no file operation is running any more. If the window system went away, it still
+    // must not be left half-copied. Dropping the state writes pending metadata.
     if let Some(mut st) = app.state.take() {
         st.core.cancel_background_jobs();
         if let Some(thread) = st.file_op_thread.take() {
-            let _ = thread.join();
-        }
-        if let Some(pending) = st.core.pending_file_op.take() {
-            let _ = st.meta_worker.wait_for_writes(Duration::from_secs(30));
-            let thread = run_file_op(*pending, |_, _, moved| {
-                let _ = AlbumStore::default().follow(&moved);
-            });
             let _ = thread.join();
         }
     }

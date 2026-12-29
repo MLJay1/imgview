@@ -1,7 +1,7 @@
 use crate::core::canvas::{bake_transform_and_unpremultiply, ViewTransform};
 use std::os::windows::ffi::OsStrExt;
 use crate::core::overview::{plan_transfer, FileOp, FileOpKind, Moves};
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -118,24 +118,62 @@ const RECYCLE_FLAGS: FILEOPERATION_FLAGS = FILEOPERATION_FLAGS(
 /// the Recycle Bin. Windows itself does not even ask on network drives.
 #[implement(IFileOperationProgressSink)]
 struct RecycleGuard {
-    refused: Rc<Cell<bool>>,
+    refused: Rc<RefCell<Option<PathBuf>>>,
     /// Tests only want to know what would happen.
     dry_run: bool,
 }
 
-fn recycle(hwnd: HWND, files: &[PathBuf]) -> Result<bool, String> {
-    let refused = Rc::new(Cell::new(false));
-    let result = delete_guarded(hwnd, files, &refused, false);
-    if !refused.get() {
-        return result.map_err(|e| format!("Could not move to the Recycle Bin: {}", e.message()));
+/// Recycles everything that can be recycled and returns the rest. `recycle` does it until it comes
+/// to a file that would be deleted for good, and returns that one.
+fn recycle_possible(
+    files: &[PathBuf],
+    mut recycle: impl FnMut(&[PathBuf]) -> Result<(bool, Option<PathBuf>), String>,
+) -> Result<(bool, Vec<PathBuf>), String> {
+    let mut refused: Vec<PathBuf> = Vec::new();
+    let mut left = files.to_vec();
+    loop {
+        let (done, stopped_at) = recycle(&left)?;
+        let Some(stopped_at) = stopped_at else { return Ok((done, refused)) };
+        // Windows may spell the path in another way.
+        let real = |p: &Path| std::fs::canonicalize(p).ok();
+        let (key, real_path) = (path_key(&stopped_at), real(&stopped_at));
+        let is_it = |p: &Path| path_key(p) == key || (real_path.is_some() && real(p) == real_path);
+        // Only some files may be affected, such as those too large for the Recycle Bin. After a
+        // few of them it is probably the whole folder, which would take long one by one.
+        let folder = stopped_at.parent().map(path_key);
+        let in_folder = |p: &PathBuf| p.parent().map(path_key) == folder;
+        let whole_folder = refused.iter().filter(|p| in_folder(p)).count() >= 3;
+        let (no, rest): (Vec<_>, Vec<_>) = left
+            .into_iter()
+            .filter(|p| p.exists())
+            .partition(|p| is_it(p) || (whole_folder && in_folder(p)));
+        if no.is_empty() {
+            return Err("Could not move to the Recycle Bin".into());
+        }
+        refused.extend(no);
+        left = rest;
+        if left.is_empty() {
+            return Ok((true, refused));
+        }
     }
-    // Part of the files may be on another drive and already be recycled.
-    let left: Vec<PathBuf> = files.iter().filter(|p| p.exists()).cloned().collect();
-    if left.is_empty() {
-        return Ok(true);
+}
+
+fn recycle(hwnd: HWND, files: &[PathBuf]) -> Result<bool, String> {
+    let (done, left) = recycle_possible(files, |files| {
+        let refused = Rc::new(RefCell::new(None));
+        let result = delete_guarded(hwnd, files, &refused, false);
+        match refused.take() {
+            Some(file) => Ok((false, Some(file))),
+            None => result
+                .map(|done| (done, None))
+                .map_err(|e| format!("Could not move to the Recycle Bin: {}", e.message())),
+        }
+    })?;
+    if left.is_empty() || !done {
+        return Ok(done);
     }
     let text = format!(
-        "This drive has no Recycle Bin.\n\nDelete {} permanently? This cannot be undone.",
+        "There is no Recycle Bin for this.\n\nDelete {} permanently? This cannot be undone.",
         match &left[..] {
             [one] => one.file_name().unwrap_or_default().to_string_lossy().into_owned(),
             many => format!("{} files", many.len()),
@@ -154,7 +192,7 @@ fn recycle(hwnd: HWND, files: &[PathBuf]) -> Result<bool, String> {
 fn delete_guarded(
     hwnd: HWND,
     files: &[PathBuf],
-    refused: &Rc<Cell<bool>>,
+    refused: &Rc<RefCell<Option<PathBuf>>>,
     dry_run: bool,
 ) -> windows::core::Result<bool> {
     unsafe {
@@ -173,9 +211,9 @@ fn delete_guarded(
 }
 
 impl IFileOperationProgressSink_Impl for RecycleGuard_Impl {
-    fn PreDeleteItem(&self, flags: u32, _: Ref<'_, IShellItem>) -> windows::core::Result<()> {
+    fn PreDeleteItem(&self, flags: u32, item: Ref<'_, IShellItem>) -> windows::core::Result<()> {
         if flags & TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32 == 0 {
-            self.refused.set(true);
+            self.refused.replace(Some(shell_item_path(item.as_ref()).unwrap_or_default()));
             return Err(E_ABORT.into());
         }
         if self.dry_run { Err(E_ABORT.into()) } else { Ok(()) }
@@ -1027,13 +1065,35 @@ mod tests {
     fn recycling_refuses_drives_without_recycle_bin() {
         let t = Folder::new("recycle");
         let file = t.write("src/a.jpg", "a");
-        let refused = Rc::new(Cell::new(false));
+        let refused = Rc::new(RefCell::new(None));
         let _ = delete_guarded(HWND::default(), &[file], &refused, true);
-        assert!(!refused.get() && t.count("src") == 1);
+        assert!(refused.borrow().is_none() && t.count("src") == 1);
         if let Some(net) = t.as_network_path("src") {
             let _ = delete_guarded(HWND::default(), &[net.join("a.jpg")], &refused, true);
-            assert!(refused.get() && t.count("src") == 1);
+            assert_eq!(refused.take().map(|p| path_key(&p)), Some(path_key(&net.join("a.jpg"))));
+            assert!(t.count("src") == 1);
         }
+    }
+
+    #[test]
+    fn only_files_without_a_recycle_bin_are_left_for_deletion() {
+        let t = Folder::new("recycle_mixed");
+        let ours: Vec<PathBuf> = (0..3).map(|i| t.write(&format!("src/{i}.jpg"), "a")).collect();
+        let nas: Vec<PathBuf> = (0..9).map(|i| t.write(&format!("dst/{i}.jpg"), "a")).collect();
+        let mixed = [&ours[..1], &nas, &ours[1..]].concat();
+        let mut runs = 0;
+        let result = recycle_possible(&mixed, |files| {
+            runs += 1;
+            for file in files {
+                if file.starts_with(t.0.join("dst")) {
+                    return Ok((false, Some(file.clone())));
+                }
+                fs::remove_file(file).unwrap();
+            }
+            Ok((true, None))
+        });
+        assert_eq!(result, Ok((true, nas)));
+        assert_eq!((t.count("src"), t.count("dst"), runs), (0, 9, 5));
     }
 
     #[test]

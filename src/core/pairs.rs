@@ -114,13 +114,18 @@ impl FolderIndex {
 impl AppCore {
     /// Uses other settings, e.g. imported ones. The visible list has to be rebuilt afterwards.
     /// Settings from a file that doesn't mention any library folders leave the present ones alone.
-    pub fn replace_config(&mut self, mut config: AppConfig) {
+    /// Returns whether the open folder has to be scanned again.
+    #[must_use]
+    pub fn replace_config(&mut self, mut config: AppConfig) -> bool {
         if config.library_folders.is_empty() {
             config.set_library(self.config.library());
         }
+        let relist = config.sort_order() != self.config.sort_order()
+            || config.videos != self.config.videos;
         self.config = config;
         self.folder_index.follow_config(&self.config);
         self.sync_library_folders();
+        relist && !self.resort_library()
     }
 
     /// Whether the visible list has to be rebuilt when more ratings have been read.

@@ -4,8 +4,8 @@
 
 use crate::core::config::Action;
 use crate::core::dates::Section;
-use crate::core::decode::{is_raw_extension, is_supported_extension};
-use crate::core::video::is_media;
+use crate::core::decode::is_raw_extension;
+use crate::core::video::{is_media, is_video};
 use crate::core::folder::GalleryFilter;
 use crate::core::metadata::{ImageRatingMeta, PICK_ACCEPTED, PICK_NONE, PICK_REJECTED};
 use crate::core::tags::ColorLabel;
@@ -871,7 +871,8 @@ impl FileOp {
     /// for thousands of files.
     ///
     /// `NAME.xmp` may be shared by a RAW + JPEG pair. It is only recycled along with the last of
-    /// them. When moving, it follows the RAW, whose develop settings it usually holds.
+    /// them. When moving, it follows the RAW, whose develop settings it usually holds, and rather
+    /// a photo than its video.
     pub fn sidecars(&self) -> Vec<PathBuf> {
         if self.job().is_some() {
             return Vec::new(); // It takes care of them itself.
@@ -888,18 +889,20 @@ impl FileOp {
             let batch: HashSet<String> =
                 paths.iter().filter_map(|p| p.file_name()).map(fold_name).collect();
             let mut sidecars: HashMap<String, PathBuf> = HashMap::new();
-            // Images staying behind, by stem; the flag tells whether one of them is a RAW.
-            let mut staying: HashMap<String, bool> = HashMap::new();
+            // What stays behind, by stem, and who of them has the best claim to `NAME.xmp`.
+            let mut staying: HashMap<String, u8> = HashMap::new();
+            let claim = |p: &Path| if is_raw_extension(p) { 3 } else if is_video(p) { 1 } else { 2 };
             for entry in entries.flatten() {
                 let name = PathBuf::from(entry.file_name());
                 let folded = fold_name(name.as_os_str());
                 if name.extension().is_some_and(|e| e.eq_ignore_ascii_case("xmp")) {
                     sidecars.insert(folded, folder.join(&name));
-                } else if is_supported_extension(&name)
+                } else if is_media(&name)
                     && !batch.contains(&folded)
                     && let Some(stem) = name.file_stem()
                 {
-                    *staying.entry(fold_name(stem)).or_default() |= is_raw_extension(&name);
+                    let best = staying.entry(fold_name(stem)).or_default();
+                    *best = claim(&name).max(*best);
                 }
             }
             for p in paths {
@@ -912,7 +915,7 @@ impl FileOp {
                 let sibling = staying.get(&fold_name(stem)).copied();
                 let goes_along = match (&self.kind, sibling) {
                     (FileOpKind::Copy(_), _) | (_, None) => true,
-                    (FileOpKind::Move(_) | FileOpKind::Rename(_), Some(raw_stays)) => is_raw_extension(p) && !raw_stays,
+                    (FileOpKind::Move(_) | FileOpKind::Rename(_), Some(best)) => claim(p) > best,
                     (FileOpKind::Recycle | FileOpKind::Export(_) | FileOpKind::Import(_), Some(_)) => false,
                 };
                 if goes_along
@@ -1038,26 +1041,57 @@ pub fn transfer_files(files: &[PathBuf], dest: &Path, copy: bool, moved: &mut Mo
                 let _ = std::fs::remove_file(c);
             }
         }
-        for (file, target) in members.iter().zip(&claimed) {
-            if let Err(e) = transfer_one(file, target, copy) {
-                let _ = std::fs::remove_file(target);
-                let name = file.file_name().unwrap_or_default().to_string_lossy();
-                errors.push(format!("{name}: {e}"));
-            } else if !copy {
-                moved.push(((*file).clone(), target.clone()));
-            }
+        let pairs = || members.iter().map(|f| f.as_path()).zip(claimed.iter().map(PathBuf::as_path));
+        errors.extend(transfer_picture(&pairs().collect::<Vec<_>>(), copy).err());
+        if !copy {
+            let is_moved = |(from, to): &(&Path, &Path)| !from.exists() && to.exists();
+            moved.extend(pairs().filter(is_moved).map(|(from, to)| (from.to_path_buf(), to.to_path_buf())));
         }
     }
     errors
 }
 
+/// Moves or copies all files of a picture onto their (empty) targets, or none of them.
 #[cfg(any(not(windows), test))]
-fn transfer_one(src: &Path, target: &Path, copy: bool) -> std::io::Result<()> {
-    use std::fs::{self, FileTimes, OpenOptions};
-    if !copy && fs::rename(src, target).is_ok() {
+fn transfer_picture(files: &[(&Path, &Path)], copy: bool) -> Result<(), String> {
+    use std::fs;
+    let failed = |file: &Path, e: std::io::Error| {
+        format!("{}: {e}", file.file_name().unwrap_or_default().to_string_lossy())
+    };
+    // Those with an original that has to be deleted at the end.
+    let mut copied = Vec::new();
+    for (i, &(src, target)) in files.iter().enumerate() {
+        if !copy && fs::rename(src, target).is_ok() {
+            continue;
+        }
+        if let Err(e) = copy_onto(src, target, !copy) {
+            for &(src, target) in &files[..i] {
+                let is_moved = !copy && !copied.contains(&(src, target));
+                if is_moved {
+                    let _ = crate::core::rename::rename_no_replace(target, src);
+                } else {
+                    let _ = fs::remove_file(target);
+                }
+            }
+            for (_, target) in &files[i..] {
+                let _ = fs::remove_file(target);
+            }
+            return Err(failed(src, e));
+        }
+        copied.push((src, target));
+    }
+    if copy {
         return Ok(());
     }
-    // Another drive: copy completely, and only then remove the original.
+    // Another drive: the originals go once everything has arrived.
+    copied.iter().try_for_each(|(src, _)| {
+        fs::remove_file(src).map_err(|e| failed(src, e) + ". It was copied, but the original is still there")
+    })
+}
+
+#[cfg(any(not(windows), test))]
+fn copy_onto(src: &Path, target: &Path, verify: bool) -> std::io::Result<()> {
+    use std::fs::{self, FileTimes, OpenOptions};
     let meta = fs::metadata(src)?;
     // Opened first, because a read-only original makes the copy read-only as well.
     let out = OpenOptions::new().write(true).open(target)?;
@@ -1068,14 +1102,14 @@ fn transfer_one(src: &Path, target: &Path, copy: bool) -> std::io::Result<()> {
     if let Ok(modified) = meta.modified() {
         let _ = out.set_times(FileTimes::new().set_modified(modified));
     }
-    if copy {
-        return Ok(());
+    if verify {
+        out.sync_all()?;
+        drop(out);
+        if !crate::core::import::is_identical_on_disk(src, target)? {
+            return Err(std::io::Error::other("the copy differs from the original"));
+        }
     }
-    out.sync_all()?;
-    if out.metadata()?.len() != meta.len() {
-        return Err(std::io::Error::other("copy is incomplete"));
-    }
-    fs::remove_file(src)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1379,6 +1413,11 @@ mod tests {
         assert_eq!(run(&mv, &["p.cr3"]), ["p.xmp"]);
         assert!(run(&FileOpKind::Recycle, &["p.cr3"]).is_empty());
         assert_eq!(run(&cp, &["p.jpg"]), ["p.xmp"]);
+
+        fs::write(dir.join("a.mov"), b"x").unwrap();
+        assert_eq!(run(&mv, &["a.jpg"]), ["a.xmp"], "rather the photo's than the video's");
+        assert!(run(&mv, &["a.mov"]).is_empty());
+        assert!(run(&FileOpKind::Recycle, &["a.jpg"]).is_empty(), "the video may need it");
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1426,6 +1465,22 @@ mod tests {
         assert_eq!(transfer_files(&[gone], &dst, false, &mut moved).len(), 1);
         assert_eq!(moved.len(), files.len());
         assert!(!dst.join("missing.jpg").exists());
+
+        // Neither is a picture torn apart if only one of its files fails.
+        let pair = [src.join("p.cr3"), src.join("p.jpg")];
+        fs::write(&pair[0], b"raw").unwrap();
+        for copy in [false, true] {
+            assert_eq!(transfer_files(&pair, &dst, copy, &mut moved).len(), 1);
+            assert_eq!(moved.len(), files.len());
+            assert_eq!((list(&src), list(&dst).len()), (vec!["p.cr3".to_string()], 11));
+        }
+
+        // To another drive.
+        fs::write(&pair[1], b"jpeg").unwrap();
+        let to = dst.join("copy.jpg");
+        fs::write(&to, b"").unwrap();
+        copy_onto(&pair[1], &to, true).unwrap();
+        assert_eq!(fs::read(&to).unwrap(), b"jpeg");
         fs::remove_dir_all(&root).unwrap();
     }
 }

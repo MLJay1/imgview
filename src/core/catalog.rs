@@ -4,7 +4,7 @@
 
 use crate::core::albums::{path_key, AlbumImages};
 use crate::core::bursts::{find_bursts, read_look, to_look_at, Frame, Look};
-use crate::core::config::{SortKey, SortOrder};
+use crate::core::config::{replace_file_with, SortKey, SortOrder};
 use crate::core::dates::{date_label, day_number, file_date, is_date, Days};
 use crate::core::decode::{contain_decoder_panic, read_capture_info};
 use crate::core::folder::natural_cmp_fallback;
@@ -156,15 +156,7 @@ impl Index {
     fn save(&self, path: &Path) -> io::Result<()> {
         let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
         fs::create_dir_all(dir)?;
-        let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-        let result = serde_json::to_vec(self)
-            .map_err(io::Error::from)
-            .and_then(|bytes| fs::write(&tmp, bytes))
-            .and_then(|()| fs::rename(&tmp, path));
-        if result.is_err() {
-            let _ = fs::remove_file(&tmp);
-        }
-        result
+        replace_file_with(path, &serde_json::to_vec(self)?, false)
     }
 }
 
@@ -757,10 +749,15 @@ impl Worker {
                     }
                 }
                 Command::Forget(paths) => {
+                    let mut by_folder: HashMap<&Path, HashSet<&OsStr>> = HashMap::new();
                     for path in &paths {
-                        let Some(dir) = path.parent() else { continue };
+                        if let (Some(dir), Some(name)) = (path.parent(), path.file_name()) {
+                            by_folder.entry(dir).or_default().insert(name);
+                        }
+                    }
+                    for (dir, names) in by_folder {
                         if let Some(photos) = self.index.folders.get_mut(dir) {
-                            photos.retain(|p| !paths.contains(&dir.join(&p.name)));
+                            photos.retain(|p| !names.contains(OsStr::new(&p.name)));
                             if photos.is_empty() {
                                 self.index.folders.remove(dir);
                             }
@@ -911,7 +908,7 @@ impl Worker {
             .collect();
         let mut photos = Vec::with_capacity(images.len());
         let mut to_read: Vec<(&DirItem, [Stamp; 3], bool)> = Vec::new();
-        let mut kept = HashMap::new();
+        let mut kept: HashMap<String, (Stamp, Option<Look>)> = HashMap::new();
         for item in images {
             let stamps = stamps_of(item);
             match known.get(&item.name) {
@@ -919,15 +916,17 @@ impl Worker {
                 old => {
                     // Still listed as it was if the library closes before its turn.
                     if let Some(old) = old {
-                        kept.insert(item.name.clone(), old.clone());
+                        kept.insert(item.name.clone(), (old.stamps[0], old.look.clone()));
+                        photos.push(old.clone());
                     }
                     to_read.push((item, stamps, old.is_some()));
                 }
             }
         }
         let mut changed = Vec::new();
-        self.unsaved |= !to_read.is_empty() || photos.len() + kept.len() != known_count;
-        self.view_due |= photos.len() + kept.len() != known_count;
+        self.unsaved |= !to_read.is_empty() || photos.len() != known_count;
+        self.view_due |= photos.len() != known_count;
+        self.store(dir, photos);
         for chunk in to_read.chunks(READ_CHUNK) {
             let share = chunk.len().div_ceil(READ_THREADS);
             let mut read: Vec<Photo> = std::thread::scope(|scope| {
@@ -942,12 +941,12 @@ impl Worker {
                 jobs.into_iter().flat_map(|job| job.join().unwrap_or_default()).collect()
             });
             for photo in &mut read {
-                if let Some(old) = kept.remove(&photo.name)
-                    && (old.stamps[0] == photo.stamps[0]
+                if let Some((stamp, look)) = kept.remove(&photo.name)
+                    && (stamp == photo.stamps[0]
                         || self.own_writes.contains(&dir.join(&photo.name)))
                 {
                     // We only write metadata.
-                    photo.look = old.look;
+                    photo.look = look;
                 }
             }
             changed.extend(
@@ -957,14 +956,17 @@ impl Worker {
                     .map(|(item, ..)| dir.join(&item.name))
                     .filter(|path| !self.own_writes.remove(path)),
             );
+            // A folder may hold thousands of new images, so don't wait for its end.
+            let mut photos = self.index.folders.remove(dir).unwrap_or_default();
+            let names: HashSet<&str> = read.iter().map(|p| p.name.as_str()).collect();
+            photos.retain(|p| !names.contains(p.name.as_str()));
             photos.extend(read);
+            self.store(dir, photos);
             self.view_due = true;
             if with_subfolders && let Some(done) = self.progress.as_mut() {
                 *done += chunk.len();
                 (self.on_event)(CatalogEvent::Progress(self.progress));
             }
-            // A folder may hold thousands of new images, so don't wait for its end.
-            self.store(dir, photos.iter().cloned().chain(kept.values().cloned()).collect());
             if self.last_view.elapsed() >= VIEW_INTERVAL {
                 self.send_view();
             }
@@ -972,7 +974,6 @@ impl Worker {
                 return;
             }
         }
-        self.store(dir, photos);
         if self.bursts {
             self.to_look_through.insert(dir.to_path_buf());
         }

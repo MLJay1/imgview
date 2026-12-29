@@ -4,7 +4,7 @@
 //! both platforms behave identically and fixes never drift between ports.
 
 use crate::core::album_popup::AlbumPopup;
-use crate::core::albums::AlbumStore;
+use crate::core::albums::{path_key, AlbumStore};
 use crate::core::browse::{BrowseState, CONTEXT_BAR_H};
 use crate::core::cache::{CacheKey, DecodedRamCache, DEFAULT_RAM_CACHE_BYTES};
 use crate::core::canvas::{CanvasCamera, ViewTransform, ViewportRect};
@@ -17,7 +17,7 @@ use crate::core::import::{ImportJob, ImportPopup};
 use crate::core::folder::FolderIndex;
 use crate::core::histogram::HistogramData;
 use crate::core::library::LibraryCore;
-use crate::core::library_folders::{merge_changes, LibraryFolders};
+use crate::core::library_folders::LibraryFolders;
 use crate::core::toast::ToastState;
 use crate::core::metadata::{
     cached_or_read_rating, record_self_write, supports_embedded_metadata, ImageRatingMeta,
@@ -297,8 +297,10 @@ pub struct AppCore {
     pub library: Option<Box<LibraryCore>>,
     /// Waits until changed ratings are saved before starting a batch file operation.
     pub pending_file_op: Option<Box<FileOp>>,
-    /// The folders of the library when this window was opened or last changed them.
-    pub(crate) saved_library: LibraryFolders,
+    /// Images with an edit that couldn't be saved, until their metadata is read again.
+    failed_writes: HashSet<PathBuf>,
+    /// The settings as this window last loaded or saved them.
+    saved_config: AppConfig,
     pub last_transfer_dir: Option<PathBuf>,
     pub last_export_dir: Option<PathBuf>,
 }
@@ -314,7 +316,7 @@ impl AppCore {
             ram_cache: DecodedRamCache::new(DEFAULT_RAM_CACHE_BYTES),
             folder_index: FolderIndex::new(&config),
             recent_self_write,
-            saved_library: config.library(),
+            saved_config: config.clone(),
             config,
             camera: CanvasCamera::default(),
             current_path: initial_path,
@@ -381,6 +383,7 @@ impl AppCore {
             overview: None,
             library: None,
             pending_file_op: None,
+            failed_writes: HashSet::new(),
             last_transfer_dir: None,
             last_export_dir: None,
         }
@@ -888,23 +891,21 @@ impl AppCore {
         })
     }
 
-    pub fn save_config(&self) {
+    pub fn save_config(&mut self) {
         // Tests must not touch the settings of the installed app.
         if cfg!(test) {
             return;
         }
         if let Some(path) = AppConfig::default_config_path() {
-            let mut config = self.config.clone();
-            if let Some(latest) = AppConfig::try_load(&path) {
-                // Another window may have changed the library since, so only what was changed here
-                // is applied.
-                let (ours, before) = (self.config.library(), &self.saved_library);
-                config.library_folders =
-                    merge_changes(latest.library_folders, &ours.shown, &before.shown);
-                config.library_hidden_folders =
-                    merge_changes(latest.library_hidden_folders, &ours.hidden, &before.hidden);
+            // Another window may have changed settings since, so only what was changed here is
+            // applied.
+            let saved = AppConfig::update(&path, |latest| match latest {
+                Some(latest) => self.config.merged_into(&latest, &self.saved_config),
+                None => self.config.clone(),
+            });
+            if saved.is_ok() {
+                self.saved_config = self.config.clone();
             }
-            let _ = config.save_to_path(&path);
         }
     }
 
@@ -925,16 +926,18 @@ impl AppCore {
         self.config.window_height = h;
         self.config.window_maximized = maximized;
         if let Some(path) = AppConfig::default_config_path() {
-            let mut latest = AppConfig::try_load(&path).unwrap_or_else(|| self.config.clone());
-            if x.is_some() && y.is_some() {
-                latest.window_x = x;
-                latest.window_y = y;
-            }
-            latest.window_width = w;
-            latest.window_height = h;
-            latest.window_maximized = maximized;
-            latest.last_folder = self.folder_to_remember(&latest);
-            let _ = latest.save_to_path(&path);
+            let _ = AppConfig::update(&path, |latest| {
+                let mut latest = latest.unwrap_or_else(|| self.config.clone());
+                if x.is_some() && y.is_some() {
+                    latest.window_x = x;
+                    latest.window_y = y;
+                }
+                latest.window_width = w;
+                latest.window_height = h;
+                latest.window_maximized = maximized;
+                latest.last_folder = self.folder_to_remember(&latest);
+                latest
+            });
         }
     }
 
@@ -1403,8 +1406,11 @@ impl AppCore {
                 );
                 if saved {
                     self.library_file_written(&path);
+                } else {
+                    self.failed_writes.insert(path.clone());
                 }
-                if !saved && !meta_worker.has_pending_write_for(&path) {
+                // A later edit may have been saved without this one, so look at the file again.
+                if !meta_worker.has_pending_write_for(&path) && self.failed_writes.remove(&path) {
                     self.rating_cache.remove(&path);
                     self.undo_stacks.remove(&path);
                     meta_worker.request_read(path.clone());
@@ -1480,7 +1486,8 @@ impl AppCore {
                     let matches_stem = item
                         .file_stem()
                         .is_some_and(|s| s.to_string_lossy().to_lowercase() == xmp_stem);
-                    if (matches_name || matches_stem) && !meta_worker.has_pending_write_for(item) {
+                    let is_beside = || item.parent().map(path_key) == path.parent().map(path_key);
+                    if (matches_name || matches_stem) && is_beside() && !meta_worker.has_pending_write_for(item) {
                         self.rating_cache.remove(item);
                         self.unreadable_ratings.remove(item);
                         self.undo_stacks.remove(item);
@@ -1523,6 +1530,7 @@ impl AppCore {
             self.cached_histogram = None;
             fx.reload_current = Some(current);
         }
+        self.reload_compared_files(&fx.evict_paths);
         fx
     }
 

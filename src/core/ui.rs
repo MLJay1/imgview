@@ -627,6 +627,19 @@ impl GalleryState {
         Some((track, thumb))
     }
 
+    /// Track and thumb if a click at this height goes to the scrollbar. The area is taller than
+    /// the thin bar, which would be hard to hit.
+    pub fn scrollbar_at(
+        &self,
+        y_dip: f32,
+        item_count: usize,
+        client_w_dip: f32,
+        client_h_dip: f32,
+    ) -> Option<(DipRect, DipRect)> {
+        self.scrollbar_rects(item_count, client_w_dip, client_h_dip)
+            .filter(|_| y_dip >= client_h_dip - 12.0)
+    }
+
     /// Sets `scroll_x_dip` from a scrollbar thumb left edge in DIPs.
     pub fn scroll_from_thumb_x(
         &mut self,

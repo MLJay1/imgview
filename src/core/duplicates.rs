@@ -316,10 +316,10 @@ impl FolderIndex {
     pub(crate) fn show_duplicates_only(&mut self) {
         let Some(view) = &self.duplicates else { return };
         let mut members: HashMap<u32, u32> = HashMap::new();
-        for (group, _) in self.all_items.iter().filter_map(|p| view.groups.get(p)) {
+        for (group, _) in self.items.iter().filter_map(|p| view.groups.get(p)) {
             *members.entry(*group).or_default() += 1;
         }
-        // What has lost its counterpart is no duplicate any more.
+        // What has lost its counterpart, or whose counterpart is filtered out, is no duplicate any more.
         let place =
             |p: &PathBuf| view.groups.get(p).filter(|(group, _)| members.get(group) > Some(&1));
         let mut items = std::mem::take(&mut self.items);

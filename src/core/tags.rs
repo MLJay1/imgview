@@ -10,7 +10,7 @@
 //! | `digiKam:TagsList`                | `Places/Europe/Austria`  | digiKam                        |
 //! | `MicrosoftPhoto:LastKeywordXMP`   | `Places/Europe/Austria`  | Windows, digiKam               |
 
-use crate::core::metadata::{strip_xml_attr, xml_tag_len, UNREADABLE_XMP};
+use crate::core::xmp::{declaration, encode_entities, Property, Rdf, UNREADABLE_XMP};
 use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
@@ -234,7 +234,6 @@ pub fn tag_leaf(tag: &str) -> &str {
 
 struct KeywordField {
     name: &'static str,
-    xmlns: &'static str,
     container: &'static str,
     /// Separator between the parts of a path; `None` for fields holding the last part only.
     separator: Option<char>,
@@ -243,183 +242,44 @@ struct KeywordField {
 const KEYWORD_FIELDS: [KeywordField; 4] = [
     KeywordField {
         name: "dc:subject",
-        xmlns: r#"xmlns:dc="http://purl.org/dc/elements/1.1/""#,
         container: "rdf:Bag",
         separator: None,
     },
     KeywordField {
         name: "lr:hierarchicalSubject",
-        xmlns: r#"xmlns:lr="http://ns.adobe.com/lightroom/1.0/""#,
         container: "rdf:Bag",
         separator: Some('|'),
     },
     KeywordField {
         name: "digiKam:TagsList",
-        xmlns: r#"xmlns:digiKam="http://www.digikam.org/ns/1.0/""#,
         container: "rdf:Seq",
         separator: Some('/'),
     },
     KeywordField {
         name: "MicrosoftPhoto:LastKeywordXMP",
-        xmlns: r#"xmlns:MicrosoftPhoto="http://ns.microsoft.com/photo/1.0""#,
         container: "rdf:Bag",
         separator: Some('/'),
     },
 ];
 
-const LABEL_FIELDS: [(&str, &str); 2] = [
-    ("xmp:Label", r#"xmlns:xmp="http://ns.adobe.com/xap/1.0/""#),
-    ("digiKam:ColorLabel", r#"xmlns:digiKam="http://www.digikam.org/ns/1.0/""#),
-];
+const LABEL_FIELDS: [&str; 2] = ["xmp:Label", "digiKam:ColorLabel"];
 
-/// A property element directly inside a top-level `rdf:Description`.
-struct Property {
-    name: Range<usize>,
-    outer: Range<usize>,
-    inner: Range<usize>,
-}
-
-/// Positions of the top-level RDF structure. The same names further down belong to something else,
-/// such as a face region or an edit history entry.
-struct RdfScan {
-    descriptions: Vec<Range<usize>>,
-    properties: Vec<Property>,
-}
-
-/// `None` if the markup isn't properly nested.
-fn scan_rdf(xml: &str) -> Option<RdfScan> {
-    let mut scan = RdfScan { descriptions: Vec::new(), properties: Vec::new() };
-    let mut stack: Vec<&str> = Vec::new();
-    // Name, start and end of the opening tag of the property we are in.
-    let mut open: Option<(Range<usize>, Range<usize>)> = None;
-    let mut pos = 0;
-    while let Some(rel) = xml[pos..].find('<') {
-        let at = pos + rel;
-        let rest = &xml[at..];
-        let skip = [("<!--", "-->"), ("<![CDATA[", "]]>"), ("<?", "?>"), ("<!", ">")]
-            .into_iter()
-            .find(|(start, _)| rest.starts_with(start));
-        if let Some((start, end)) = skip {
-            pos = at + start.len() + rest[start.len()..].find(end)? + end.len();
-            continue;
-        }
-        let in_description = |stack: &[&str]| {
-            matches!(stack, [.., "rdf:RDF", "rdf:Description"])
-        };
-        if let Some(tail) = rest.strip_prefix("</") {
-            let len = tail.find('>')?;
-            if stack.pop()? != tail[..len].trim_end() {
-                return None;
-            }
-            pos = at + 2 + len + 1;
-            if in_description(&stack)
-                && let Some((name, head)) = open.take()
-            {
-                scan.properties.push(Property { name, outer: head.start..pos, inner: head.end..at });
-            }
-            continue;
-        }
-        let end = at + xml_tag_len(rest)?;
-        let head = &xml[at + 1..end - 1];
-        let name = head
-            .split(|c: char| c.is_whitespace() || c == '/')
-            .next()
-            .filter(|n| !n.is_empty())?;
-        let name_range = at + 1..at + 1 + name.len();
-        let self_closing = head.ends_with('/');
-        if name == "rdf:Description" && stack.last() == Some(&"rdf:RDF") {
-            scan.descriptions.push(at..end);
-        } else if in_description(&stack) {
-            if self_closing {
-                scan.properties.push(Property { name: name_range, outer: at..end, inner: end..end });
-            } else {
-                open = Some((name_range, at..end));
-            }
-        }
-        if !self_closing {
-            stack.push(name);
-        }
-        pos = end;
-    }
-    stack.is_empty().then_some(scan)
-}
-
-fn decode_entities(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.find('&') {
-        out.push_str(&rest[..at]);
-        rest = &rest[at..];
-        let decoded = rest.find(';').and_then(|end| {
-            let ch = match &rest[1..end] {
-                "amp" => '&',
-                "lt" => '<',
-                "gt" => '>',
-                "quot" => '"',
-                "apos" => '\'',
-                num => {
-                    let num = num.strip_prefix('#')?;
-                    let code = match num.strip_prefix(['x', 'X']) {
-                        Some(hex) => u32::from_str_radix(hex, 16).ok()?,
-                        None => num.parse().ok()?,
-                    };
-                    char::from_u32(code)?
-                }
-            };
-            Some((ch, end + 1))
-        });
-        match decoded {
-            Some((ch, len)) => {
-                out.push(ch);
-                rest = &rest[len..];
-            }
-            None => {
-                out.push('&');
-                rest = &rest[1..];
-            }
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
-fn encode_entities(text: &str) -> String {
-    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
-}
-
-/// The `rdf:li` entries of a property: position and text.
-fn list_items(xml: &str, property: &Property) -> Vec<(Range<usize>, String)> {
-    let mut items = Vec::new();
-    let mut pos = property.inner.start;
-    while let Some(rel) = xml[pos..property.inner.end].find("<rdf:li") {
-        let start = pos + rel;
-        let Some(head) = xml_tag_len(&xml[start..property.inner.end]) else { break };
-        pos = start + head;
-        if xml[start..pos].ends_with("/>") {
-            continue;
-        }
-        let Some(len) = xml[pos..property.inner.end].find("</rdf:li>") else { break };
-        let end = pos + len + "</rdf:li>".len();
-        items.push((start..end, decode_entities(&xml[pos..pos + len])));
-        pos = end;
-    }
-    items
-}
-
-fn mentions_keywords(xml: &str) -> bool {
-    KEYWORD_FIELDS.iter().any(|f| xml.contains(f.name))
+/// Whether it is worth taking `xml` apart. The prefix may differ.
+fn mentions(xml: &str, names: &[&str]) -> bool {
+    names.iter().any(|name| xml.contains(name.split_once(':').map_or(*name, |(_, local)| local)))
 }
 
 /// Tags stored in an XMP packet, plus `extra` single words from elsewhere in the file.
 pub fn read_tags(xmp: Option<&str>, extra: Vec<String>) -> TagSet {
+    let rdf = xmp.filter(|x| mentions(x, &KEYWORD_FIELDS.map(|f| f.name))).and_then(Rdf::scan);
+    tags_in(rdf.as_ref(), extra)
+}
+
+pub fn tags_in(rdf: Option<&Rdf>, extra: Vec<String>) -> TagSet {
     let mut tags = extra;
-    if let Some(xml) = xmp.filter(|x| mentions_keywords(x))
-        && let Some(scan) = scan_rdf(xml)
-    {
-        for property in &scan.properties {
-            if KEYWORD_FIELDS.iter().any(|f| f.name == &xml[property.name.clone()]) {
-                tags.extend(list_items(xml, property).into_iter().map(|(_, text)| text));
-            }
+    if let Some(rdf) = rdf {
+        for property in KEYWORD_FIELDS.iter().flat_map(|field| rdf.elements(field.name)) {
+            tags.extend(rdf.list_items(property).into_iter().map(|(_, text)| text));
         }
     }
     TagSet::new(tags)
@@ -452,19 +312,15 @@ pub fn write_tags(xml: &str, tags: &TagSet) -> Result<String, String> {
         return Ok(xml.to_string());
     }
     let keep = KeepRule::new(tags);
-    let scan = scan_rdf(xml).ok_or(UNREADABLE_XMP)?;
+    let rdf = Rdf::scan(xml).ok_or(UNREADABLE_XMP)?;
     let mut edits: Vec<(Range<usize>, String)> = Vec::new();
     let mut new_properties = String::new();
     for field in &KEYWORD_FIELDS {
         let same = |a: &str, b: &str| {
             clean_tag(a).map(|t| t.to_lowercase()) == clean_tag(b).map(|t| t.to_lowercase())
         };
-        let properties: Vec<(&Property, Vec<(Range<usize>, String)>)> = scan
-            .properties
-            .iter()
-            .filter(|p| &xml[p.name.clone()] == field.name)
-            .map(|p| (p, list_items(xml, p)))
-            .collect();
+        let properties: Vec<(&Property, Vec<(Range<usize>, String)>)> =
+            rdf.elements(field.name).map(|p| (p, rdf.list_items(p))).collect();
         let mut wanted: Vec<String> = Vec::new();
         for tag in tags.iter() {
             let text = match field.separator {
@@ -485,12 +341,12 @@ pub fn write_tags(xml: &str, tags: &TagSet) -> Result<String, String> {
         for (n, (property, items)) in properties.iter().enumerate() {
             let additions = if n == 0 { list(&wanted) } else { String::new() };
             if additions.is_empty() && !items.iter().any(|(_, text)| keep.keeps(text)) {
-                edits.push((with_indent(xml, &property.outer), String::new()));
+                edits.push((rdf.with_indent(&property.outer), String::new()));
                 continue;
             }
             for (range, text) in items {
                 if !keep.keeps(text) {
-                    edits.push((with_indent(xml, range), String::new()));
+                    edits.push((rdf.with_indent(range), String::new()));
                 }
             }
             if additions.is_empty() {
@@ -515,91 +371,26 @@ pub fn write_tags(xml: &str, tags: &TagSet) -> Result<String, String> {
             new_properties.push_str(&keyword_property(field, &list(&wanted)));
         }
     }
-    apply_edits(xml, &scan, edits, &new_properties, &KEYWORD_FIELDS.map(|f| f.name))
+    rdf.edited(edits, &new_properties, &KEYWORD_FIELDS.map(|f| f.name))
 }
 
 fn keyword_property(field: &KeywordField, items: &str) -> String {
-    let KeywordField { name, xmlns, container, .. } = field;
+    let KeywordField { name, container, .. } = field;
+    let xmlns = declaration(name);
     format!("<{name} {xmlns}><{container}>{items}</{container}></{name}>")
 }
 
-/// `range` plus the white space in front of it, so that removing it leaves no blank line.
-fn with_indent(xml: &str, range: &Range<usize>) -> Range<usize> {
-    xml[..range.start].trim_end().len()..range.end
-}
-
-/// Applies non-overlapping `edits`, puts `new_properties` into the first `rdf:Description`, and
-/// makes sure nothing but the properties named in `ours` has changed.
-fn apply_edits(
-    xml: &str,
-    scan: &RdfScan,
-    mut edits: Vec<(Range<usize>, String)>,
-    new_properties: &str,
-    ours: &[&str],
-) -> Result<String, String> {
-    if !new_properties.is_empty() {
-        let head = scan.descriptions.first().ok_or(UNREADABLE_XMP)?;
-        if xml[head.clone()].ends_with("/>") {
-            edits.push((head.end - 2..head.end, format!(">{new_properties}</rdf:Description>")));
-        } else {
-            edits.push((head.end..head.end, new_properties.to_string()));
-        }
-    }
-    // Later positions first, so that the earlier ones stay valid.
-    edits.sort_by_key(|(range, _)| (std::cmp::Reverse(range.end), std::cmp::Reverse(range.start)));
-    let mut out = xml.to_string();
-    for (range, text) in edits {
-        out.replace_range(range, &text);
-    }
-    let others = |xml: &str, scan: &RdfScan| -> Vec<String> {
-        scan.properties
-            .iter()
-            .filter(|p| !ours.contains(&&xml[p.name.clone()]))
-            .map(|p| xml[p.outer.clone()].to_string())
-            .collect()
-    };
-    let unchanged =
-        scan_rdf(&out).is_some_and(|after| others(&out, &after) == others(xml, scan));
-    if unchanged { Ok(out) } else { Err(UNREADABLE_XMP.into()) }
-}
-
-fn attribute(head: &str, name: &str) -> Option<String> {
-    ['"', '\''].into_iter().find_map(|quote| {
-        let needle = format!("{name}={quote}");
-        head.match_indices(&needle)
-            .find(|&(at, _)| at > 0 && head.as_bytes()[at - 1].is_ascii_whitespace())
-            .and_then(|(at, _)| {
-                let value = &head[at + needle.len()..];
-                value.find(quote).map(|end| decode_entities(&value[..end]))
-            })
-    })
-}
-
-/// A plain text value of a top-level property, in attribute or element form.
-fn simple_value(xml: &str, scan: &RdfScan, name: &str) -> Option<String> {
-    scan.descriptions
-        .iter()
-        .find_map(|head| attribute(&xml[head.clone()], name))
-        .or_else(|| {
-            scan.properties
-                .iter()
-                .find(|p| &xml[p.name.clone()] == name)
-                .map(|p| decode_entities(xml[p.inner.clone()].trim()))
-        })
-}
-
 pub fn read_label(xml: &str) -> ColorLabel {
-    if !LABEL_FIELDS.iter().any(|(name, _)| xml.contains(name)) {
-        return ColorLabel::None;
-    }
-    let Some(scan) = scan_rdf(xml) else {
-        return ColorLabel::None;
-    };
+    Some(xml).filter(|x| mentions(x, &LABEL_FIELDS)).and_then(Rdf::scan).map_or(ColorLabel::None, |rdf| label_in(&rdf))
+}
+
+pub fn label_in(rdf: &Rdf) -> ColorLabel {
+    let [adobe, digikam] = LABEL_FIELDS;
     // digiKam writes both fields, the others only `xmp:Label`, so that one is never out of date.
-    let label = simple_value(xml, &scan, LABEL_FIELDS[0].0).map(|v| ColorLabel::from_text(&v));
-    match label {
+    match rdf.value(adobe).map(|v| ColorLabel::from_text(&v)) {
         Some(label) if !label.is_none() => label,
-        _ => simple_value(xml, &scan, LABEL_FIELDS[1].0)
+        _ => rdf
+            .value(digikam)
             .and_then(|v| v.trim().parse().ok())
             .map(ColorLabel::from_digikam)
             .unwrap_or_default(),
@@ -610,23 +401,7 @@ pub fn write_label(xml: &str, label: &ColorLabel) -> Result<String, String> {
     if read_label(xml) == *label {
         return Ok(xml.to_string());
     }
-    let scan = scan_rdf(xml).ok_or(UNREADABLE_XMP)?;
-    let ours = LABEL_FIELDS.map(|(name, _)| name);
-    // The description heads change length, so elements and attributes go in separate steps.
-    let edits = scan
-        .properties
-        .iter()
-        .filter(|p| ours.contains(&&xml[p.name.clone()]))
-        .map(|p| (with_indent(xml, &p.outer), String::new()))
-        .collect();
-    let mut out = apply_edits(xml, &scan, edits, "", &ours)?;
-    let scan = scan_rdf(&out).ok_or(UNREADABLE_XMP)?;
-    for head in scan.descriptions.iter().rev() {
-        let cleaned = ours
-            .iter()
-            .fold(out[head.clone()].to_string(), |text, name| strip_xml_attr(&text, name));
-        out.replace_range(head.clone(), &cleaned);
-    }
+    let bare = Rdf::scan(xml).ok_or(UNREADABLE_XMP)?.without(&LABEL_FIELDS)?;
     let values = [
         (!label.is_none()).then(|| encode_entities(label.name())),
         Some(label.digikam_id().to_string()),
@@ -634,10 +409,9 @@ pub fn write_label(xml: &str, label: &ColorLabel) -> Result<String, String> {
     let added: String = LABEL_FIELDS
         .iter()
         .zip(values)
-        .filter_map(|((name, xmlns), value)| Some(format!("<{name} {xmlns}>{}</{name}>", value?)))
+        .filter_map(|(name, value)| Some(format!("<{name} {}>{}</{name}>", declaration(name), value?)))
         .collect();
-    let scan = scan_rdf(&out).ok_or(UNREADABLE_XMP)?;
-    apply_edits(&out, &scan, Vec::new(), &added, &ours)
+    Rdf::scan(&bare).ok_or(UNREADABLE_XMP)?.edited(Vec::new(), &added, &LABEL_FIELDS)
 }
 
 #[cfg(test)]
@@ -751,7 +525,7 @@ mod tests {
             for label in ColorLabel::ASSIGNABLE.iter().chain([&ColorLabel::None, &want]) {
                 let out = write_label(&xml, label).unwrap();
                 assert_eq!(read_label(&out), *label, "{out}");
-                assert!(scan_rdf(&out).is_some());
+                assert!(Rdf::scan(&out).is_some());
                 assert_eq!(write_label(&out, &want).map(|x| read_label(&x)), Ok(want.clone()));
             }
         }

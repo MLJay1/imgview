@@ -26,10 +26,12 @@ pub struct AvifDecoded {
 #[derive(Default)]
 struct AvifContainerMeta {
     icc_profile: Option<Vec<u8>>,
+    /// Matrix coefficients and range; they take precedence over those in the image data.
+    color: Option<(u16, YuvRange)>,
     orientation: ViewTransform,
 }
 
-/// Parses primary-item `colr` (ICC profile), `irot` (rotation), and `imir` (mirror) properties
+/// Parses primary-item `colr` (ICC profile or colour description), `irot` (rotation), and `imir` (mirror) properties
 /// from the AVIF ISOBMFF `meta -> pitm / iprp -> ipco + ipma` structure.
 fn parse_avif_container_meta(bytes: &[u8]) -> AvifContainerMeta {
     let mut meta_payload = None;
@@ -157,10 +159,17 @@ fn parse_avif_container_meta(bytes: &[u8]) -> AvifContainerMeta {
             continue;
         };
         match &typ {
-            b"colr" if payload.len() > 4 && out.icc_profile.is_none() => {
-                if &payload[0..4] == b"prof" || &payload[0..4] == b"rICC" {
-                    out.icc_profile = Some(payload[4..].to_vec());
-                }
+            b"colr"
+                if (payload.starts_with(b"prof") || payload.starts_with(b"rICC"))
+                    && payload.len() > 4
+                    && out.icc_profile.is_none() =>
+            {
+                out.icc_profile = Some(payload[4..].to_vec());
+            }
+            b"colr" if payload.starts_with(b"nclx") && payload.len() >= 11 && out.color.is_none() => {
+                let full = payload[10] & 0x80 != 0;
+                let range = if full { YuvRange::Full } else { YuvRange::Limited };
+                out.color = Some((u16::from_be_bytes([payload[8], payload[9]]), range));
             }
             b"irot" if !payload.is_empty() => {
                 // ISO/IEC 23008-12: angle * 90 degrees counter-clockwise.
@@ -304,9 +313,9 @@ enum MatrixKind {
     Standard(YuvStandardMatrix),
 }
 
-fn pic_matrix(pic: &Dav1dPicture) -> MatrixKind {
-    let mtrx = unsafe { pic.seq_hdr.map(|h| h.as_ref().mtrx) };
-    match mtrx {
+fn pic_matrix(pic: &Dav1dPicture, described: Option<u16>) -> MatrixKind {
+    let coded = || unsafe { pic.seq_hdr.map(|h| h.as_ref().mtrx) };
+    match described.map(Into::into).filter(|&m| m != DAV1D_MC_UNKNOWN).or_else(coded) {
         Some(DAV1D_MC_IDENTITY) => MatrixKind::Identity,
         Some(DAV1D_MC_SMPTE_YCGCO) => MatrixKind::YCgCo,
         Some(DAV1D_MC_BT709) => MatrixKind::Standard(YuvStandardMatrix::Bt709),
@@ -423,8 +432,9 @@ pub fn decode_avif_bytes(bytes: &[u8]) -> Result<AvifDecoded, String> {
         return Err("AVIF dimensions exceed safe memory limit".to_string());
     }
     let layout = pic.p.layout;
-    let range = pic_range(pic);
-    let matrix = pic_matrix(pic);
+    let described = container_meta.color;
+    let range = described.map_or_else(|| pic_range(pic), |(_, range)| range);
+    let matrix = pic_matrix(pic, described.map(|(matrix, _)| matrix));
 
     let bgra_len = (width as usize)
         .checked_mul(height as usize)
@@ -527,4 +537,26 @@ pub fn decode_avif_bytes(bytes: &[u8]) -> Result<AvifDecoded, String> {
         icc_profile: container_meta.icc_profile,
         orientation: container_meta.orientation,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn colours_described_by_the_container_are_used() {
+        let bx = |typ: &[u8], payload: &[u8]| {
+            [&(payload.len() as u32 + 8).to_be_bytes(), typ, payload].concat()
+        };
+        let nclx = bx(b"colr", b"nclx\x00\x01\x00\x0d\x00\x01\x80");
+        let icc = bx(b"colr", b"profICC");
+        let properties = bx(b"ipco", &[icc, nclx].concat());
+        // Item 1 has both properties.
+        let owners = bx(b"ipma", &[0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 2, 1, 2]);
+        let iprp = bx(b"iprp", &[properties, owners].concat());
+        let file = bx(b"meta", &[vec![0; 4], iprp].concat());
+        let meta = parse_avif_container_meta(&file);
+        assert_eq!(meta.icc_profile.as_deref(), Some(&b"ICC"[..]));
+        assert!(matches!(meta.color, Some((1, YuvRange::Full))));
+    }
 }

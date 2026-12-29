@@ -1193,7 +1193,7 @@ impl AppCore {
                     recent_tags: std::mem::take(&mut config.recent_tags),
                     ..AppConfig::default()
                 };
-                self.replace_config(defaults);
+                out.rescan_folder = self.replace_config(defaults);
                 out.sync_single_instance = true;
                 out.refit = true;
                 out.sync_gallery = true;
@@ -1384,10 +1384,12 @@ mod tests {
         core.config.library_folders = vec!["/photos".into()];
         core.config.recent_tags = vec!["owl".into()];
         core.config.show_toasts = false;
+        core.config.videos = ShowVideos::Everywhere;
         click(&mut core, 900.0, 600.0, &SettingsHit::ResetAll);
         assert!(!core.config.show_toasts, "reset without asking");
-        click(&mut core, 900.0, 600.0, &SettingsHit::ResetAll);
+        let out = click(&mut core, 900.0, 600.0, &SettingsHit::ResetAll);
         assert!(core.config.show_toasts);
+        assert!(out.rescan_folder, "the folder still lists the videos");
         assert_eq!(core.config.library_folders.len(), 1);
         assert_eq!(core.config.recent_tags, ["owl"]);
 

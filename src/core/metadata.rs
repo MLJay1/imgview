@@ -1,7 +1,10 @@
 use crate::core::cr3::{read_tiff_u16 as read_u16_e, read_tiff_u32 as read_u32_e};
 use crate::core::decode::contain_decoder_panic;
-use crate::core::tags::{read_label, read_tags, write_label, write_tags, ColorLabel, KeepRule, TagSet};
+use crate::core::tags::{
+    label_in, read_tags, tags_in, write_label, write_tags, ColorLabel, KeepRule, TagSet,
+};
 use crate::core::video::{is_media, is_video};
+use crate::core::xmp::{declaration, tag_len, Rdf, UNREADABLE_XMP};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -223,180 +226,42 @@ fn target_sidecar_path(path: &Path) -> PathBuf {
 // XMP Parsing & Non-Destructive XML Patching
 // ============================================================================
 
-const NS_XMP: &str = r#"xmlns:xmp="http://ns.adobe.com/xap/1.0/""#;
-const NS_MS_PHOTO: &str = r#"xmlns:MicrosoftPhoto="http://ns.microsoft.com/photo/1.0""#;
-const NS_DIGIKAM: &str = r#"xmlns:digiKam="http://www.digikam.org/ns/1.0/""#;
+const RATING_FIELDS: [&str; 3] = ["xmp:Rating", "MicrosoftPhoto:Rating", "digiKam:PickLabel"];
 
-fn extract_xml_value(xml: &str, name: &str) -> Option<String> {
-    // 1. Check attribute form: `<ws>name="val"` or `<ws>name='val'`
-    for quote in ['"', '\''] {
-        let needle = format!("{name}={quote}");
-        let mut search = 0usize;
-        while let Some(rel) = xml[search..].find(&needle) {
-            let pos = search + rel;
-            let boundary_ok = pos == 0 || xml.as_bytes()[pos - 1].is_ascii_whitespace();
-            if boundary_ok {
-                let rest = &xml[pos + needle.len()..];
-                if let Some(end) = rest.find(quote) {
-                    return Some(rest[..end].trim().to_string());
-                }
-                break;
-            }
-            search = pos + needle.len();
-        }
-    }
-    // 2. Check element form: `<name ...>val</name>` or `<name>val</name>`
-    let open = format!("<{name}");
-    let close = format!("</{name}>");
-    let mut search = 0usize;
-    while let Some(rel) = xml[search..].find(&open) {
-        let start = search + rel;
-        let after = &xml[start + open.len()..];
-        let next_ch = after.chars().next();
-        if matches!(next_ch, Some('>' | ' ' | '\t' | '\r' | '\n')) {
-            if let Some(tag_len) = xml_tag_len(&xml[start..]) {
-                let tag = &xml[start..start + tag_len];
-                if tag.ends_with("/>") {
-                    search = start + tag_len;
-                    continue;
-                }
-                let body = &xml[start + tag_len..];
-                if let Some(end) = body.find(&close) {
-                    return Some(body[..end].trim().to_string());
-                }
-            }
-            break;
-        }
-        search = start + open.len();
-    }
-    None
+/// What an XMP packet says, or nothing if it is broken.
+fn parse_xmp_meta(xmp: &str) -> ImageRatingMeta {
+    Rdf::scan(xmp).map(|rdf| meta_in(&rdf)).unwrap_or_default()
 }
 
-pub fn parse_xmp_meta(xmp: &str) -> ImageRatingMeta {
+fn meta_in(rdf: &Rdf) -> ImageRatingMeta {
     let mut meta = ImageRatingMeta::default();
-    if let Some(r_str) = extract_xml_value(xmp, "xmp:Rating")
-        && let Ok(v) = r_str.parse::<i32>()
-    {
+    let [adobe, microsoft, digikam] = RATING_FIELDS.map(|name| rdf.value(name));
+    if let Some(v) = adobe.and_then(|v| v.parse::<i32>().ok()) {
         meta.rating = v.clamp(0, 5) as u8;
         // The XMP spec (and Adobe Bridge) store "rejected" as Rating = -1.
         if v == -1 {
             meta.pick_label = PICK_REJECTED;
         }
-    } else if let Some(p_str) = extract_xml_value(xmp, "MicrosoftPhoto:Rating")
-        && let Ok(v) = p_str.parse::<u16>()
-    {
+    } else if let Some(v) = microsoft.and_then(|v| v.parse::<u16>().ok()) {
         meta.rating = percent_to_rating(v);
     }
-
-    if let Some(p_str) = extract_xml_value(xmp, "digiKam:PickLabel")
-        && let Ok(v) = p_str.parse::<u8>()
-    {
+    if let Some(v) = digikam.and_then(|v| v.parse::<u8>().ok()) {
         meta.pick_label = match v {
             PICK_REJECTED | PICK_PENDING | PICK_ACCEPTED => v,
             _ => PICK_NONE,
         };
     }
-    meta.color = read_label(xmp);
-    meta.tags = read_tags(Some(xmp), Vec::new());
+    meta.color = label_in(rdf);
+    meta.tags = tags_in(Some(rdf), Vec::new());
     meta
 }
 
 fn has_explicit_rating(xmp: &str) -> bool {
-    extract_xml_value(xmp, "xmp:Rating").is_some()
-        || extract_xml_value(xmp, "MicrosoftPhoto:Rating").is_some()
+    xmp.contains("Rating") && Rdf::scan(xmp).is_some_and(|rdf| is_rated_in(&rdf))
 }
 
-/// Byte length of the tag starting at `xml[0] == '<'`, including its closing `>`.
-/// Quote-aware, because a literal `>` is legal inside an attribute value.
-pub(crate) fn xml_tag_len(xml: &str) -> Option<usize> {
-    let mut quote: Option<u8> = None;
-    for (i, b) in xml.bytes().enumerate() {
-        match (quote, b) {
-            (Some(q), _) if b == q => quote = None,
-            (Some(_), _) => {}
-            (None, b'"' | b'\'') => quote = Some(b),
-            (None, b'>') => return Some(i + 1),
-            _ => {}
-        }
-    }
-    None
-}
-
-fn strip_xml_element(xml: &str, tag: &str) -> String {
-    let open = format!("<{tag}");
-    let close = format!("</{tag}>");
-    let mut out = xml.to_string();
-    let mut search = 0usize;
-    while let Some(rel) = out[search..].find(&open) {
-        let start = search + rel;
-        let after = &out[start + open.len()..];
-        let next_ch = after.chars().next();
-        if !matches!(next_ch, Some('>' | ' ' | '\t' | '\r' | '\n' | '/')) {
-            search = start + open.len();
-            continue;
-        }
-        let Some(tag_len) = xml_tag_len(&out[start..]) else {
-            break;
-        };
-        // A self-closing `<tag/>` ends right there; searching on for `</tag>` would swallow
-        // every sibling up to the next element of the same name.
-        let self_closing = out[..start + tag_len].ends_with("/>");
-        let end = if self_closing {
-            start + tag_len
-        } else {
-            out[start + tag_len..]
-                .find(&close)
-                .map_or(start + tag_len, |rel| start + tag_len + rel + close.len())
-        };
-        out.replace_range(start..end, "");
-        search = start;
-    }
-    out
-}
-
-pub(crate) fn strip_xml_attr(tag_head: &str, attr: &str) -> String {
-    let mut out = tag_head.to_string();
-    loop {
-        let mut found = None;
-        for quote in ['"', '\''] {
-            let needle = format!("{attr}={quote}");
-            // Require leading whitespace so `foo:xmp:Rating="…"` is left alone; dropping that
-            // one character too keeps repeated edits from accumulating spaces.
-            let hit = out
-                .match_indices(&needle)
-                .map(|(pos, _)| pos)
-                .find(|&pos| pos > 0 && out.as_bytes()[pos - 1].is_ascii_whitespace());
-            if let Some(pos) = hit {
-                let val_start = pos + needle.len();
-                if let Some(end_rel) = out[val_start..].find(quote) {
-                    found = Some((pos - 1, val_start + end_rel + 1));
-                    break;
-                }
-            }
-        }
-        if let Some((s, e)) = found {
-            out.replace_range(s..e, "");
-        } else {
-            break;
-        }
-    }
-    out
-}
-
-/// Finds the next `<rdf:Description` opening tag (ignoring prefix-colliding names like
-/// `<rdf:DescriptionExtra>`).
-fn find_rdf_description_tag(xml: &str, from: usize) -> Option<(usize, usize)> {
-    const NEEDLE: &str = "<rdf:Description";
-    let mut search = from;
-    while let Some(rel) = xml[search..].find(NEEDLE) {
-        let start = search + rel;
-        let next = xml[start + NEEDLE.len()..].chars().next();
-        if matches!(next, Some('>' | ' ' | '\t' | '\r' | '\n' | '/')) {
-            return xml_tag_len(&xml[start..]).map(|len| (start, len));
-        }
-        search = start + NEEDLE.len();
-    }
-    None
+fn is_rated_in(rdf: &Rdf) -> bool {
+    RATING_FIELDS[..2].iter().any(|name| rdf.value(name).is_some())
 }
 
 /// True only when `existing` is an `<rdf:RDF>` (or prefixed `:RDF`) container with zero child
@@ -408,7 +273,7 @@ fn is_empty_rdf_container(existing: &str) -> bool {
     let Some(open_lt) = existing[..rdf_pos].rfind('<') else {
         return false;
     };
-    let Some(open_len) = xml_tag_len(&existing[open_lt..]) else {
+    let Some(open_len) = tag_len(&existing[open_lt..]) else {
         return false;
     };
     let open_tag = &existing[open_lt..open_lt + open_len];
@@ -430,23 +295,23 @@ fn is_empty_rdf_container(existing: &str) -> bool {
     body[..close_rel].trim().is_empty()
 }
 
-/// `try_patch_xmp_packet` only creates a brand-new packet when the existing XMP is genuinely empty
-/// (whitespace/BOM/NULs or an empty `<rdf:RDF/>`). Anything else must be patched in place or left
-/// untouched so keywords, develop settings, and custom namespaces are never destroyed.
-fn is_replaceable_xmp(existing: &str) -> bool {
-    find_rdf_description_tag(existing, 0).is_some()
-        || existing
-            .trim_matches(|c: char| c.is_whitespace() || c == '\0' || c == '\u{FEFF}')
-            .is_empty()
+/// A new packet only takes the place of one that is genuinely empty (whitespace/BOM/NULs or an
+/// empty `<rdf:RDF/>`). Anything else must be patched in place or left untouched so keywords,
+/// develop settings, and custom namespaces are never destroyed.
+fn is_empty_xmp(existing: &str) -> bool {
+    existing
+        .trim_matches(|c: char| c.is_whitespace() || c == '\0' || c == '\u{FEFF}')
+        .is_empty()
         || is_empty_rdf_container(existing)
 }
 
 fn fresh_xmp_packet(r: u8, pct: u16, pick: u8) -> String {
+    let [xmp, microsoft, digikam] = RATING_FIELDS.map(declaration);
     format!(
         "<?xpacket begin=\"\u{FEFF}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n\
          <x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\n\
          \x20<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n\
-         \x20\x20<rdf:Description rdf:about=\"\" {NS_XMP} {NS_MS_PHOTO} {NS_DIGIKAM} \
+         \x20\x20<rdf:Description rdf:about=\"\" {xmp} {microsoft} {digikam} \
          xmp:Rating=\"{r}\" MicrosoftPhoto:Rating=\"{pct}\" digiKam:PickLabel=\"{pick}\"/>\n\
          \x20</rdf:RDF>\n\
          </x:xmpmeta>\n\
@@ -457,10 +322,10 @@ fn fresh_xmp_packet(r: u8, pct: u16, pick: u8) -> String {
 /// Brings an XMP packet to `meta`, touching only the fields that differ from it.
 fn try_patch_xmp_packet(existing: Option<&str>, meta: &ImageRatingMeta) -> Result<String, String> {
     let unchanged = existing.filter(|raw| {
-        let old = parse_xmp_meta(raw);
-        has_explicit_rating(raw)
-            && find_rdf_description_tag(raw, 0).is_some()
-            && (old.rating, old.pick_label) == (meta.rating, meta.pick_label)
+        Rdf::scan(raw).is_some_and(|rdf| {
+            let old = meta_in(&rdf);
+            is_rated_in(&rdf) && (old.rating, old.pick_label) == (meta.rating, meta.pick_label)
+        })
     });
     let xml = match unchanged {
         Some(raw) => raw.to_string(),
@@ -485,59 +350,16 @@ fn patch_xmp_rating(existing: Option<&str>, meta: &ImageRatingMeta) -> Result<St
         return Ok(fresh_xmp_packet(r, pct, pick));
     };
 
-    if find_rdf_description_tag(raw, 0).is_some() {
-        let mut xml = strip_xml_element(raw, "xmp:Rating");
-        xml = strip_xml_element(&xml, "MicrosoftPhoto:Rating");
-        xml = strip_xml_element(&xml, "digiKam:PickLabel");
-
-        // Writers such as ExifTool emit one `rdf:Description` per namespace, so a stale value may
-        // sit on any of them, not only on the first one that we patch below.
-        let mut search = 0usize;
-        while let Some((start, len)) = find_rdf_description_tag(&xml, search) {
-            let mut head = strip_xml_attr(&xml[start..start + len], "xmp:Rating");
-            head = strip_xml_attr(&head, "MicrosoftPhoto:Rating");
-            head = strip_xml_attr(&head, "digiKam:PickLabel");
-            xml.replace_range(start..start + len, &head);
-            search = start + head.len();
-        }
-
-        if let Some((desc_start, tag_len)) = find_rdf_description_tag(&xml, 0) {
-            let desc_end = desc_start + tag_len;
-            let raw_head = &xml[desc_start..desc_end];
-            let self_closing = raw_head.ends_with("/>");
-            let suffix_len = if self_closing { 2 } else { 1 };
-            let head_body = &raw_head[..raw_head.len() - suffix_len];
-
-            let mut cleaned = head_body.trim_end().to_string();
-            // The prefixes must be declared on THIS element. A declaration on a sibling
-            // `rdf:Description` is out of scope and would make the whole packet malformed XML,
-            // which other tools then discard together with the user's keywords and edits.
-            for (decl, ns) in [
-                ("xmlns:xmp=", NS_XMP),
-                ("xmlns:MicrosoftPhoto=", NS_MS_PHOTO),
-                ("xmlns:digiKam=", NS_DIGIKAM),
-            ] {
-                if !head_body.contains(decl) {
-                    cleaned.push(' ');
-                    cleaned.push_str(ns);
-                }
-            }
-
-            cleaned.push_str(&format!(
-                r#" xmp:Rating="{r}" MicrosoftPhoto:Rating="{pct}" digiKam:PickLabel="{pick}""#
-            ));
-            cleaned.push_str(if self_closing { "/>" } else { ">" });
-
-            xml.replace_range(desc_start..desc_end, &cleaned);
-            return Ok(xml);
-        }
-        return Err(UNREADABLE_XMP.into());
+    let rdf = Rdf::scan(raw).ok_or(UNREADABLE_XMP)?;
+    if !rdf.has_description() {
+        return if is_empty_xmp(raw) { Ok(fresh_xmp_packet(r, pct, pick)) } else { Err(UNREADABLE_XMP.into()) };
     }
-
-    if is_replaceable_xmp(raw) {
-        return Ok(fresh_xmp_packet(r, pct, pick));
-    }
-    Err(UNREADABLE_XMP.into())
+    // Writers such as ExifTool emit one `rdf:Description` per namespace, so a stale value may sit
+    // on any of them, not only on the first one that gets the new values.
+    let bare = rdf.without(&RATING_FIELDS)?;
+    let values = [r.to_string(), pct.to_string(), pick.to_string()];
+    let new: Vec<_> = RATING_FIELDS.into_iter().zip(values).collect();
+    Rdf::scan(&bare).ok_or(UNREADABLE_XMP)?.with_attributes(&new)
 }
 
 #[cfg(test)]
@@ -817,7 +639,6 @@ pub fn patch_exif_tiff(existing: Option<&[u8]>, rating: u8) -> Vec<u8> {
 // Container Readers & Lossless Writers (JPEG, PNG, WebP, JPEG XL)
 // ============================================================================
 
-pub(crate) const UNREADABLE_XMP: &str = "Existing XMP metadata is unreadable; left the file unchanged";
 
 const JPEG_EXIF_PREFIX: &[u8] = b"Exif\0\0";
 const JPEG_XMP_PREFIX: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
@@ -893,7 +714,7 @@ fn write_jpeg_metadata(bytes: &[u8], meta: &ImageRatingMeta) -> Result<Vec<u8>, 
 
     let mut pos = 2usize;
     let mut inserted = false;
-    let mut exif_replaced = false;
+    let (mut exif_replaced, mut xmp_replaced) = (false, false);
     // Range of the MPF TIFF block in `out`, and how many bytes were dropped behind it.
     let mut mpf_range: Option<std::ops::Range<usize>> = None;
     let mut removed_after_mpf = 0usize;
@@ -951,14 +772,17 @@ fn write_jpeg_metadata(bytes: &[u8], meta: &ImageRatingMeta) -> Result<Vec<u8>, 
 
         let is_old_exif =
             marker == 0xE1 && !exif_replaced && payload.starts_with(JPEG_EXIF_PREFIX);
-        let is_old_xmp = marker == 0xE1 && payload.starts_with(JPEG_XMP_PREFIX);
+        let is_xmp = marker == 0xE1 && payload.starts_with(JPEG_XMP_PREFIX);
+        let is_old_xmp =
+            is_xmp && !xmp_replaced && std::str::from_utf8(&payload[JPEG_XMP_PREFIX.len()..]).is_ok();
+        if is_xmp && old_xmp.is_none() {
+            return Err(UNREADABLE_XMP.into());
+        }
         if is_old_exif || is_old_xmp {
-            // Replaced by our newly emitted APP1 segments. Further Exif segments are kept:
-            // some cameras continue oversized EXIF there.
-            if is_old_xmp && old_xmp.is_none() {
-                return Err(UNREADABLE_XMP.into());
-            }
+            // Replaced by our newly emitted APP1 segments. Further segments are kept: some cameras
+            // continue oversized EXIF there.
             exif_replaced |= is_old_exif;
+            xmp_replaced |= is_old_xmp;
             if mpf_range.is_some() {
                 removed_after_mpf += seg_end - seg_start;
             }
@@ -1365,7 +1189,7 @@ fn parse_isom_boxes(bytes: &[u8]) -> Result<Vec<IsomBox<'_>>, String> {
             if size64 < 16 {
                 return Err("Invalid 64-bit ISOBMFF box size".into());
             }
-            (16usize, size64 as usize)
+            (16usize, usize::try_from(size64).map_err(|_| "ISOBMFF box size overflow")?)
         } else if size32 == 0 {
             (8usize, bytes.len() - pos)
         } else {
@@ -1385,6 +1209,9 @@ fn parse_isom_boxes(bytes: &[u8]) -> Result<Vec<IsomBox<'_>>, String> {
             payload: &bytes[pos + header_len..end],
         });
         pos = end;
+    }
+    if pos < bytes.len() {
+        return Err("Stray bytes after the last ISOBMFF box".into());
     }
     Ok(boxes)
 }
@@ -1799,7 +1626,12 @@ pub fn read_metadata_and_exif(path: &Path) -> std::io::Result<(ImageRatingMeta, 
 
 fn read_sidecar(path: &Path) -> std::io::Result<ImageRatingMeta> {
     match find_existing_sidecar(path).map(fs::read) {
-        Some(Ok(raw)) => Ok(parse_xmp_meta(&String::from_utf8_lossy(&raw))),
+        // Unknown is not the same as unrated, for example when a RAW is hidden behind its JPEG.
+        Some(Ok(raw)) => std::str::from_utf8(&raw)
+            .ok()
+            .and_then(Rdf::scan)
+            .map(|rdf| meta_in(&rdf))
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, UNREADABLE_XMP)),
         Some(Err(e)) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
         _ => Ok(ImageRatingMeta::default()),
     }
@@ -2253,7 +2085,10 @@ fn atomic_write_file(
     let saved_perms = existing_meta.as_ref().map(|m| m.permissions());
 
     {
-        let mut f = fs::File::create(&tmp_path)
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
             .map_err(|e| format!("Failed to create temp file: {e}"))?;
         if let Err(e) = f.write_all(new_bytes).and_then(|()| f.sync_all()) {
             let _ = fs::remove_file(&tmp_path);
@@ -2278,7 +2113,12 @@ fn atomic_write_file(
         let _ = fs::remove_file(&tmp_path);
         return Err(CHANGED_MEANWHILE.into());
     }
-    if let Err(e) = fs::rename(&tmp_path, target) {
+    let replaced = if before.is_none() {
+        crate::core::rename::rename_no_replace(&tmp_path, target)
+    } else {
+        fs::rename(&tmp_path, target)
+    };
+    if let Err(e) = replaced {
         let _ = fs::remove_file(&tmp_path);
         return Err(format!("Atomic replace failed: {e}"));
     }
@@ -2289,11 +2129,15 @@ fn atomic_write_file(
     Ok(())
 }
 
-/// Everything in an image file except the metadata that a rating edit rewrites. `None` if the file
-/// can't be taken apart.
+/// Everything in an image file except the metadata that a rating edit rewrites, which is the first
+/// block of each kind. `None` if the file can't be taken apart.
 fn untouched_parts(kind: ContainerKind, bytes: &[u8]) -> Option<Vec<&[u8]>> {
     let mut parts = Vec::new();
     let mut pos;
+    let (mut exif_seen, mut xmp_seen) = (false, false);
+    fn is_first(seen: &mut bool, is_it: bool) -> bool {
+        is_it && !std::mem::replace(seen, true)
+    }
     match kind {
         ContainerKind::Jpeg => {
             pos = 2;
@@ -2320,7 +2164,9 @@ fn untouched_parts(kind: ContainerKind, bytes: &[u8]) -> Option<Vec<&[u8]>> {
                 let payload = &segment[4..];
                 let rewritten = match marker {
                     0xE1 => {
-                        payload.starts_with(JPEG_XMP_PREFIX) || payload.starts_with(JPEG_EXIF_PREFIX)
+                        let xmp = payload.strip_prefix(JPEG_XMP_PREFIX);
+                        is_first(&mut xmp_seen, xmp.is_some_and(|x| std::str::from_utf8(x).is_ok()))
+                            || is_first(&mut exif_seen, payload.starts_with(JPEG_EXIF_PREFIX))
                     }
                     // Holds file positions that move along.
                     0xE2 => payload.starts_with(b"MPF\0"),
@@ -2338,7 +2184,8 @@ fn untouched_parts(kind: ContainerKind, bytes: &[u8]) -> Option<Vec<&[u8]>> {
                 let len = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as usize;
                 let chunk = bytes.get(pos..pos.checked_add(len)?.checked_add(12)?)?;
                 let is_xmp = &head[4..] == b"iTXt" && png_is_xmp_keyword(&chunk[8..]);
-                if &head[4..] != b"eXIf" && !is_xmp {
+                let is_exif = &head[4..] == b"eXIf";
+                if !is_first(&mut exif_seen, is_exif) && !is_first(&mut xmp_seen, is_xmp) {
                     parts.push(chunk);
                 }
                 pos += chunk.len();
@@ -2352,7 +2199,11 @@ fn untouched_parts(kind: ContainerKind, bytes: &[u8]) -> Option<Vec<&[u8]>> {
             while let Some(head) = bytes.get(pos..pos + 8) {
                 let len = u32::from_le_bytes([head[4], head[5], head[6], head[7]]) as usize;
                 let chunk = bytes.get(pos..pos.checked_add(len)?.checked_add(8)?)?;
-                if !matches!(&head[..4], b"VP8X" | b"EXIF" | b"XMP ") {
+                let (is_exif, is_xmp) = (&head[..4] == b"EXIF", &head[..4] == b"XMP ");
+                if &head[..4] != b"VP8X"
+                    && !is_first(&mut exif_seen, is_exif)
+                    && !is_first(&mut xmp_seen, is_xmp)
+                {
                     parts.push(chunk);
                 }
                 pos += chunk.len() + (len & 1);
@@ -2371,7 +2222,7 @@ fn untouched_parts(kind: ContainerKind, bytes: &[u8]) -> Option<Vec<&[u8]>> {
                             .as_deref()
                             .and_then(|raw| std::str::from_utf8(raw).ok())
                             .is_some_and(is_xmp_packet));
-                if !is_exif && !is_xmp {
+                if !is_first(&mut exif_seen, is_exif) && !is_first(&mut xmp_seen, is_xmp) {
                     parts.push(b.payload);
                 }
             }
@@ -2925,12 +2776,12 @@ mod tests {
         assert_eq!(parse_xmp_meta(&patched), wanted);
 
         // Regression test: prefix-colliding element/attribute names must NOT shadow real xmp:Rating!
-        let tricky = r#"<rdf:Description custom:xmp:Rating="1" xmp:Rating="5">
+        let tricky = r#"<rdf:RDF><rdf:Description custom:xmp:Rating="1" xmp:Rating="5">
             <xmp:RatingCustom>2</xmp:RatingCustom>
             <xmp:Rating>3</xmp:Rating>
-        </rdf:Description>"#;
+        </rdf:Description></rdf:RDF>"#;
         assert_eq!(parse_xmp_meta(tricky).rating, 5);
-        let cleaned = strip_xml_element(tricky, "xmp:Rating");
+        let cleaned = patch_xmp_packet(Some(tricky), wanted);
         assert!(cleaned.contains("<xmp:RatingCustom>2</xmp:RatingCustom>"));
         assert!(!cleaned.contains("<xmp:Rating>3</xmp:Rating>"));
     }
@@ -2947,8 +2798,8 @@ mod tests {
             ImageRatingMeta { rating: 4, color: ColorLabel::Red, ..Default::default() },
         );
         let start = patched.find("<rdf:Description").unwrap();
-        let head = &patched[start..start + xml_tag_len(&patched[start..]).unwrap()];
-        assert!(head.contains(NS_XMP) && head.contains(NS_MS_PHOTO) && head.contains(NS_DIGIKAM));
+        let head = &patched[start..start + tag_len(&patched[start..]).unwrap()];
+        assert!(RATING_FIELDS.iter().all(|name| head.contains(&declaration(name))));
         assert!(head.contains(r#"dc:source="a > b""#));
         assert!(head.contains(r#"xmp:Rating="4""#));
         assert_eq!(patched.matches("xmp:Rating").count(), 1, "stale ratings must be gone");
@@ -3084,7 +2935,7 @@ mod tests {
     #[test]
     fn self_closing_xmp_elements_and_ms_photo_zero_and_png_custom_itxt() {
         // Space before `/>` in a self-closing element must not swallow the following rating element.
-        let xml = r#"<rdf:Description><xmp:Rating /><xmp:Rating>4</xmp:Rating></rdf:Description>"#;
+        let xml = r#"<rdf:RDF><rdf:Description><xmp:Rating /><xmp:Rating>4</xmp:Rating></rdf:Description></rdf:RDF>"#;
         assert_eq!(parse_xmp_meta(xml).rating, 4);
 
         // Explicit `MicrosoftPhoto:Rating="0"` in XMP prevents resurrecting an older EXIF rating.
@@ -3309,6 +3160,48 @@ mod tests {
         assert!(find(b"continued").is_some());
         let (_, new_xmp) = read_jpeg_exif_xmp(&out);
         assert_eq!(parse_xmp_meta(&new_xmp.unwrap()).rating, 3);
+    }
+
+    #[test]
+    fn further_metadata_blocks_are_never_dropped() {
+        let dir = temp_test_dir("second_block");
+        let path = dir.join("a.jpg");
+        let xmp = |n: u8| {
+            format!("<rdf:RDF><rdf:Description xmp:Rating=\"{n}\" crs:Exposure=\"{n}\"/></rdf:RDF>").into_bytes()
+        };
+        let bytes = small_jpeg(&path);
+        let mut jpg = bytes[..2].to_vec();
+        for part in [xmp(1), xmp(2), vec![0xFF, 0xFE]] {
+            jpg.extend_from_slice(&[0xFF, 0xE1]);
+            jpg.extend_from_slice(&((2 + JPEG_XMP_PREFIX.len() + part.len()) as u16).to_be_bytes());
+            jpg.extend_from_slice(JPEG_XMP_PREFIX);
+            jpg.extend_from_slice(&part);
+        }
+        jpg.extend_from_slice(&bytes[2..]);
+        fs::write(&path, &jpg).unwrap();
+        assert_eq!(read_image_metadata(&path).unwrap().rating, 1);
+        write_image_metadata(&path, &set(&four()), false, false).unwrap();
+        assert_eq!(read_image_metadata(&path).unwrap(), four());
+        let out = fs::read(&path).unwrap();
+        let has = |needle: &[u8]| out.windows(needle.len()).any(|w| w == needle);
+        assert!(has(b"crs:Exposure=\"1\"") && has(&xmp(2)) && !has(&xmp(1)));
+
+        // The other formats allow only one; which of them counts is anyone's guess.
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        for n in [1, 2] {
+            push_png_chunk(&mut png, b"iTXt", &[PNG_XMP_KEYWORD, &[0; 5], &xmp(n)].concat());
+        }
+        push_png_chunk(&mut png, b"IDAT", &[]);
+        push_png_chunk(&mut png, b"IEND", &[]);
+        assert!(rewrite_metadata(ContainerKind::Png, &png, &four()).is_err());
+
+        // Neither is a sidecar that can't be read taken for "unrated".
+        let raw = dir.join("b.cr3");
+        fs::write(&raw, b"raw").unwrap();
+        let utf16: Vec<u8> = String::from_utf8(xmp(5)).unwrap().encode_utf16().flat_map(u16::to_le_bytes).collect();
+        fs::write(dir.join("b.xmp"), [&[0xFF, 0xFE], &utf16[..]].concat()).unwrap();
+        assert!(read_image_metadata(&raw).is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

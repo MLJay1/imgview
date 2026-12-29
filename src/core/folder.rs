@@ -9,7 +9,7 @@ use crate::core::metadata::{ImageRatingMeta, PICK_ACCEPTED, PICK_REJECTED};
 use crate::core::tags::{tag_leaf, ColorLabel};
 use crate::core::video::{is_listed, is_video};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -1037,9 +1037,48 @@ pub fn first_image_in_folder(
     items.into_iter().next()
 }
 
+/// What a folder watcher has seen since its last report.
+#[derive(Default)]
+pub struct PendingChanges {
+    files: BTreeSet<PathBuf>,
+    /// The system dropped some names, so the whole folder has to be read again.
+    incomplete: bool,
+}
+
+impl PendingChanges {
+    pub fn add(&mut self, file: PathBuf) {
+        self.files.insert(file);
+    }
+
+    pub fn lost_some(&mut self) {
+        self.incomplete = true;
+    }
+
+    /// Hands over the changed files. An empty list stands for "read the folder again".
+    pub fn report(&mut self, on_change: impl Fn(Vec<PathBuf>)) {
+        if std::mem::take(&mut self.incomplete) {
+            on_change(Vec::new());
+        }
+        if !self.files.is_empty() {
+            on_change(std::mem::take(&mut self.files).into_iter().collect());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lost_names_cause_a_rescan_even_beside_known_ones() {
+        let seen = std::cell::RefCell::new(Vec::new());
+        let mut pending = PendingChanges::default();
+        pending.add("a.xmp".into());
+        pending.lost_some();
+        pending.report(|files| seen.borrow_mut().push(files));
+        assert_eq!(*seen.borrow(), [vec![], vec![PathBuf::from("a.xmp")]]);
+        pending.report(|_| panic!("already reported"));
+    }
 
     #[test]
     fn natural_order_is_total_and_numeric() {

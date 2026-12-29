@@ -398,8 +398,8 @@ fn rename_all(plan: &[Renames]) -> (Vec<Renames>, Vec<String>) {
             while let Some(back) = aside.as_ref().map(reversed)
                 && let Err(e) = rename_picture(&back)
             {
-                let undone = done.pop().filter(|last| rename_picture(&reversed(last)).is_ok());
-                let Some(last) = undone else {
+                let undone = done.last().is_some_and(|last| rename_picture(&reversed(last)).is_ok());
+                let Some(last) = undone.then(|| done.pop()).flatten() else {
                     errors.push(format!("{} is now called {}: {e}", name(plan[i]), name(&back)));
                     break;
                 };
@@ -535,7 +535,7 @@ impl AppCore {
             return Err("Still reading ratings, try again in a moment");
         }
         self.close_menus();
-        self.tag_picker.close();
+        self.close_popups();
         let id = crate::core::library::next_id();
         let mut input = SearchBarState::default();
         input.query = self.config.rename_pattern.clone();

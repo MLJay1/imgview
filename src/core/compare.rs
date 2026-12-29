@@ -68,6 +68,8 @@ pub struct CompareState {
     center: (f64, f64),
     pub dragging: bool,
     queue: Arc<Mutex<Queue>>,
+    /// The images were freed because the window is hidden.
+    unloaded: bool,
 }
 
 impl Drop for CompareState {
@@ -228,6 +230,7 @@ impl AppCore {
             center: (0.0, 0.0),
             dragging: false,
             queue: Arc::default(),
+            unloaded: false,
         }));
         self.load_compared();
         self.read_compared_metadata(meta_worker);
@@ -247,6 +250,38 @@ impl AppCore {
             for pane in &mut compare.panes {
                 pane.image = PaneImage::Loading;
             }
+            self.load_compared();
+        }
+    }
+
+    /// Frees the images while the window is hidden. The renderer drops its copies itself.
+    pub fn unload_compared(&mut self) {
+        if let Some(compare) = self.compare.as_mut() {
+            compare.queue.lock().unwrap_or_else(|e| e.into_inner()).jobs.clear();
+            for pane in &mut compare.panes {
+                pane.image = PaneImage::Loading;
+            }
+            compare.unloaded = true;
+        }
+    }
+
+    /// Loads what `unload_compared` freed, now that the window is visible again.
+    pub fn restore_compared(&mut self) {
+        if self.compare.as_mut().is_some_and(|c| std::mem::take(&mut c.unloaded)) {
+            self.load_compared();
+        }
+    }
+
+    /// Loads images again that another program has rewritten.
+    pub(crate) fn reload_compared_files(&mut self, changed: &[PathBuf]) {
+        let mut any = false;
+        for pane in self.compare.iter_mut().flat_map(|c| &mut c.panes) {
+            if changed.contains(&pane.path) {
+                pane.image = PaneImage::Loading;
+                any = true;
+            }
+        }
+        if any {
             self.load_compared();
         }
     }
@@ -597,6 +632,26 @@ mod tests {
 
         core.compare_action(&worker, Action::ZoomFit, SIZE);
         assert_eq!(zoom(&core), fit);
+    }
+
+    #[test]
+    fn changed_and_freed_images_are_loaded_again() {
+        let (mut core, worker) = core(2);
+        core.open_compare(&worker).unwrap();
+        let sizes = [(4000, 3000), (4000, 3000)];
+        let shown = |core: &AppCore| core.compare_frames(SIZE).unwrap().len();
+        loaded(&mut core, &sizes);
+        core.process_changed_files(&worker, &[PathBuf::from("no/1.jpg")]);
+        assert_eq!(shown(&core), 1);
+
+        loaded(&mut core, &sizes);
+        core.unload_compared();
+        assert_eq!(shown(&core), 0);
+        core.restore_compared();
+        assert!(!core.compare.as_ref().unwrap().unloaded);
+        loaded(&mut core, &sizes);
+        core.restore_compared();
+        assert_eq!(shown(&core), 2, "nothing was freed");
     }
 
     #[test]

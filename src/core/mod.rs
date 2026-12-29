@@ -37,5 +37,6 @@ pub mod thumbnails;
 pub mod toast;
 pub mod ui;
 pub mod video;
+pub mod xmp;
 #[cfg(target_os = "linux")]
 pub mod xattr;

@@ -1,8 +1,7 @@
-use crate::core::folder::scan_folder_natural_portable;
+use crate::core::folder::{scan_folder_natural_portable, PendingChanges};
 use crate::core::metadata::{should_report_watch_file, RecentSelfWrite};
 use notify::event::ModifyKind;
 use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
@@ -44,7 +43,7 @@ impl FolderWatcher {
             .spawn(move || {
                 let mut last_event: Option<Instant> = None;
                 let mut first_event: Option<Instant> = None;
-                let mut changed: BTreeSet<PathBuf> = BTreeSet::new();
+                let mut changed = PendingChanges::default();
                 let debounce = Duration::from_millis(120);
                 // Report at least this often while something keeps writing into the folder.
                 let max_delay = Duration::from_millis(1000);
@@ -54,16 +53,20 @@ impl FolderWatcher {
                 let mut last_report: Option<Instant> = None;
 
                 while !stop_bg.load(Ordering::Acquire) {
-                    let timeout = if last_event.is_some() {
-                        Duration::from_millis(30)
+                    // Without anything to report this sleeps until something happens; dropping
+                    // the watcher closes the channel.
+                    let received = if last_event.is_some() {
+                        rx.recv_timeout(Duration::from_millis(30))
                     } else {
-                        Duration::from_millis(200)
+                        rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
                     };
-
-                    match rx.recv_timeout(timeout) {
+                    match received {
                         Ok(Ok(event)) => {
                             // Lost events (queue overflow): rescan without specific names.
                             let mut is_relevant = event.need_rescan();
+                            if is_relevant {
+                                changed.lost_some();
+                            }
                             let is_content_event = match event.kind {
                                 EventKind::Create(_) | EventKind::Remove(_) => true,
                                 EventKind::Modify(kind) => {
@@ -79,7 +82,7 @@ impl FolderWatcher {
                                             &recent_self_write,
                                         )
                                     }) {
-                                        changed.insert(p);
+                                        changed.add(p);
                                         is_relevant = true;
                                     }
                                 }
@@ -103,7 +106,7 @@ impl FolderWatcher {
                         last_event = None;
                         first_event = None;
                         if !stop_bg.load(Ordering::Acquire) {
-                            on_change(std::mem::take(&mut changed).into_iter().collect());
+                            changed.report(&on_change);
                         }
                     }
                 }

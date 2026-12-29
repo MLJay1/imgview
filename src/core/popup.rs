@@ -54,6 +54,11 @@ impl AppCore {
             || self.album_popup.is_some()
     }
 
+    /// Whether anything is open that belongs to what is shown right now.
+    pub fn is_menu_open(&self) -> bool {
+        self.is_popup_open() || self.filter_menu.open || self.sort_menu.open
+    }
+
     pub fn close_popups(&mut self) {
         self.browse.close();
         self.tag_picker.close();

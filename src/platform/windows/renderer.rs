@@ -795,6 +795,7 @@ impl D2DRenderer {
             self.vram_bytes = 0;
         }
         self.clear_overview_thumbnails();
+        self.compared_images.clear();
         self.trim_gpu_memory();
     }
 
@@ -1338,7 +1339,14 @@ impl D2DRenderer {
 
     /// Keeps exactly the images of the open light table on the graphics card.
     fn sync_compared_images(&mut self, panes: &[PaneFrame<'_>]) {
-        self.compared_images.retain(|path, _| panes.iter().any(|pane| pane.path == path));
+        self.compared_images.retain(|path, bitmap| {
+            let kept = panes.iter().any(|pane| pane.path == path);
+            if !kept {
+                let size = unsafe { bitmap.GetPixelSize() };
+                self.evicted_bytes_since_trim += size.width as usize * size.height as usize * 4;
+            }
+            kept
+        });
         for pane in panes {
             let Some(image) = pane.pixels else { continue };
             let uploaded = unsafe {

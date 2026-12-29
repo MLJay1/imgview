@@ -1,9 +1,9 @@
+use crate::core::folder::PendingChanges;
 use crate::core::video::is_listed;
 use crate::core::metadata::{
     remove_stale_temp_files, should_report_watch_file, RecentSelfWrite, TMP_MARKER,
 };
 use std::cmp::Ordering;
-use std::collections::BTreeSet;
 use std::fs;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -16,8 +16,7 @@ use windows::Win32::Foundation::{
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, ReadDirectoryChangesW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED,
     FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
-    FILE_NOTIFY_CHANGE_SIZE, FILE_NOTIFY_INFORMATION, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, OPEN_EXISTING,
+    FILE_NOTIFY_CHANGE_SIZE, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Threading::{
@@ -142,49 +141,39 @@ impl Drop for FolderWatcher {
     }
 }
 
-/// Adds the names of externally changed image files to `changed`. Returns true if the UI has to
-/// be told, which includes a buffer overflow, where individual names are lost.
+/// Adds the externally changed image files to `pending`. Returns true if the UI has to be told,
+/// which includes a buffer overflow, where individual names are lost.
 fn collect_changes(
+    dir: &Path,
     bytes: &[u8],
     recent_self_write: &RecentSelfWrite,
-    changed: &mut BTreeSet<String>,
+    pending: &mut PendingChanges,
 ) -> bool {
     if bytes.is_empty() {
+        pending.lost_some();
         return true;
     }
 
     let mut relevant = false;
-    let mut offset = 0usize;
-    let name_field_off = std::mem::offset_of!(FILE_NOTIFY_INFORMATION, FileName);
-    let align = std::mem::align_of::<FILE_NOTIFY_INFORMATION>();
-    while offset + name_field_off <= bytes.len() {
-        let info = unsafe {
-            std::ptr::read_unaligned(
-                bytes.as_ptr().add(offset) as *const FILE_NOTIFY_INFORMATION,
-            )
+    let mut entry = bytes;
+    // `FILE_NOTIFY_INFORMATION`: offset of the next entry, action, length of the name, name.
+    while let Some((header, rest)) = entry.split_at_checked(12) {
+        let field = |at: usize| {
+            u32::from_le_bytes([header[at], header[at + 1], header[at + 2], header[at + 3]]) as usize
         };
-        let name_byte_len = info.FileNameLength as usize;
-        let name_off = offset + name_field_off;
-        if name_off + name_byte_len <= bytes.len() && name_byte_len.is_multiple_of(2) {
-            let name_bytes = &bytes[name_off..name_off + name_byte_len];
-            let u16_vec: Vec<u16> = name_bytes
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                .collect();
-            let file_name = String::from_utf16_lossy(&u16_vec);
+        if let Some(name) = rest.get(..field(8)) {
+            let wide: Vec<u16> =
+                name.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+            let file_name = String::from_utf16_lossy(&wide);
             if should_report_watch_file(&file_name, recent_self_write) {
-                changed.insert(file_name);
+                pending.add(dir.join(file_name));
                 relevant = true;
             }
         }
-        if info.NextEntryOffset == 0 {
-            break;
+        match entry.get(field(0)..) {
+            Some(next) if field(0) > 0 => entry = next,
+            _ => break,
         }
-        let next = offset.saturating_add(info.NextEntryOffset as usize);
-        if next <= offset || !next.is_multiple_of(align) {
-            break;
-        }
-        offset = next;
     }
     relevant
 }
@@ -226,15 +215,15 @@ fn watch_loop<F>(
     let stop_event = HANDLE(stop_event_raw as *mut std::ffi::c_void);
     // DWORD-aligned (4-byte) buffer required by ReadDirectoryChangesW.
     let mut buffer = vec![0u32; 4096];
-    let mut changed: BTreeSet<String> = BTreeSet::new();
+    let mut changed = PendingChanges::default();
     let mut pending_since: Option<Instant> = None;
     let mut last_report: Option<Instant> = None;
     let gap_left = |last: Option<Instant>| {
         last.map_or(Duration::ZERO, |t| MIN_REPORT_GAP.saturating_sub(t.elapsed()))
     };
-    let flush = |changed: &mut BTreeSet<String>, pending_since: &mut Option<Instant>| {
+    let flush = |changed: &mut PendingChanges, pending_since: &mut Option<Instant>| {
         *pending_since = None;
-        on_change(std::mem::take(changed).iter().map(|n| dir.join(n)).collect());
+        changed.report(&on_change);
     };
 
     while !stop_flag.load(AtomicOrdering::Acquire) {
@@ -299,7 +288,7 @@ fn watch_loop<F>(
                     )
                 };
                 let valid_len = (bytes_transferred as usize).min(raw_bytes.len());
-                if collect_changes(&raw_bytes[..valid_len], recent_self_write, &mut changed) {
+                if collect_changes(dir, &raw_bytes[..valid_len], recent_self_write, &mut changed) {
                     pending_since.get_or_insert_with(Instant::now);
                 }
                 if pending_since.is_some_and(|t| t.elapsed() >= MAX_CHANGE_DELAY)
@@ -361,6 +350,33 @@ mod tests {
         assert_eq!(xmp_paths, vec![ext_xmp]);
         drop(watcher);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reads_the_list_of_changes_and_survives_a_cut_off_one() {
+        let entry = |next: u32, name: &str| {
+            let name: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            let mut bytes: Vec<u8> =
+                [next, 3, name.len() as u32].iter().flat_map(|v| v.to_le_bytes()).collect();
+            bytes.extend(name);
+            bytes
+        };
+        let first = entry(0, "äb.jpg").len() as u32;
+        let bytes = [entry(first, "äb.jpg"), entry(0, "c.jpg")].concat();
+        let read = |bytes: &[u8]| {
+            let seen = std::cell::RefCell::new(Vec::new());
+            let mut pending = PendingChanges::default();
+            collect_changes(Path::new("d"), bytes, &RecentSelfWrite::default(), &mut pending);
+            pending.report(|files| seen.borrow_mut().extend(files));
+            seen.into_inner()
+        };
+        let both = [Path::new("d").join("c.jpg"), Path::new("d").join("äb.jpg")];
+        assert_eq!(read(&bytes), both);
+        for len in 1..bytes.len() {
+            assert_eq!(read(&bytes[..len]).len(), usize::from(len >= first as usize));
+        }
+        // A next entry far outside the buffer.
+        assert_eq!(read(&entry(u32::MAX, "c.jpg")).len(), 1);
     }
 
     #[test]

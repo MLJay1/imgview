@@ -123,6 +123,17 @@ fn taken_out(album: &str, count: usize) -> String {
         .replace("The files stays", "The file stays")
 }
 
+/// The answer to a wish for a file operation.
+#[derive(Debug, PartialEq)]
+pub enum FileOpStart {
+    Run(FileOp),
+    /// It starts by itself once the ratings are saved.
+    Waits(&'static str),
+    Refused(&'static str),
+    /// A popup asks the user first.
+    Asking,
+}
+
 impl AppCore {
     fn show_album_popup(&mut self, kind: Kind, text: &str) {
         self.close_menus();
@@ -262,17 +273,42 @@ impl AppCore {
         PopupOutcome::Toast(result.unwrap_or_else(|error| error))
     }
 
-    /// Call before a file operation starts. In an album "delete" may just mean "not in this
+    /// Decides what happens with a file operation the user wants. `running`: another one is not
+    /// done yet, `unsaved`: ratings are still being written into files.
+    pub fn begin_file_op(&mut self, op: FileOp, running: bool, unsaved: bool) -> FileOpStart {
+        if self.asks_before_delete(&op) {
+            return FileOpStart::Asking;
+        }
+        self.resume_file_op(op, running, unsaved)
+    }
+
+    /// Like `begin_file_op`, for one that had to wait and has been confirmed already.
+    pub fn resume_file_op(&mut self, op: FileOp, running: bool, unsaved: bool) -> FileOpStart {
+        if running || self.pending_file_op.is_some() {
+            return FileOpStart::Refused("Another file operation is still running");
+        }
+        if unsaved {
+            self.pending_file_op = Some(Box::new(op));
+            return FileOpStart::Waits("Saving ratings first…");
+        }
+        if let Err(message) = self.check_library_files(&op) {
+            return FileOpStart::Refused(message);
+        }
+        self.file_op_started(&op);
+        FileOpStart::Run(op)
+    }
+
+    /// Asks before several images are deleted. In an album "delete" may just mean "not in this
     /// album", and a closed stack is more than what can be seen. `true` if the user is asked now;
     /// the operation comes back if it was meant.
-    pub fn asks_before_delete(&mut self, op: &FileOp) -> bool {
+    pub(crate) fn asks_before_delete(&mut self, op: &FileOp) -> bool {
         let confirmed = std::mem::take(&mut self.delete_confirmed);
         let album = self.library.as_ref().and_then(|l| l.selection.album.clone());
         if op.kind != FileOpKind::Recycle || confirmed {
             return false;
         }
         let (only_shown, stacked) = self.without_stacked(op);
-        if album.is_none() && stacked == 0 {
+        if album.is_none() && stacked == 0 && op.image_count() <= 1 {
             return false;
         }
         let bin = if cfg!(windows) { "Recycle Bin" } else { "Trash" };

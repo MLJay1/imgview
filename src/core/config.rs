@@ -1,5 +1,5 @@
 use crate::core::export::ExportOptions;
-use crate::core::library_folders::LibraryFolders;
+use crate::core::library_folders::{merge_changes, LibraryFolders};
 use crate::core::menu::{MenuItem, HIDDEN_BY_DEFAULT};
 use crate::core::theme::{CustomColor, InterfaceTheme};
 use serde::{Deserialize, Serialize};
@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// A config file exists but could not be read, so the settings in memory are not the user's.
 static CONFIG_UNREAD: AtomicBool = AtomicBool::new(false);
@@ -860,16 +860,44 @@ fn keep_known<T: serde::de::DeserializeOwned>(saved: Option<&serde_json::Value>,
 
 /// Writes a file so that at any time either the old or the new content is there.
 pub fn replace_file(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    replace_file_with(path, content, true)
+}
+
+/// Like `replace_file`. `durable`: also survives a power cut. Without, it is faster and just right
+/// for what can be made again.
+pub fn replace_file_with(path: &Path, content: &[u8], durable: bool) -> std::io::Result<()> {
+    // Several threads may be writing the same file.
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let id = format!("{}-{}", std::process::id(), COUNTER.fetch_add(1, Ordering::Relaxed));
     let file_name = path.file_name().unwrap_or_default().to_string_lossy();
-    let tmp_path = path.with_file_name(format!("{file_name}.{}.tmp", std::process::id()));
+    let tmp_path = path.with_file_name(format!("{file_name}.{id}.tmp"));
     // Flush before the rename, or a power cut can leave an empty file behind.
-    let written = fs::File::create(&tmp_path)
-        .and_then(|mut f| f.write_all(content).and_then(|()| f.sync_all()));
+    let written = fs::File::create(&tmp_path).and_then(|mut f| {
+        f.write_all(content)?;
+        if durable { f.sync_all() } else { Ok(()) }
+    });
     if let Err(err) = written.and_then(|()| fs::rename(&tmp_path, path)) {
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
     }
     Ok(())
+}
+
+/// Keeps other windows from changing `file` between reading and writing it.
+pub fn lock_file(file: &Path) -> std::io::Result<fs::File> {
+    if let Some(dir) = file.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let mut options = fs::OpenOptions::new();
+    let lock = options.create(true).truncate(false).write(true).open(file.with_extension("lock"))?;
+    for _ in 0..50 {
+        match lock.try_lock() {
+            Err(fs::TryLockError::WouldBlock) => std::thread::sleep(std::time::Duration::from_millis(20)),
+            // Some network folders can't lock files. That's no reason not to save.
+            Ok(()) | Err(fs::TryLockError::Error(_)) => return Ok(lock),
+        }
+    }
+    Err(std::io::ErrorKind::WouldBlock.into())
 }
 
 pub fn default_keybinds() -> BTreeMap<Action, KeyChord> {
@@ -1216,12 +1244,7 @@ impl AppConfig {
         Ok(cfg)
     }
 
-    /// Reads the config, or `None` if it can't be read or parsed right now.
-    pub fn try_load(path: &Path) -> Option<Self> {
-        Self::parse_resilient(&fs::read_to_string(path).ok()?).ok()
-    }
-
-    pub fn load_or_default(path: &Path) -> Self {
+    fn read(path: &Path) -> std::io::Result<String> {
         let mut read = fs::read_to_string(path);
         for _ in 0..5 {
             // Another instance or a backup program may be busy with it for a moment.
@@ -1231,7 +1254,50 @@ impl AppConfig {
             std::thread::sleep(std::time::Duration::from_millis(20));
             read = fs::read_to_string(path);
         }
-        let raw = match read {
+        read
+    }
+
+    /// Changes the settings on disk. Other windows change them too, so `change` gets what is there
+    /// now; it is `None` if there is nothing yet.
+    pub fn update(path: &Path, change: impl FnOnce(Option<Self>) -> Self) -> std::io::Result<()> {
+        // Better without a lock than not at all.
+        let _lock = lock_file(path);
+        let latest = match Self::read(path) {
+            Ok(raw) => Self::parse_resilient(&raw).ok(),
+            Err(_) => None,
+        };
+        if latest.is_none() && path.exists() {
+            // Damaged or locked. `save_to_path` keeps a copy.
+            CONFIG_UNREAD.store(true, Ordering::Relaxed);
+        }
+        change(latest).save_to_path(path)
+    }
+
+    /// `latest` with everything that is different here than in `before`.
+    pub fn merged_into(&self, latest: &Self, before: &Self) -> Self {
+        let fields = |config: &Self| match serde_json::to_value(config) {
+            Ok(serde_json::Value::Object(fields)) => fields,
+            _ => Default::default(),
+        };
+        let (mut merged, before_fields) = (fields(latest), fields(before));
+        for (name, value) in fields(self) {
+            if before_fields.get(&name) != Some(&value) {
+                merged.insert(name, value);
+            }
+        }
+        let Ok(mut merged) = serde_json::from_value::<Self>(merged.into()) else { return self.clone() };
+        merged.library_folders =
+            merge_changes(latest.library_folders.clone(), &self.library_folders, &before.library_folders);
+        merged.library_hidden_folders = merge_changes(
+            latest.library_hidden_folders.clone(),
+            &self.library_hidden_folders,
+            &before.library_hidden_folders,
+        );
+        merged
+    }
+
+    pub fn load_or_default(path: &Path) -> Self {
+        let raw = match Self::read(path) {
             Ok(raw) => raw,
             Err(e) => {
                 // The settings exist but can't be read. Saving later must not replace them with
@@ -1290,6 +1356,38 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_do_not_undo_each_others_settings() {
+        let dir = std::env::temp_dir().join(format!("imgview_config_windows_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("config.json");
+        let before = AppConfig { library_folders: vec!["a".into()], ..Default::default() };
+        let (mut one, mut two) = (before.clone(), before.clone());
+        let save = |ours: &AppConfig| {
+            AppConfig::update(&path, |latest| match latest {
+                Some(latest) => ours.merged_into(&latest, &before),
+                None => ours.clone(),
+            })
+        };
+        one.slideshow_interval_ms += 1000;
+        one.library_folders.push("b".into());
+        two.rename_pattern = "{YYYY}".into();
+        two.library_folders = vec!["c".into()];
+        save(&one).unwrap();
+        save(&two).unwrap();
+        let saved = AppConfig::load_or_default(&path);
+        assert_eq!(saved.slideshow_interval_ms, one.slideshow_interval_ms);
+        assert_eq!(saved.rename_pattern, "{YYYY}");
+        assert_eq!(saved.library_folders, [PathBuf::from("b"), "c".into()]);
+
+        // Damaged settings are replaced, but not without a copy.
+        fs::write(&path, "{ damaged").unwrap();
+        save(&two).unwrap();
+        assert_eq!(fs::read_to_string(path.with_extension("json.unread.bak")).unwrap(), "{ damaged");
+        assert_eq!(AppConfig::load_or_default(&path).library_folders, two.library_folders);
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn sort_shortcut_saved_under_its_old_name_is_kept() {

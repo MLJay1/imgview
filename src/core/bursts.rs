@@ -207,6 +207,12 @@ impl Stacks {
 
     /// If a shown photo is gone, the next one of its burst takes its place in `items`.
     pub(crate) fn drop_removed(&mut self, items: &mut [PathBuf], is_removed: impl Fn(&PathBuf) -> bool) {
+        self.bursts.retain(|p, _| !is_removed(p));
+        self.opened.retain(|p| !is_removed(p));
+        self.places.retain(|p, _| !is_removed(p));
+        let gone: HashSet<PathBuf> = self.closed.keys().filter(|p| is_removed(p)).cloned().collect();
+        let mut slots: HashMap<PathBuf, &mut PathBuf> =
+            items.iter_mut().filter(|p| gone.contains(*p)).map(|p| (p.clone(), p)).collect();
         for (shown, mut others) in std::mem::take(&mut self.closed) {
             others.retain(|p| !is_removed(p));
             if !is_removed(&shown) {
@@ -214,7 +220,7 @@ impl Stacks {
                     self.closed.insert(shown, others);
                 }
             } else if !others.is_empty()
-                && let Some(slot) = items.iter_mut().find(|p| **p == shown)
+                && let Some(slot) = slots.remove(&shown)
             {
                 let next = others.remove(0);
                 slot.clone_from(&next);
@@ -358,10 +364,9 @@ impl AppCore {
         self.resort_shown();
         // What was chosen in the stack is now the photo that stands for it.
         let stacks = &self.folder_index.stacks;
-        let shown = |p: &PathBuf| {
-            let front = stacks.closed.iter().find(|(_, others)| others.contains(p));
-            front.map_or_else(|| p.clone(), |(front, _)| front.clone())
-        };
+        let fronts: HashMap<&PathBuf, &PathBuf> =
+            stacks.closed.iter().flat_map(|(front, others)| others.iter().map(move |p| (p, front))).collect();
+        let shown = |p: &PathBuf| fronts.get(p).map_or_else(|| p.clone(), |front| (*front).clone());
         if let Some(ov) = self.overview.as_mut() {
             ov.ui.rename(shown);
         }

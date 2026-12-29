@@ -547,7 +547,6 @@ impl AppCore {
     fn change_library(&mut self, folders: LibraryFolders) {
         self.config.set_library(folders);
         self.save_config();
-        self.saved_library = self.config.library();
         self.folder_undo = None;
         self.sync_library_folders();
     }
@@ -1076,6 +1075,7 @@ impl AppCore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::album_popup::FileOpStart;
     use crate::core::config::{AppConfig, GridViews};
     use crate::core::metadata::{ImageRatingMeta, RecentSelfWrite};
     use crate::core::overview::OverviewState;
@@ -1610,8 +1610,18 @@ mod tests {
         w.click("All photos");
         w.settle();
         assert_eq!(w.shown().len(), 2);
-        let delete = op(&w.core);
+        let mut delete = op(&w.core);
+        assert!(w.core.asks_before_delete(&delete), "there are several");
+        w.core.close_popups();
+        delete.paths.truncate(1);
         assert!(!w.core.asks_before_delete(&delete));
+
+        // It may have to wait for ratings to be saved, but the user is not asked again.
+        w.core.delete_confirmed = true;
+        let start = w.core.begin_file_op(delete.clone(), false, true);
+        assert!(matches!(start, FileOpStart::Waits(_)) && !w.core.delete_confirmed);
+        let waiting = *w.core.pending_file_op.take().unwrap();
+        assert_eq!(w.core.resume_file_op(waiting, false, false), FileOpStart::Run(delete));
     }
 
     #[test]
@@ -1733,10 +1743,10 @@ mod tests {
         let mut w = Window::new("import");
         w.settle();
         let two = w.dir.join("two");
-        w.core.replace_config(AppConfig::default());
+        let _ = w.core.replace_config(AppConfig::default());
         assert_eq!(w.core.config.library_folders, [w.dir.join("one")]);
         w.click("one");
-        w.core.replace_config(AppConfig { library_folders: vec![two], ..Default::default() });
+        let _ = w.core.replace_config(AppConfig { library_folders: vec![two], ..Default::default() });
         assert_eq!(w.core.library.as_ref().unwrap().selection, Selection::default());
         w.settle();
         assert_eq!(w.shown(), ["two/a.jpg"]);

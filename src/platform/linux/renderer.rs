@@ -22,6 +22,7 @@ use glyphon::{
     Attrs, Buffer, Cache, Color as GlyphonColor, Family, FontSystem, Metrics, Resolution, Shaping,
     SwashCache, TextArea, TextAtlas, TextBounds, TextRenderer, Viewport, Weight,
 };
+use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -421,6 +422,8 @@ struct CachedThumbEntry {
     width: u32,
     height: u32,
     has_alpha: bool,
+    /// Frame that last showed it.
+    last_used: Cell<u64>,
 }
 
 /// Sharper thumbnail for the folder overview, kept apart from the strip's so that opening the
@@ -563,9 +566,8 @@ pub struct WgpuRenderer {
     _glyphon_cache: Cache,
     viewport: Viewport,
     atlas: TextAtlas,
-    text_renderer: TextRenderer,
-    /// For the texts below a layer that covers them. Created when first needed.
-    lower_text_renderer: Option<TextRenderer>,
+    /// One per layer of the interface; more are added when needed.
+    text_renderers: Vec<TextRenderer>,
     themes: ThemeCache,
     theme: Theme,
 
@@ -577,7 +579,7 @@ pub struct WgpuRenderer {
     vram_lru: VecDeque<CacheKey>,
     vram_bytes: usize,
     thumb_cache: HashMap<PathBuf, CachedThumbEntry>,
-    thumb_lru: VecDeque<PathBuf>,
+    frame_count: u64,
     overview_thumbs: HashMap<PathBuf, OverviewThumb>,
     /// The images on the light table.
     compared_images: HashMap<PathBuf, ComparedImage>,
@@ -1019,12 +1021,12 @@ impl WgpuRenderer {
         let glyphon_cache = Cache::new(&device);
         let viewport = Viewport::new(&device, &glyphon_cache);
         let mut atlas = TextAtlas::new(&device, &queue, &glyphon_cache, swapchain_format);
-        let text_renderer = TextRenderer::new(
+        let text_renderers = vec![TextRenderer::new(
             &mut atlas,
             &device,
             wgpu::MultisampleState::default(),
             None,
-        );
+        )];
 
         Ok(Self {
             instance,
@@ -1052,8 +1054,7 @@ impl WgpuRenderer {
             _glyphon_cache: glyphon_cache,
             viewport,
             atlas,
-            text_renderer,
-            lower_text_renderer: None,
+            text_renderers,
             themes: ThemeCache::default(),
             theme: Theme::new(&AppConfig::default()),
             current_key: None,
@@ -1062,7 +1063,7 @@ impl WgpuRenderer {
             vram_lru: VecDeque::new(),
             vram_bytes: 0,
             thumb_cache: HashMap::new(),
-            thumb_lru: VecDeque::new(),
+            frame_count: 0,
             overview_thumbs: HashMap::new(),
             compared_images: HashMap::new(),
             overview_thumb_order: VecDeque::new(),
@@ -1178,7 +1179,6 @@ impl WgpuRenderer {
 
     pub fn clear_thumbnails(&mut self) {
         self.thumb_cache.clear();
-        self.thumb_lru.clear();
     }
 
     pub fn clear_image(&mut self) {
@@ -1208,8 +1208,8 @@ impl WgpuRenderer {
             self.vram_bytes = 0;
         }
         self.thumb_cache.clear();
-        self.thumb_lru.clear();
         self.clear_overview_thumbnails();
+        self.compared_images.clear();
     }
 
     pub fn upload_ephemeral_frame(&mut self, width: u32, height: u32, bgra: &[u8]) -> (u32, u32) {
@@ -1279,9 +1279,7 @@ impl WgpuRenderer {
         if self.current_key.as_ref().is_some_and(|k| k.path == path) {
             self.current_key = None;
         }
-        if self.thumb_cache.remove(path).is_some() {
-            self.thumb_lru.retain(|p| p != path);
-        }
+        self.thumb_cache.remove(path);
         if let Some(old) = self.overview_thumbs.remove(path) {
             self.overview_thumb_bytes -= old.bytes;
             self.overview_thumb_order.retain(|p| p != path);
@@ -1386,8 +1384,7 @@ impl WgpuRenderer {
         self.current_key = None;
         self.current_image_bg = Some(bg);
         self.current_texture = Some((tex, view, w, h, false));
-        self.thumb_lru.retain(|p| p != path);
-        self.thumb_lru.push_back(path.to_path_buf());
+        entry.last_used.set(self.frame_count);
         Some((w, h, has_alpha))
     }
 
@@ -1432,6 +1429,7 @@ impl WgpuRenderer {
             width: thumb.width,
             height: thumb.height,
             has_alpha: thumb.has_alpha,
+            last_used: Cell::new(self.frame_count),
         }
     }
 
@@ -1440,18 +1438,14 @@ impl WgpuRenderer {
             return;
         }
         let entry = self.make_thumb_entry(thumb);
-        while self.thumb_cache.len() >= MAX_VRAM_THUMBNAILS {
-            let Some(oldest) = self.thumb_lru.pop_front() else {
-                break;
-            };
+        if self.thumb_cache.len() >= MAX_VRAM_THUMBNAILS
+            && !self.thumb_cache.contains_key(&thumb.path)
+            && let Some(oldest) =
+                self.thumb_cache.iter().min_by_key(|(_, e)| e.last_used.get()).map(|(p, _)| p.clone())
+        {
             self.thumb_cache.remove(&oldest);
         }
-
-        if self.thumb_cache.contains_key(&thumb.path) {
-            self.thumb_lru.retain(|p| p != &thumb.path);
-        }
         self.thumb_cache.insert(thumb.path.clone(), entry);
-        self.thumb_lru.push_back(thumb.path.clone());
     }
 
     /// Whether an overview thumbnail of at least this decode size is loaded.
@@ -1651,6 +1645,7 @@ impl WgpuRenderer {
     }
 
     pub fn render(&mut self, p: &RenderFrameParams<'_>) -> RenderOutcome {
+        self.frame_count += 1;
         self.theme = self.themes.update(p.config).0;
         self.sync_compared_images(p.compared.unwrap_or_default());
         let win_size = self.window.inner_size();
@@ -2069,9 +2064,20 @@ impl WgpuRenderer {
         // Everything pushed into `rects` from here onward draws ABOVE thumbnails!
         let pre_thumb_rect_count = rects.len();
         rects.extend(overlay_rects);
-        // Texts are drawn after rectangles, so what covers other texts needs a layer of its own.
-        // This is where it starts, in `rects` and `texts`.
-        let mut upper_layer = p.overview.as_ref().map(|_| (rects.len(), texts.len()));
+        // The texts of a layer are drawn after its rectangles, so what covers other texts needs a
+        // layer of its own. This is where each starts, in `rects` and `texts`.
+        let mut layers = vec![(pre_thumb_rect_count, 0)];
+        // What is pushed from here on covers everything so far, texts included.
+        macro_rules! new_layer {
+            () => {
+                if layers.last().is_some_and(|&(_, first)| texts.len() > first) {
+                    layers.push((rects.len(), texts.len()));
+                }
+            };
+        }
+        if p.overview.is_some() {
+            new_layer!();
+        }
 
         // Content of a single-line text field: text or placeholder, selection and caret. A macro,
         // because measuring borrows the font system.
@@ -2346,9 +2352,7 @@ impl WgpuRenderer {
 
         for panel in p.panels {
             let clip = panel.card;
-            if clip == full_clip && !texts.is_empty() {
-                upper_layer = Some((rects.len(), texts.len()));
-            }
+            new_layer!();
             for shape in &panel.shapes {
                 match shape {
                     Shape::Box { rect, radius, fill, stroke } => {
@@ -2397,6 +2401,7 @@ impl WgpuRenderer {
 
         // In-canvas Popup Menu (right-click & hamburger)
         if let Some(menu) = p.popup_menu {
+            new_layer!();
             push_rect(&mut rects, menu.rect, full_clip, col_modal_card, col_border, 7.0, 1.0);
             let menu_clip = DipRect::new(
                 menu.rect.left,
@@ -2528,6 +2533,7 @@ impl WgpuRenderer {
                 (tip.anchor_y_dip - th - 6.0).max(6.0)
             };
             let tr = DipRect::new(tx, ty, tw, th);
+            new_layer!();
             push_rect(&mut rects, tr, full_clip, col_toast_bg, col_border, 5.0, 1.0);
             texts.push(TextSpec {
                 text: tip.text.clone(),
@@ -2544,6 +2550,7 @@ impl WgpuRenderer {
         // Prepare thumbnail uniforms before render pass
         for (path, u) in &thumb_draws {
             if let Some(entry) = self.thumb_entry(path, p.overview.is_some()) {
+                entry.last_used.set(self.frame_count);
                 self.queue
                     .write_buffer(&entry.uniform_buf, 0, bytemuck::bytes_of(u));
             }
@@ -2629,36 +2636,26 @@ impl WgpuRenderer {
             })
             .collect();
 
-        if let Some((_, first)) = upper_layer {
-            let lower_areas: Vec<TextArea<'_>> = areas.drain(..first).collect();
-            let renderer = self.lower_text_renderer.get_or_insert_with(|| {
-                TextRenderer::new(
-                    &mut self.atlas,
-                    &self.device,
-                    wgpu::MultisampleState::default(),
-                    None,
-                )
-            });
+        while self.text_renderers.len() < layers.len() {
+            self.text_renderers.push(TextRenderer::new(
+                &mut self.atlas,
+                &self.device,
+                wgpu::MultisampleState::default(),
+                None,
+            ));
+        }
+        // From the top layer down, so that each takes the texts from its start to the end.
+        for (&(_, first), renderer) in layers.iter().zip(&mut self.text_renderers).rev() {
             let _ = renderer.prepare(
                 &self.device,
                 &self.queue,
                 &mut self.font_system,
                 &mut self.atlas,
                 &self.viewport,
-                lower_areas,
+                areas.drain(first..),
                 &mut self.swash_cache,
             );
         }
-
-        let _ = self.text_renderer.prepare(
-            &self.device,
-            &self.queue,
-            &mut self.font_system,
-            &mut self.atlas,
-            &self.viewport,
-            areas,
-            &mut self.swash_cache,
-        );
 
         let srgb_to_lin = |c: f32| -> f64 {
             let c = f64::from(c);
@@ -2747,28 +2744,18 @@ impl WgpuRenderer {
                 }
             }
 
-            let lower_texts = self.lower_text_renderer.as_ref().zip(upper_layer);
-            let layers = match lower_texts {
-                Some((_, (split, _))) => [pre_thumb_rect_count..split, split..rects.len()],
-                None => [pre_thumb_rect_count..rects.len(), 0..0],
-            };
-            for (i, layer) in layers.into_iter().enumerate() {
+            for (i, (&(start, _), texts)) in layers.iter().zip(&self.text_renderers).enumerate() {
+                let end = layers.get(i + 1).map_or(rects.len(), |&(next, _)| next);
                 if let Some(ref rb) = self.ui_rect_buf
-                    && !layer.is_empty()
+                    && start < end
                 {
                     pass.set_pipeline(&self.ui_rect_pipeline);
                     pass.set_bind_group(0, &self.ui_globals_bg, &[]);
                     pass.set_vertex_buffer(0, rb.slice(..rect_bytes));
-                    pass.draw(0..6, (layer.start as u32)..(layer.end as u32));
+                    pass.draw(0..6, (start as u32)..(end as u32));
                 }
-                if i == 0
-                    && let Some((renderer, _)) = lower_texts
-                {
-                    let _ = renderer.render(&self.atlas, &self.viewport, &mut pass);
-                }
+                let _ = texts.render(&self.atlas, &self.viewport, &mut pass);
             }
-
-            let _ = self.text_renderer.render(&self.atlas, &self.viewport, &mut pass);
         }
 
         self.queue.submit(Some(encoder.finish()));

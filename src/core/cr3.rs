@@ -974,30 +974,34 @@ pub fn extract_tiff_raw_preview_jpeg(path: &Path) -> Option<TiffRawPreview> {
 pub fn next_jpeg_segment(file: &mut File) -> Option<(u8, u64, usize)> {
     let mut byte = [0u8; 1];
     let mut len_buf = [0u8; 2];
-    loop {
-        if file.read_exact(&mut byte).is_err() || byte[0] != 0xFF {
+    // Fill bytes and markers without content are rare; reading them one by one is slow.
+    let mut bytes_left = 256;
+    let mut next_byte = || {
+        bytes_left -= 1;
+        (bytes_left > 0 && file.read_exact(&mut byte).is_ok()).then_some(byte[0])
+    };
+    let marker = loop {
+        if next_byte()? != 0xFF {
             return None;
         }
-        while byte[0] == 0xFF {
-            if file.read_exact(&mut byte).is_err() {
-                return None;
-            }
+        let mut marker = 0xFF;
+        while marker == 0xFF {
+            marker = next_byte()?;
         }
-        let marker = byte[0];
         if marker == 0xDA || marker == 0xD9 {
             return None;
         }
-        if (0xD0..=0xD8).contains(&marker) || marker == 0x01 {
-            continue;
+        if !(0xD0..=0xD8).contains(&marker) && marker != 0x01 {
+            break marker;
         }
-        file.read_exact(&mut len_buf).ok()?;
-        let seg_len = u16::from_be_bytes(len_buf) as usize;
-        if seg_len < 2 {
-            return None;
-        }
-        let payload_pos = file.stream_position().ok()?;
-        return Some((marker, payload_pos, seg_len - 2));
+    };
+    file.read_exact(&mut len_buf).ok()?;
+    let seg_len = u16::from_be_bytes(len_buf) as usize;
+    if seg_len < 2 {
+        return None;
     }
+    let payload_pos = file.stream_position().ok()?;
+    Some((marker, payload_pos, seg_len - 2))
 }
 
 /// Extracted CIPA DC-007 Multi-Picture Format (`APP2 "MPF\0"`) embedded HD preview JPEG

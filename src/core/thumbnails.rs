@@ -151,7 +151,9 @@ fn read_jpeg_app1_exif(path: &Path) -> Option<Vec<u8>> {
     if soi != [0xFF, 0xD8] {
         return None;
     }
-    while let Some((marker, payload_pos, payload_len)) = next_jpeg_segment(&mut file) {
+    // Exif comes right at the start; a broken file may have any number of segments.
+    for _ in 0..64 {
+        let (marker, payload_pos, payload_len) = next_jpeg_segment(&mut file)?;
         if marker == 0xE1 && payload_len >= 6 && payload_len <= 1024 * 1024 {
             let mut payload = vec![0u8; payload_len];
             file.read_exact(&mut payload).ok()?;
