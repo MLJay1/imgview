@@ -26,6 +26,7 @@ use crate::core::metadata::{
     cached_or_read_rating, record_self_write, supports_embedded_metadata, ImageRatingMeta,
     MetaEdit, MetadataEvent, MetadataWorker, RecentSelfWrite, UndoStep, WriteOutcome,
 };
+use crate::core::folder_ops::FolderTask;
 use crate::core::overview::{
     status_text, FileOp, FileOpKind, OverviewBar, OverviewFrame, OverviewGrid, OverviewHit, OverviewState, RatingEdit,
     MAX_BLOCKING_RATING_READS, OVERVIEW_BAR_HEIGHT_DIP, OVERVIEW_CARD_WIDTHS,
@@ -1741,7 +1742,7 @@ impl AppCore {
 
     /// Call when `op` begins to run.
     pub fn file_op_started(&mut self, op: &FileOp) {
-        self.renaming = matches!(op.kind, FileOpKind::Rename(_));
+        self.renaming = matches!(op.kind, FileOpKind::Rename(_) | FileOpKind::Folder(FolderTask::Move { .. }));
         if let FileOpKind::Export(job) = &op.kind {
             self.running_export = Some(Arc::clone(job));
         }

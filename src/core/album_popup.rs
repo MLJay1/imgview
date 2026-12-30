@@ -4,6 +4,8 @@
 use crate::core::albums::{path_key, Entry, SearchFor};
 use crate::core::app::AppCore;
 use crate::core::catalog::Selection;
+use crate::core::fit::{fit, text_width, LongNames};
+use crate::core::folder_ops::{named_folder, FolderTask};
 use crate::core::library::{LibraryCommand, SidebarOutcome};
 use crate::core::overview::{plural, FileOp, FileOpKind};
 use crate::core::paint::{Ink, Panel, Shape, TextStyle};
@@ -12,7 +14,7 @@ use crate::core::tag_edit::TagPlan;
 use crate::core::tag_picker::{check_row, match_rank, RowState};
 use crate::core::ui::{truncate_middle, DipRect, SearchBarState, TextKey, TOOLBAR_HEIGHT_DIP};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 const CARD_W: f32 = 340.0;
 const ROW_H: f32 = 26.0;
@@ -38,6 +40,9 @@ enum Kind {
     NewAlbum,
     SaveSearch(SearchFor),
     Rename(Entry),
+    /// A new folder in this one.
+    NewFolder(PathBuf),
+    RenameFolder(PathBuf),
     /// New name for one tag, or one name for several.
     TagName(Vec<String>),
     Ask { question: String, notes: Vec<String>, answers: Vec<(String, Answer)> },
@@ -49,6 +54,7 @@ enum Answer {
     Delete(Entry),
     TakeOut { album: String, images: Vec<PathBuf> },
     Recycle(FileOp),
+    RecycleFolder(PathBuf),
     ChangeTags(TagPlan),
     SaveTurns,
     DropTurns,
@@ -73,7 +79,12 @@ impl AlbumPopup {
         match &self.kind {
             Kind::Pick(_) => self.rows.len(),
             Kind::Ask { answers, .. } => answers.len(),
-            Kind::NewAlbum | Kind::SaveSearch(_) | Kind::Rename(_) | Kind::TagName(_) => 0,
+            Kind::NewAlbum
+            | Kind::SaveSearch(_)
+            | Kind::Rename(_)
+            | Kind::NewFolder(_)
+            | Kind::RenameFolder(_)
+            | Kind::TagName(_) => 0,
         }
     }
 
@@ -101,6 +112,15 @@ impl AlbumPopup {
         let max = self.row_count().saturating_sub(VISIBLE_ROWS);
         self.first_visible = self.first_visible.saturating_add_signed(rows).min(max);
     }
+}
+
+/// A title that is shortened in the name of the folder only.
+fn title_with_folder(before: &str, folder: &Path, after: &str) -> String {
+    let name = folder.file_name().unwrap_or(folder.as_os_str()).to_string_lossy();
+    let around = format!("{before}\u{201c}\u{201d}{after}");
+    let room = CARD_W - 28.0 - text_width(&around, TextStyle::Title);
+    let name = fit(&name, TextStyle::Title, room, LongNames::Middle);
+    format!("{before}\u{201c}{name}\u{201d}{after}")
 }
 
 struct Layout {
@@ -230,6 +250,10 @@ impl AppCore {
                 PopupOutcome::Redraw
             });
         }
+        if let Kind::NewFolder(folder) | Kind::RenameFolder(folder) = &popup.kind {
+            let (folder, is_new) = (folder.clone(), matches!(popup.kind, Kind::NewFolder(_)));
+            return self.folder_name_typed(folder, &name, is_new);
+        }
         let result = match &popup.kind {
             Kind::Pick(images) => {
                 let Some(row) = popup.rows.get(popup.highlighted) else {
@@ -258,7 +282,7 @@ impl AppCore {
                 renamed.map(|_| None)
             }
             // Handled above.
-            Kind::TagName(_) => return PopupOutcome::Redraw,
+            Kind::TagName(_) | Kind::NewFolder(_) | Kind::RenameFolder(_) => return PopupOutcome::Redraw,
             Kind::Ask { answers, .. } => {
                 let Some((_, answer)) = answers.get(popup.highlighted).cloned() else {
                     return PopupOutcome::Redraw;
@@ -302,6 +326,9 @@ impl AppCore {
             Answer::Recycle(op) => {
                 self.delete_confirmed = true;
                 return PopupOutcome::FileOp(op);
+            }
+            Answer::RecycleFolder(folder) => {
+                return PopupOutcome::FileOp(FolderTask::Recycle(folder).op());
             }
             Answer::TakeOut { album, images } => {
                 self.albums.remove(&album, &images).map(|n| taken_out(&album, n))
@@ -375,6 +402,53 @@ impl AppCore {
         let question = format!("Delete {}?", op.describe_files());
         self.ask(question, Vec::new(), answers);
         true
+    }
+
+    /// The name of a new folder in `folder`, or the new one of `folder` itself.
+    fn folder_name_typed(&mut self, folder: PathBuf, name: &str, is_new: bool) -> PopupOutcome {
+        let parent = if is_new { Some(folder.as_path()) } else { folder.parent() };
+        let Some(parent) = parent else { return PopupOutcome::Redraw };
+        match named_folder(parent, name, (!is_new).then_some(&folder)) {
+            Err(error) => {
+                if let Some(popup) = self.album_popup.as_mut() {
+                    popup.error = Some(error);
+                }
+                PopupOutcome::Redraw
+            }
+            Ok(to) => {
+                self.album_popup = None;
+                if is_new {
+                    PopupOutcome::FileOp(FolderTask::Create(to).op())
+                } else if to == folder {
+                    PopupOutcome::Redraw
+                } else {
+                    PopupOutcome::FileOp(FolderTask::Move { from: folder, to }.op())
+                }
+            }
+        }
+    }
+
+    pub(crate) fn ask_for_new_folder(&mut self, parent: PathBuf) {
+        self.show_album_popup(Kind::NewFolder(parent), "");
+    }
+
+    pub(crate) fn ask_for_folder_name(&mut self, folder: PathBuf) {
+        let name = folder.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        self.show_album_popup(Kind::RenameFolder(folder), &name);
+    }
+
+    pub(crate) fn ask_to_delete_folder(&mut self, folder: PathBuf) {
+        let bin = if cfg!(windows) { "Recycle Bin" } else { "Trash" };
+        let question = title_with_folder("Delete ", &folder, "?");
+        let notes = vec![
+            "Everything in it goes along: subfolders, and also files".to_string(),
+            "that imgview doesn't show.".to_string(),
+        ];
+        let answers = vec![
+            (format!("Move it to the {bin}"), Answer::RecycleFolder(folder)),
+            ("Cancel".to_string(), Answer::Cancel),
+        ];
+        self.ask(question, notes, answers);
     }
 
     fn ask(&mut self, question: String, notes: Vec<String>, answers: Vec<(String, Answer)>) {
@@ -548,17 +622,16 @@ impl AppCore {
     /// Runs an entry of a context menu that has to do with the library or its albums.
     pub fn library_command(&mut self, command: LibraryCommand) -> PopupOutcome {
         match command {
-            LibraryCommand::RemoveFolder => {
-                self.remove_menu_folder().map_or(PopupOutcome::Redraw, PopupOutcome::UndoToast)
-            }
-            LibraryCommand::RestoreFolders => {
-                let folder = self.take_menu_folder();
-                folder.map_or(PopupOutcome::Redraw, |f| PopupOutcome::Toast(self.add_library_folder(f)))
-            }
-            LibraryCommand::LocateFolder => {
-                let Some(folder) = self.locate_menu_folder() else { return PopupOutcome::Redraw };
-                PopupOutcome::AskFolder("Where is this folder now?", folder.parent().map(Into::into))
-            }
+            LibraryCommand::RemoveFolder
+            | LibraryCommand::RestoreFolders
+            | LibraryCommand::LocateFolder
+            | LibraryCommand::RevealFolder
+            | LibraryCommand::CopyFolderPath
+            | LibraryCommand::NewFolder
+            | LibraryCommand::RenameFolder
+            | LibraryCommand::CopyFolder
+            | LibraryCommand::MoveFolder
+            | LibraryCommand::DeleteFolder => self.folder_command(command),
             LibraryCommand::Rename => {
                 if let Some(entry) = self.take_menu_entry() {
                     let name = entry.name().to_string();
@@ -676,6 +749,16 @@ impl AppCore {
                 "Name",
                 "Enter rename  •  Esc close",
             ),
+            Kind::NewFolder(parent) => (
+                title_with_folder("New folder in ", parent, ""),
+                "Name",
+                "Enter create  •  Esc close",
+            ),
+            Kind::RenameFolder(folder) => (
+                title_with_folder("Rename ", folder, ""),
+                "Name",
+                "Enter rename  •  Esc close",
+            ),
             Kind::TagName(tags) => (
                 match tags.as_slice() {
                     [tag] => format!("Rename {}", truncate_middle(tag, 30)),
@@ -727,7 +810,12 @@ impl AppCore {
                     let rect = DipRect::new(r.left + 8.0, r.top, r.width() - 16.0, r.height());
                     p.text(rect, label.clone(), TextStyle::Small, ink);
                 }
-                Kind::NewAlbum | Kind::SaveSearch(_) | Kind::Rename(_) | Kind::TagName(_) => {}
+                Kind::NewAlbum
+                | Kind::SaveSearch(_)
+                | Kind::Rename(_)
+                | Kind::NewFolder(_)
+                | Kind::RenameFolder(_)
+                | Kind::TagName(_) => {}
             }
         }
         if matches!(popup.kind, Kind::Pick(_)) && popup.rows.is_empty() {
@@ -738,7 +826,8 @@ impl AppCore {
             None => p.footer(layout.footer, hint),
             Some(error) => {
                 p.footer(layout.footer, "");
-                p.text(layout.footer, truncate_middle(error, 50), TextStyle::Small, Ink::Red);
+                let error = fit(error, TextStyle::Small, layout.footer.width(), LongNames::Middle);
+                p.text(layout.footer, error, TextStyle::Small, Ink::Red);
             }
         }
         Some(p)

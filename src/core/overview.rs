@@ -2,6 +2,7 @@
 //! operations. Everything here is plain state and geometry shared by both platforms; nothing is
 //! created until the overview is opened.
 
+use crate::core::folder_ops::FolderTask;
 use crate::core::config::Action;
 use crate::core::dates::Section;
 use crate::core::decode::is_raw_extension;
@@ -791,6 +792,8 @@ pub enum FileOpKind {
     Export(Arc<ExportJob>),
     /// Photos of a memory card are copied into the library.
     Import(Arc<ImportJob>),
+    /// Something with a whole folder; `paths` is empty.
+    Folder(FolderTask),
 }
 
 /// A batch file operation on images the user selected.
@@ -809,7 +812,8 @@ impl FileOp {
             FileOpKind::Rename(job) => Some(Box::new(|| job.run())),
             FileOpKind::Export(job) => Some(Box::new(|| job.run())),
             FileOpKind::Import(job) => Some(Box::new(|| job.run())),
-            FileOpKind::Move(_) | FileOpKind::Copy(_) | FileOpKind::Recycle => None,
+            FileOpKind::Folder(task) if !task.is_for_system() => Some(Box::new(|| task.run())),
+            FileOpKind::Move(_) | FileOpKind::Copy(_) | FileOpKind::Recycle | FileOpKind::Folder(_) => None,
         }
     }
 
@@ -855,6 +859,8 @@ impl FileOp {
             FileOpKind::Rename(_) => format!("Renamed {what}"),
             FileOpKind::Export(_) => format!("Exported {what}"),
             FileOpKind::Import(_) => format!("Imported {what}"),
+            // `finish_folder_task` has a message of its own.
+            FileOpKind::Folder(_) => String::new(),
             #[cfg(windows)]
             FileOpKind::Recycle => format!("Moved {what} to Recycle Bin"),
             #[cfg(not(windows))]
@@ -926,7 +932,13 @@ impl FileOp {
                 let goes_along = match (&self.kind, sibling) {
                     (FileOpKind::Copy(_), _) | (_, None) => true,
                     (FileOpKind::Move(_) | FileOpKind::Rename(_), Some(best)) => claim(p) > best,
-                    (FileOpKind::Recycle | FileOpKind::Export(_) | FileOpKind::Import(_), Some(_)) => false,
+                    (
+                        FileOpKind::Recycle
+                        | FileOpKind::Export(_)
+                        | FileOpKind::Import(_)
+                        | FileOpKind::Folder(_),
+                        Some(_),
+                    ) => false,
                 };
                 if goes_along
                     && let Some(shared) = sidecars.remove(&format!("{}.xmp", fold_name(stem)))
@@ -1100,7 +1112,7 @@ fn transfer_picture(files: &[(&Path, &Path)], copy: bool) -> Result<(), String> 
 }
 
 #[cfg(any(not(windows), test))]
-fn copy_onto(src: &Path, target: &Path, verify: bool) -> std::io::Result<()> {
+pub(crate) fn copy_onto(src: &Path, target: &Path, verify: bool) -> std::io::Result<()> {
     use std::fs::{self, FileTimes, OpenOptions};
     let meta = fs::metadata(src)?;
     // Opened first, because a read-only original makes the copy read-only as well.

@@ -708,7 +708,19 @@ impl AppCore {
         let gone: HashSet<PathBuf> =
             map.keys().filter(|from| matches!(from.try_exists(), Ok(false))).cloned().collect();
         self.last_rename = (!job.is_undo).then_some((self.last_edit_id, done));
+        let touched = self.files_have_new_names(&map);
+        let moved: Vec<(PathBuf, PathBuf)> = map.into_iter().collect();
+        if let Some(error) = self.albums_follow(&moved) {
+            message = error;
+        }
+        self.library_files_moved(&gone);
+        (touched, Some(message))
+    }
 
+    /// Carries over what we know about images to their new places, but not what is stored: that is
+    /// up to `albums_follow` and `follow_folders`. Returns the files whose pixels must be loaded
+    /// again.
+    pub(crate) fn files_have_new_names(&mut self, map: &HashMap<PathBuf, PathBuf>) -> Vec<PathBuf> {
         let renamed = |p: &PathBuf| map.get(p).unwrap_or(p).clone();
         fn rekey<V>(old: &mut HashMap<PathBuf, V>, renamed: impl Fn(&PathBuf) -> PathBuf) {
             *old = std::mem::take(old).into_iter().map(|(p, v)| (renamed(&p), v)).collect();
@@ -719,7 +731,7 @@ impl AppCore {
         self.unreadable_ratings = self.unreadable_ratings.iter().map(renamed).collect();
         self.raw_demosaic_toggled = self.raw_demosaic_toggled.iter().map(renamed).collect();
         let index = &mut self.folder_index;
-        for (old, new) in &map {
+        for (old, new) in map {
             if let Some(day) = index.days.remove(&short_hash(old)) {
                 index.days.insert(short_hash(new), day);
             }
@@ -741,18 +753,13 @@ impl AppCore {
             // Thumbnails decoded meanwhile still have the old names.
             ov.thumbs.drain_ready();
         }
-        let moved: Vec<(PathBuf, PathBuf)> = map.iter().map(|(a, b)| (a.clone(), b.clone())).collect();
-        if let Some(error) = self.albums_follow(&moved) {
-            message = error;
-        }
-        self.library_files_moved(&gone);
         let touched: HashSet<PathBuf> =
             map.iter().flat_map(|(from, to)| [from.clone(), to.clone()]).collect();
         for path in &touched {
             self.ram_cache.remove_path(path);
         }
         self.recent_histograms.retain(|(k, _)| !touched.contains(&k.path));
-        (touched.into_iter().collect(), Some(message))
+        touched.into_iter().collect()
     }
 }
 

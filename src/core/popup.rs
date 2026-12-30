@@ -26,6 +26,10 @@ pub enum PopupOutcome {
     /// `AppCore::folder_chosen`.
     AskFolder(&'static str, Option<PathBuf>),
     Toast(String),
+    /// Show this folder in the file manager.
+    Reveal(PathBuf),
+    /// Put this path on the clipboard.
+    CopyPath(PathBuf),
     /// Shown with a button for `AppCore::undo_from_toast`.
     UndoToast(String),
     /// Run `AppCore::change_tags` and show what it returns.

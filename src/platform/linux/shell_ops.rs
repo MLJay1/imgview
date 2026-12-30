@@ -1,4 +1,5 @@
 use crate::core::canvas::{bake_transform_and_unpremultiply, ViewTransform};
+use crate::core::folder_ops::{copy_folder, FolderTask};
 use crate::core::overview::{transfer_files, FileOp, FileOpKind, Moves};
 use crate::platform::linux::reveal::percent_encode_file_uri;
 use arboard::{Clipboard, ImageData};
@@ -24,7 +25,11 @@ where
         let result = match &op.kind {
             FileOpKind::Move(dest) => summarize(transfer_files(&files, dest, false, &mut moved)),
             FileOpKind::Copy(dest) => summarize(transfer_files(&files, dest, true, &mut moved)),
-            FileOpKind::Rename(_) | FileOpKind::Export(_) | FileOpKind::Import(_) => Ok(()),
+            FileOpKind::Folder(FolderTask::Copy { from, to }) => copy_folder(from, to),
+            FileOpKind::Folder(FolderTask::Recycle(folder)) => {
+                trash::delete(folder).map_err(|e| format!("Trash operation failed: {e}"))
+            }
+            FileOpKind::Rename(_) | FileOpKind::Export(_) | FileOpKind::Import(_) | FileOpKind::Folder(_) => Ok(()),
             FileOpKind::Recycle => {
                 // One missing file would make the whole batch fail.
                 files.retain(|f| f.symlink_metadata().is_ok());

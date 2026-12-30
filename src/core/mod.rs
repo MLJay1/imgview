@@ -16,6 +16,7 @@ pub mod duplicates;
 pub mod export;
 pub mod fit;
 pub mod folder;
+pub mod folder_ops;
 pub mod histogram;
 pub mod library;
 pub mod library_folders;

@@ -631,7 +631,7 @@ impl Page<'_> {
                         "Library: ✕ to remove folders",
                         when.map(|(l, v)| (l, shown == v, Hit::SetRemoveButton(v))).to_vec(),
                     );
-                    self.note("A right-click on a folder removes it as well. Files are never touched.");
+                    self.note("This is also in the right-click menu of a folder. The files stay where they are.");
                     self.switch(
                         c,
                         Switch::ClickDeselects,

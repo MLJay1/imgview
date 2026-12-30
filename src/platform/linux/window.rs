@@ -975,7 +975,8 @@ impl LinuxState {
             }
             PopupOutcome::AskFolder(title, start) => {
                 if let Some(folder) = pick_folder_dialog(title, start.as_deref()) {
-                    self.core.folder_chosen(folder);
+                    let outcome = self.core.folder_chosen(folder);
+                    self.apply_popup_outcome(outcome);
                 }
                 self.request_redraw();
             }
@@ -989,6 +990,11 @@ impl LinuxState {
                 self.update_title(true);
             }
             PopupOutcome::Toast(message) => self.show_toast(message),
+            PopupOutcome::Reveal(path) => self.reveal(path),
+            PopupOutcome::CopyPath(path) => {
+                let ok = self.clipboard.copy_paths(std::slice::from_ref(&path));
+                self.show_toast(if ok { "Path copied" } else { "Clipboard copy failed" });
+            }
             PopupOutcome::UndoToast(message) => self.set_toast(ToastState::with_undo(message)),
             PopupOutcome::ChangeTags => {
                 let busy = self.file_op_thread.is_some();
@@ -2712,8 +2718,22 @@ impl LinuxState {
             self.request_redraw();
             return;
         }
+        if let FileOpKind::Folder(task) = &op.kind {
+            let done = self.core.finish_folder_task(task, result.is_ok());
+            match (result, done.message) {
+                (Err(e), _) => self.show_warning(e),
+                (Ok(()), Some(message)) => self.show_toast(message),
+                (Ok(()), None) => {}
+            }
+            if done.moved.is_empty() {
+                self.show_without(&done.removed);
+            } else {
+                self.show_under_new_names(&done.moved);
+            }
+            return;
+        }
         let removed = match op.kind {
-            FileOpKind::Rename(_) | FileOpKind::Export(_) | FileOpKind::Import(_) => return,
+            FileOpKind::Rename(_) | FileOpKind::Export(_) | FileOpKind::Import(_) | FileOpKind::Folder(_) => return,
             FileOpKind::Copy(_) => HashSet::new(),
             FileOpKind::Move(_) | FileOpKind::Recycle => op.removed_paths(),
         };
@@ -2727,15 +2747,21 @@ impl LinuxState {
         if let Some(warning) = album_warning {
             self.show_warning(warning);
         }
+        self.show_without(&removed);
+    }
+
+    /// Drops images that are gone.
+    fn show_without(&mut self, removed: &HashSet<PathBuf>) {
         if removed.is_empty() {
+            self.request_redraw();
             return;
         }
-        for path in &removed {
+        for path in removed {
             self.renderer.evict_path(path);
         }
         // It ran in the background, so another folder may be open by now; its list then
         // does not contain these paths and stays as it is.
-        let (current_removed, next) = self.core.apply_file_op_removals(&removed);
+        let (current_removed, next) = self.core.apply_file_op_removals(removed);
         if current_removed {
             self.stop_anim_timer();
             self.cached_histogram = None;
@@ -2755,13 +2781,18 @@ impl LinuxState {
     fn finish_rename(&mut self, job: &RenameJob, error: Option<String>) {
         self.renaming = false;
         let (touched, message) = self.core.finish_rename(job);
-        for path in &touched {
-            self.renderer.evict_path(path);
-        }
         if let Some(e) = error {
             self.show_warning(e);
         } else if let Some(message) = message {
             self.show_toast(message);
+        }
+        self.show_under_new_names(&touched);
+    }
+
+    /// `touched` are the old and the new names.
+    fn show_under_new_names(&mut self, touched: &[PathBuf]) {
+        for path in touched {
+            self.renderer.evict_path(path);
         }
         if let Some(folder) = self.folder_index.folder.clone() {
             self.start_folder_scan(folder);

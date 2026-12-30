@@ -1,5 +1,6 @@
 use crate::core::canvas::{bake_transform_and_unpremultiply, ViewTransform};
 use std::os::windows::ffi::OsStrExt;
+use crate::core::folder_ops::FolderTask;
 use crate::core::overview::{plan_transfer, FileOp, FileOpKind, Moves};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -86,6 +87,17 @@ pub fn run_file_op(
         run_while_pumping(|| result = job(), || {});
         return result.map(|()| true);
     }
+    match &op.kind {
+        FileOpKind::Folder(FolderTask::Copy { from, to }) => {
+            let plan = [vec![(from.clone(), to.clone())]];
+            let dest = to.parent().unwrap_or(to);
+            return shell_transfer(hwnd, &plan, dest, true, true)
+                .0
+                .map_err(|e| format!("Copy failed: {}", e.message()));
+        }
+        FileOpKind::Folder(FolderTask::Recycle(folder)) => return recycle_folder(hwnd, folder),
+        _ => {}
+    }
     let files: Vec<PathBuf> = op
         .paths
         .iter()
@@ -99,7 +111,7 @@ pub fn run_file_op(
     let missing = files.len() < op.paths.len() + sidecars.len();
     let done = match &op.kind {
         FileOpKind::Recycle => recycle(hwnd, &files)?,
-        FileOpKind::Rename(_) | FileOpKind::Export(_) | FileOpKind::Import(_) => true,
+        FileOpKind::Rename(_) | FileOpKind::Export(_) | FileOpKind::Import(_) | FileOpKind::Folder(_) => true,
         FileOpKind::Move(dest) => transfer(hwnd, &files, dest, false, moved, on_check)?,
         FileOpKind::Copy(dest) => transfer(hwnd, &files, dest, true, moved, on_check)?,
     };
@@ -187,6 +199,16 @@ fn recycle(hwnd: HWND, files: &[PathBuf]) -> Result<bool, String> {
         return Err(format!("{failed} of {} files could not be deleted", left.len()));
     }
     Ok(true)
+}
+
+/// Unlike files, a folder is never deleted for good: that would be too much for one question.
+fn recycle_folder(hwnd: HWND, folder: &Path) -> Result<bool, String> {
+    let refused = Rc::new(RefCell::new(None));
+    let result = delete_guarded(hwnd, &[folder.to_path_buf()], &refused, false);
+    if refused.take().is_some() {
+        return Err("This folder can't go to the Recycle Bin, so it was not deleted".into());
+    }
+    result.map_err(|e| format!("Could not move to the Recycle Bin: {}", e.message()))
 }
 
 fn delete_guarded(
@@ -1066,15 +1088,34 @@ mod tests {
         let t = Folder::new("recycle");
         let file = t.write("src/a.jpg", "a");
         let refused = Rc::new(RefCell::new(None));
-        let _ = delete_guarded(HWND::default(), &[file], &refused, true);
-        assert!(refused.borrow().is_none() && t.count("src") == 1);
+        for item in [file.clone(), file.parent().unwrap().to_path_buf()] {
+            let _ = delete_guarded(HWND::default(), &[item], &refused, true);
+            assert!(refused.borrow().is_none() && t.count("src") == 1);
+        }
         if let Some(net) = t.as_network_path("src") {
             let _ = delete_guarded(HWND::default(), &[net.join("a.jpg")], &refused, true);
             // Windows may report the long spelling of a short path such as `RUNNER~1`.
             let refused = refused.take().expect("a network folder has no Recycle Bin");
             assert_eq!(fs::canonicalize(refused).unwrap(), fs::canonicalize(net.join("a.jpg")).unwrap());
             assert!(t.count("src") == 1);
+            let refused = Rc::new(RefCell::new(None));
+            let _ = delete_guarded(HWND::default(), &[net], &refused, true);
+            assert!(refused.borrow().is_some(), "the same goes for the folder itself");
         }
+    }
+
+    #[test]
+    fn a_folder_is_copied_with_everything_in_it() {
+        let t = Folder::new("copy_folder");
+        fs::create_dir(t.0.join("src/sub")).unwrap();
+        t.write("src/sub/a.jpg", "a");
+        t.write("src/notes.txt", "n");
+        let (from, to) = (t.0.join("src"), t.0.join("dst").join("src"));
+        let op = FolderTask::Copy { from: from.clone(), to: to.clone() }.op();
+        let copied = run_file_op(HWND::default(), &op, &[], &mut Moves::new(), &mut |_, _| {});
+        assert_eq!(copied, Ok(true));
+        assert!(to.join("sub/a.jpg").exists() && to.join("notes.txt").exists());
+        assert!(from.join("sub/a.jpg").exists());
     }
 
     #[test]

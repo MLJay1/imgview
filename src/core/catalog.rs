@@ -611,6 +611,8 @@ enum Command {
     /// We have just written to this image ourselves.
     Refresh(PathBuf),
     Locate { from: PathBuf, to: PathBuf },
+    /// We have moved a folder ourselves; these are the ones of the library now.
+    FolderMoved { from: PathBuf, to: PathBuf, folders: LibraryFolders },
 }
 
 /// What the window wants to see.
@@ -709,6 +711,10 @@ impl CatalogWorker {
     /// The user says that the missing folder `from` is now at `to`. Answered with an event.
     pub fn locate(&self, from: PathBuf, to: PathBuf) {
         let _ = self.commands.send(Command::Locate { from, to });
+    }
+
+    pub fn folder_moved(&self, from: PathBuf, to: PathBuf, folders: LibraryFolders) {
+        let _ = self.commands.send(Command::FolderMoved { from, to, folders });
     }
 
     /// Everything in the library, as soon as it is up to date. Fails if it closes before.
@@ -921,6 +927,21 @@ impl Worker {
                     }
                 }
                 Command::Locate { from, to } => self.locate(from, to),
+                Command::FolderMoved { from, to, folders } => {
+                    self.move_in_index(&from, &to);
+                    self.folders = folders;
+                    let (own, index) = (&self.folders, &mut self.index);
+                    let left: Vec<PathBuf> = {
+                        let below = index.folders.range(to.clone()..).map(|(dir, _)| dir);
+                        let below = below.take_while(|dir| dir.starts_with(&to));
+                        below.filter(|dir| !own.contains(dir)).cloned().collect()
+                    };
+                    for dir in left {
+                        index.folders.remove(&dir);
+                    }
+                    index.empty.retain(|dir| !dir.starts_with(&to) || own.contains(dir));
+                    self.send_view();
+                }
             }
         }
     }
@@ -952,14 +973,33 @@ impl Worker {
             (self.on_event)(CatalogEvent::NotLocated { from, to });
             return;
         }
-        for dir in below {
-            let new = place(&dir);
-            if let Some(photos) = self.index.folders.remove(&dir) {
-                self.index.folders.entry(new).or_insert(photos);
+        self.move_in_index(&from, &to);
+        (self.on_event)(CatalogEvent::Moved(vec![(from, to)]));
+    }
+
+    /// Takes over what is known of the photos in `from` for `to`.
+    fn move_in_index(&mut self, from: &Path, to: &Path) {
+        let place = |dir: &Path| match dir.strip_prefix(from) {
+            Ok(rest) if rest.as_os_str().is_empty() => to.to_path_buf(),
+            Ok(rest) => to.join(rest),
+            Err(_) => dir.to_path_buf(),
+        };
+        let below = |dir: &&PathBuf| dir.starts_with(from);
+        let index = &mut self.index;
+        let dirs = index.folders.range(from.to_path_buf()..).map(|(dir, _)| dir);
+        let dirs: Vec<PathBuf> = dirs.take_while(below).cloned().collect();
+        for dir in dirs {
+            if let Some(photos) = index.folders.remove(&dir) {
+                index.folders.entry(place(&dir)).or_insert(photos);
             }
         }
+        let dirs: Vec<PathBuf> =
+            index.empty.range(from.to_path_buf()..).take_while(below).cloned().collect();
+        for dir in dirs {
+            index.empty.remove(&dir);
+            index.empty.insert(place(&dir));
+        }
         self.unsaved = true;
-        (self.on_event)(CatalogEvent::Moved(vec![(from, to)]));
     }
 
     /// Finds out which folders outside the library the album needs. Returns those that have to be

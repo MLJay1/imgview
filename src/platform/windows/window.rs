@@ -22,6 +22,7 @@ use crate::core::folder::{
 };
 use crate::core::histogram::compute_histogram;
 use crate::core::metadata::{MetadataEvent, MetadataWorker, RecentSelfWrite};
+use crate::core::folder_ops::FolderTask;
 use crate::core::overview::{
     CursorMove, FileOp, FileOpKind, Moves, OverviewBar, OverviewButton, OverviewGrid, OverviewHit,
     OverviewState, RatingEdit,
@@ -1410,6 +1411,17 @@ impl WindowState {
             }
             PopupOutcome::Toast(message) => {
                 self.show_toast(message);
+                DeferredOp::None
+            }
+            PopupOutcome::Reveal(path) => DeferredOp::RevealInExplorer {
+                path,
+                pref: self.config.file_manager,
+                rustyfiles_path: self.config.rustyfiles_path.clone(),
+            },
+            PopupOutcome::CopyPath(path) => {
+                if copy_path_to_clipboard(self.hwnd, &path) {
+                    self.show_toast("Copied folder path to clipboard");
+                }
                 DeferredOp::None
             }
             PopupOutcome::UndoToast(message) => {
@@ -2980,8 +2992,26 @@ impl WindowState {
             self.invalidate();
             return self.format_current_title();
         }
+        if let FileOpKind::Folder(task) = &op.kind {
+            let done = self.core.finish_folder_task(task, matches!(result, Ok(true)));
+            match (result, done.message) {
+                (Err(e), _) => self.show_warning(e),
+                (Ok(_), Some(message)) => self.show_toast(message),
+                (Ok(false), None) if matches!(task, FolderTask::Copy { .. }) => {
+                    self.show_warning("Not everything in the folder was copied");
+                }
+                (Ok(_), None) => {}
+            }
+            return if done.moved.is_empty() {
+                self.show_without(&done.removed)
+            } else {
+                self.show_under_new_names(&done.moved)
+            };
+        }
         let removed = match op.kind {
-            FileOpKind::Rename(_) | FileOpKind::Export(_) | FileOpKind::Import(_) => return self.format_current_title(),
+            FileOpKind::Rename(_) | FileOpKind::Export(_) | FileOpKind::Import(_) | FileOpKind::Folder(_) => {
+                return self.format_current_title();
+            }
             FileOpKind::Copy(_) => HashSet::new(),
             FileOpKind::Move(_) | FileOpKind::Recycle => op.removed_paths(),
         };
@@ -2998,15 +3028,21 @@ impl WindowState {
         if let Some(warning) = album_warning {
             self.show_warning(warning);
         }
+        self.show_without(&removed)
+    }
+
+    /// Drops images that are gone and returns the new title.
+    fn show_without(&mut self, removed: &HashSet<PathBuf>) -> String {
         if removed.is_empty() {
+            self.invalidate();
             return self.format_current_title();
         }
-        for path in &removed {
+        for path in removed {
             self.renderer.evict_path(path);
         }
         // Messages were handled meanwhile, so another folder may be open by now; its list then
         // does not contain these paths and stays as it is.
-        let (current_removed, next) = self.core.apply_file_op_removals(&removed);
+        let (current_removed, next) = self.core.apply_file_op_removals(removed);
         if current_removed {
             self.stop_anim_timer();
             self.cached_histogram = None;
@@ -3026,13 +3062,18 @@ impl WindowState {
     fn finish_rename(&mut self, job: &RenameJob, error: Option<String>) -> String {
         self.renaming = false;
         let (touched, message) = self.core.finish_rename(job);
-        for path in &touched {
-            self.renderer.evict_path(path);
-        }
         if let Some(e) = error {
             self.show_warning(e);
         } else if let Some(message) = message {
             self.show_toast(message);
+        }
+        self.show_under_new_names(&touched)
+    }
+
+    /// `touched` are the old and the new names. Returns the new title.
+    fn show_under_new_names(&mut self, touched: &[PathBuf]) -> String {
+        for path in touched {
+            self.renderer.evict_path(path);
         }
         if let Some(folder) = self.folder_index.folder.clone() {
             self.start_folder_scan(folder);
@@ -5251,9 +5292,12 @@ fn execute_deferred(hwnd: HWND, cell: &Rc<RefCell<WindowState>>, deferred: Defer
             if let Some(folder) = pick_folder_dialog(hwnd, title, start.as_deref())
                 && is_window_alive(cell)
             {
-                let mut st = cell.borrow_mut();
-                st.core.folder_chosen(folder);
-                st.invalidate();
+                let op = {
+                    let mut st = cell.borrow_mut();
+                    let outcome = st.core.folder_chosen(folder);
+                    st.apply_popup_outcome(outcome)
+                };
+                execute_deferred(hwnd, cell, op);
             }
         }
         DeferredOp::PickFolder(op) => {
