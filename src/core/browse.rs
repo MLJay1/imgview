@@ -37,6 +37,10 @@ const EDIT_FOOT_H: f32 = 66.0;
 const COLUMNS: [(&str, &str); 3] =
     [("TAGS", "No tags yet"), ("DATES", "No dates"), ("CAMERA", "No camera data")];
 
+pub(crate) fn without_label(folder: &Path) -> String {
+    format!("Not in {}", folder.file_name().unwrap_or(folder.as_os_str()).to_string_lossy())
+}
+
 /// What the entries of the last column are listed under.
 fn heading_of(facet: &Facet) -> Option<&'static str> {
     Some(match facet {
@@ -48,7 +52,7 @@ fn heading_of(facet: &Facet) -> Option<&'static str> {
             Setting::Shutter => "Shutter speed",
             Setting::FocalLength => "Focal length",
         },
-        Facet::Folder(_) | Facet::Tag(_) | Facet::Date(_) | Facet::Album(_) => return None,
+        Facet::Folder(_) | Facet::Without(_) | Facet::Tag(_) | Facet::Date(_) | Facet::Album(_) => return None,
     })
 }
 
@@ -545,8 +549,9 @@ impl AppCore {
     }
 
     fn choices(&self) -> Vec<(String, Choice)> {
-        let Selection { folder: _, album: _, tags, dates, cameras, lenses, ranges } = self.chosen();
+        let Selection { folder: _, album: _, without, tags, dates, cameras, lenses, ranges } = self.chosen();
         let mut out: Vec<(String, Choice)> = Vec::new();
+        out.extend(without.into_iter().map(|w| (without_label(&w), Choice::Facet(Facet::Without(w)))));
         out.extend(dates.into_iter().map(|d| (date_text(&d), Choice::Facet(Facet::Date(d)))));
         out.extend(cameras.into_iter().map(|c| (c.clone(), Choice::Facet(Facet::Camera(c)))));
         out.extend(lenses.into_iter().map(|l| (l.clone(), Choice::Facet(Facet::Lens(l)))));

@@ -4,6 +4,7 @@
 
 use crate::core::albums::{Album, AlbumImages, AlbumStore, Entry, SavedSearch};
 use crate::core::app::AppCore;
+use crate::core::browse::without_label;
 use crate::core::catalog::{
     cache_dir, is_as_shown, CatalogEvent, CatalogWorker, Facet, FacetNode, KnownPhoto, LibraryView,
     Selection,
@@ -119,6 +120,8 @@ enum FolderQuestion {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LibraryCommand {
     /// These act on what `AppCore::sidebar_menu` was opened for.
+    /// Shows everything but this folder, or this one again as well.
+    LeaveOutFolder,
     RemoveFolder,
     /// Brings back the folders below it that were removed.
     RestoreFolders,
@@ -194,7 +197,7 @@ pub struct LibraryEffects {
 /// Kinds of entries by their place in `LibraryView::nodes`.
 pub(crate) fn section_of(facet: &Facet) -> usize {
     match facet {
-        Facet::Folder(_) => 0,
+        Facet::Folder(_) | Facet::Without(_) => 0,
         Facet::Tag(_) => 1,
         Facet::Date(_) => 2,
         Facet::Camera(_) | Facet::Lens(_) | Facet::Range(_) => 3,
@@ -299,8 +302,13 @@ fn text_left(row: DipRect, depth: u8) -> f32 {
     row.left + 18.0 + f32::from(depth.min(8)) * INDENT
 }
 
-fn node_label(node: &FacetNode) -> String {
-    if node.offline { format!("{} (not available)", node.label) } else { node.label.clone() }
+fn node_label(node: &FacetNode, selection: &Selection) -> String {
+    let is_left_out = |f: &PathBuf| selection.without.contains(f);
+    match &node.facet {
+        _ if node.offline => format!("{} (not available)", node.label),
+        Facet::Folder(f) if is_left_out(f) => format!("{} (excluded)", node.label),
+        _ => node.label.clone(),
+    }
 }
 
 pub(crate) fn quoted_name(folder: &Path) -> String {
@@ -512,7 +520,12 @@ impl AppCore {
             self.save_config();
         }
         if let Some(library) = &mut self.library {
-            if library.selection.folder.as_mut().is_some_and(|f| places.follow(f)) {
+            let Selection { folder, without, .. } = &mut library.selection;
+            let mut any = false;
+            for folder in folder.iter_mut().chain(without) {
+                any |= places.follow(folder);
+            }
+            if any {
                 library.query(&self.config, &self.albums);
             }
             let expanded = std::mem::take(&mut library.expanded).into_iter().map(|facet| match facet {
@@ -563,6 +576,12 @@ impl AppCore {
             PopupOutcome::AskFolder(title, start)
         };
         match command {
+            LibraryCommand::LeaveOutFolder => {
+                let selection = self.library.as_ref().map(|l| &l.selection);
+                let left_out = selection.and_then(|s| s.left_out(&folder)).cloned();
+                self.choose_in_library(&Facet::Without(left_out.unwrap_or(folder)));
+                PopupOutcome::Redraw
+            }
             LibraryCommand::LocateFolder => ask("Where is this folder now?", FolderQuestion::Locate),
             LibraryCommand::CopyFolder => ask("Copy the folder to…", FolderQuestion::CopyTo),
             LibraryCommand::MoveFolder => ask("Move the folder to…", FolderQuestion::MoveTo),
@@ -673,7 +692,7 @@ impl AppCore {
     /// Whether some of `paths` were chosen because of metadata that may be out of date.
     pub fn is_library_choice_unsafe(&self, paths: &[PathBuf]) -> bool {
         self.library.as_ref().is_some_and(|library| {
-            (self.folder_index.needs_metadata() || library.selection.is_narrowed())
+            (self.folder_index.needs_metadata() || library.selection.needs_metadata())
                 && !library.unverified.is_empty()
                 && paths.iter().any(|p| library.unverified.contains(p))
         })
@@ -709,9 +728,10 @@ impl AppCore {
         let folders = self.config.library();
         if let Some(library) = &mut self.library {
             library.worker.set_folders(folders.clone());
-            let chosen = &mut library.selection.folder;
-            if chosen.as_ref().is_some_and(|f| !folders.leads_to(f)) {
-                *chosen = None;
+            let before = library.selection.clone();
+            library.selection.folder.take_if(|f| !folders.leads_to(f));
+            library.selection.without.retain(|f| folders.leads_to(f));
+            if library.selection != before {
                 library.query(&self.config, &self.albums);
             }
         }
@@ -794,6 +814,12 @@ impl AppCore {
             menu.push(Self::sidebar_menu_entry("Copy Folder Path", LibraryCommand::CopyFolderPath));
         } else {
             use LibraryCommand as Do;
+            let label = match library.selection.left_out(&folder) {
+                Some(left_out) => format!("Include {} Again", quoted_name(left_out)),
+                None => format!("Exclude {}", quoted_name(&folder)),
+            };
+            menu.push(Self::sidebar_menu_entry(label, Do::LeaveOutFolder));
+            menu.push(MenuEntry::Separator);
             menu.push(Self::sidebar_menu_entry("Reveal in File Manager", Do::RevealFolder));
             menu.push(Self::sidebar_menu_entry("Copy Folder Path", Do::CopyFolderPath));
             menu.push(MenuEntry::Separator);
@@ -867,7 +893,7 @@ impl AppCore {
     fn remove_library_folder(&mut self, folder: &Path) -> String {
         self.forget_selected_images();
         let before = self.config.library();
-        let chosen = self.library.as_ref().and_then(|l| l.selection.folder.clone());
+        let chosen = self.library.as_ref().map(|l| l.selection.clone()).unwrap_or_default();
         let mut folders = before.clone();
         folders.remove(folder);
         self.change_library(folders);
@@ -883,12 +909,16 @@ impl AppCore {
         let (folders, chosen) = self.folder_undo.take()?;
         self.forget_selected_images();
         self.change_library(folders);
-        if let Some(library) = &mut self.library
-            && library.selection.folder.is_none()
-            && library.selection.album.is_none()
-            && chosen.is_some()
-        {
-            library.selection.folder = chosen;
+        if let Some(library) = &mut self.library {
+            let now = &mut library.selection;
+            if now.folder.is_none() && now.album.is_none() {
+                now.folder = chosen.folder;
+            }
+            for folder in chosen.without {
+                if now.left_out(&folder).is_none() && !now.folder.as_ref().is_some_and(|f| f.starts_with(&folder)) {
+                    now.without.push(folder);
+                }
+            }
             library.query(&self.config, &self.albums);
         }
         Some(PopupOutcome::Toast("The folder is back in the library".into()))
@@ -908,6 +938,7 @@ impl AppCore {
             parts.push(name.to_string_lossy().into_owned());
         }
         parts.extend(selection.album.clone());
+        parts.extend(selection.without.iter().map(|folder| without_label(folder)));
         parts.extend(selection.dates.iter().map(|date| date_text(date)));
         parts.extend(selection.cameras.iter().chain(&selection.lenses).cloned());
         parts.extend(selection.ranges.iter().map(|range| range.label()));
@@ -1168,7 +1199,8 @@ impl AppCore {
                 Row::Node(node) => {
                     let on = library.selection.contains(&node.facet);
                     let hit = SidebarHit::Node(node.facet.clone());
-                    self.sidebar_entry(&mut p, r, node.depth, &node_label(node), Some(node.count), on, &hit);
+                    let label = node_label(node, &library.selection);
+                    self.sidebar_entry(&mut p, r, node.depth, &label, Some(node.count), on, &hit);
                     if node.has_children {
                         let arrow = if library.expanded.contains(&node.facet) { "▾" } else { "▸" };
                         let left = text_left(r, node.depth) - 15.0;
@@ -1280,7 +1312,8 @@ impl AppCore {
                 (0, search.name.clone(), None, hit)
             }
             Row::Node(node) => {
-                (node.depth, node_label(node), Some(node.count), SidebarHit::Node(node.facet.clone()))
+                let label = node_label(node, &library.selection);
+                (node.depth, label, Some(node.count), SidebarHit::Node(node.facet.clone()))
             }
             Row::All | Row::Caption(..) | Row::Hint(_) => return None,
         };
@@ -1306,7 +1339,13 @@ impl AppCore {
             p.boxed(row, 5.0, Some(if on { Ink::Accent } else { Ink::Hover }), None);
         }
         let left = text_left(r, depth);
-        let ink = if on || hovered { Ink::Text } else { Ink::Muted };
+        let is_left_out = matches!(hit, SidebarHit::Node(Facet::Folder(f))
+            if self.library.as_ref().is_some_and(|l| l.selection.left_out(f).is_some()));
+        let ink = match on || hovered {
+            true => Ink::Text,
+            false if is_left_out => Ink::Dim,
+            false => Ink::Muted,
+        };
         let room = self.entry_room(r, depth, count, hit);
         let label = fit(label, TextStyle::Small, room, self.config.long_names);
         p.text(DipRect::new(left, r.top, room, ROW_H), label, TextStyle::Small, ink);
@@ -2165,6 +2204,80 @@ mod tests {
         w.core.library_command(LibraryCommand::Delete);
         w.core.popup_key(&TextKey::Enter);
         assert!(w.core.albums.searches().is_empty());
+    }
+
+    #[test]
+    fn folders_can_be_left_out() {
+        let mut w = Window::new("without");
+        for file in ["one/day/c.jpg", "one/day/raw/d.jpg", "one/x/e.jpg"] {
+            let path = w.dir.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::copy(w.dir.join("one/a.jpg"), path).unwrap();
+        }
+        w.core.sync_library_folders();
+        w.settle();
+        let (one, day) = (w.dir.join("one"), w.dir.join("one").join("day"));
+        let leave_out = |w: &mut Window, folder: &str| {
+            folder_menu(w, folder, LibraryCommand::LeaveOutFolder);
+            w.settle();
+        };
+        let count = |w: &Window, folder: &Path| {
+            let nodes = &w.core.library.as_ref().unwrap().nodes;
+            nodes.iter().find(|n| n.facet == Facet::Folder(folder.to_path_buf())).unwrap().count
+        };
+        let without = |w: &Window| w.core.library.as_ref().unwrap().selection.without.clone();
+
+        leave_out(&mut w, "one/day");
+        let rest = ["one/a.jpg", "one/b.jpg", "one/x/e.jpg"];
+        assert_eq!(w.shown(), rest);
+        assert_eq!((count(&w, &one), count(&w, &day)), (3, 2), "it still tells what is in it");
+        assert_eq!(w.core.library.as_ref().unwrap().total, 3);
+        assert_eq!(bar_texts(&w.core)[..2], ["All photos", "Not in day"]);
+        assert!(w.sidebar_texts().iter().any(|(t, _)| t == "day (excluded)"));
+        assert!(w.core.is_list_narrowed());
+
+        // The folder around it can be chosen as well, and further ones left out.
+        w.click("one");
+        w.settle();
+        assert_eq!(w.shown(), rest);
+        leave_out(&mut w, "one/x");
+        assert_eq!(w.shown(), rest[..2]);
+        let what = w.core.current_search();
+        w.core.albums.save_search("Rest", what.clone()).unwrap();
+
+        // Clicking it in the bar takes it back, and so does choosing the folder or one in it.
+        click_text(&mut w.core, false, "Not in x");
+        assert_eq!(without(&w), std::slice::from_ref(&day));
+        w.core.choose_in_library(&Facet::Folder(day.join("raw")));
+        w.settle();
+        assert_eq!((w.shown(), without(&w)), (vec!["one/day/raw/d.jpg".to_string()], vec![]));
+
+        // Leaving out the folder around the chosen one shows all the others.
+        leave_out(&mut w, "one/day");
+        assert_eq!(w.shown(), rest);
+        // From inside, the menu brings back the whole folder.
+        leave_out(&mut w, "one/day/raw");
+        assert_eq!(w.shown().len(), 5);
+
+        w.click("Rest");
+        w.settle();
+        assert_eq!((w.shown(), w.core.current_search()), (vec!["one/a.jpg".into(), "one/b.jpg".into()], what));
+
+        // Taken out of the library and back
+        w.core.toast = Some(crate::core::toast::ToastState::with_undo(w.core.remove_library_folder(&day)));
+        assert_eq!(without(&w), [one.join("x")]);
+        w.core.undo_folder_removal().unwrap();
+        w.settle();
+        assert_eq!(w.shown(), rest[..2]);
+
+        // It has another name now.
+        folder_menu(&mut w, "one/day", LibraryCommand::RenameFolder);
+        let renamed = answer(&mut w.core, "Night");
+        run_folder_task(&mut w, renamed);
+        assert_eq!(w.shown(), rest[..2]);
+        w.core.clear_filters();
+        w.settle();
+        assert_eq!(w.shown().len(), 5);
     }
 
     #[test]

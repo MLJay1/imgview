@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// Raise when an older imgview could no longer keep everything in the file.
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const MAX_NAME: usize = 80;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,6 +29,8 @@ pub struct Album {
 pub struct SearchFor {
     pub folder: Option<PathBuf>,
     pub album: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub without: Vec<PathBuf>,
     pub tags: Vec<String>,
     pub dates: Vec<String>,
     pub cameras: Vec<String>,
@@ -201,7 +203,9 @@ impl AlbumStore {
         stored.albums.sort_by(|a, b| natural_cmp_fallback(&a.name, &b.name));
         stored.searches.sort_by(|a, b| natural_cmp_fallback(&a.name, &b.name));
         if stored != before {
-            stored.version = VERSION;
+            // Older versions would lose the folders that are left out, but can keep all the rest.
+            let is_new = stored.searches.iter().any(|s| !s.what.without.is_empty());
+            stored.version = if is_new { VERSION } else { 1 };
             serde_json::to_vec_pretty(&stored)
                 .map_err(std::io::Error::from)
                 .and_then(|json| replace_file(file, &json))
@@ -347,7 +351,8 @@ impl AlbumStore {
                     album.images.retain(|p| seen.insert(path_key(p)));
                 }
             }
-            for folder in stored.searches.iter_mut().filter_map(|s| s.what.folder.as_mut()) {
+            let searches = stored.searches.iter_mut().map(|s| &mut s.what);
+            for folder in searches.flat_map(|what| what.folder.iter_mut().chain(&mut what.without)) {
                 any |= moves.follow(folder);
             }
             any
@@ -500,6 +505,11 @@ mod tests {
         let at = |place: &str| std::path::absolute(place).unwrap();
         let what = SearchFor { folder: Some(at("/p/old/sub")), ..Default::default() };
         store.save_search("Sub", what).unwrap();
+        let version = || read(&folder.0.join("albums.json")).unwrap().version;
+        assert_eq!(version(), 1, "older versions can still use it");
+        let what = SearchFor { without: vec![at("/p/old")], ..Default::default() };
+        store.save_search("Rest", what).unwrap();
+        assert_eq!(version(), 2);
         let moves = |from, to| FolderMoves::new(&[(at(from), at(to))]);
         assert_eq!(store.follow_folders(&moves("/p/elsewhere", "/p/new")), Ok(false));
         assert_eq!(store.follow_folders(&moves("/p/old", "/p/new")), Ok(true));
@@ -507,6 +517,7 @@ mod tests {
         let images = &stored.album("Best").unwrap().images;
         assert_eq!(*images, ["/p/new/a.jpg", "/p/new/sub/b.jpg", "/p/other/a.jpg"].map(at));
         assert_eq!(stored.search("Sub").unwrap().what.folder, Some(at("/p/new/sub")));
+        assert_eq!(stored.search("Rest").unwrap().what.without, [at("/p/new")]);
         // Another window may have noticed as well.
         assert_eq!(store.follow_folders(&moves("/p/old", "/p/new")), Ok(false));
     }

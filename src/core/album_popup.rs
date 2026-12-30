@@ -552,10 +552,11 @@ impl AppCore {
 
     /// What the library shows right now, to be saved.
     pub(crate) fn current_search(&self) -> SearchFor {
-        let Selection { folder, album, tags, dates, cameras, lenses, ranges } = self.chosen();
+        let Selection { folder, album, without, tags, dates, cameras, lenses, ranges } = self.chosen();
         SearchFor {
             folder,
             album,
+            without,
             tags,
             dates,
             cameras,
@@ -608,6 +609,7 @@ impl AppCore {
             library.selection = Selection {
                 folder: what.folder,
                 album: what.album,
+                without: what.without,
                 tags: what.tags,
                 dates: what.dates,
                 cameras: what.cameras,
@@ -622,7 +624,8 @@ impl AppCore {
     /// Runs an entry of a context menu that has to do with the library or its albums.
     pub fn library_command(&mut self, command: LibraryCommand) -> PopupOutcome {
         match command {
-            LibraryCommand::RemoveFolder
+            LibraryCommand::LeaveOutFolder
+            | LibraryCommand::RemoveFolder
             | LibraryCommand::RestoreFolders
             | LibraryCommand::LocateFolder
             | LibraryCommand::RevealFolder

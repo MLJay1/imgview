@@ -6,6 +6,7 @@
 use crate::core::album_popup::AlbumPopup;
 use crate::core::albums::{path_key, AlbumStore};
 use crate::core::browse::{BrowseState, CONTEXT_BAR_H};
+use crate::core::catalog::Selection;
 use crate::core::cache::{CacheKey, DecodedRamCache, DEFAULT_RAM_CACHE_BYTES};
 use crate::core::canvas::{CanvasCamera, ViewTransform, ViewportRect};
 use crate::core::compare::{CompareState, LABEL_H};
@@ -309,7 +310,7 @@ pub struct AppCore {
     pub folder_scan_pending: bool,
     pub toast: Option<ToastState>,
     /// The library before a folder was removed, and the folder that was chosen in it.
-    pub(crate) folder_undo: Option<(LibraryFolders, Option<PathBuf>)>,
+    pub(crate) folder_undo: Option<(LibraryFolders, Selection)>,
     pub pending_tooltip: Option<TooltipState>,
     pub active_tooltip: Option<TooltipState>,
     pub dragging: bool,

@@ -444,6 +444,8 @@ fn read_photo(dir: &Path, item: &DirItem, stamps: [Stamp; 3]) -> Photo {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Facet {
     Folder(PathBuf),
+    /// Everything but the photos in this folder and below it.
+    Without(PathBuf),
     Tag(String),
     /// `2026`, `2026/05` or `2026/05/01`.
     Date(String),
@@ -486,6 +488,8 @@ pub struct Selection {
     pub folder: Option<PathBuf>,
     /// Never together with a folder.
     pub album: Option<String>,
+    /// Folders that are left out, with everything below them. The chosen one is never among them.
+    pub without: Vec<PathBuf>,
     pub tags: Vec<String>,
     pub dates: Vec<String>,
     pub cameras: Vec<String>,
@@ -497,14 +501,25 @@ pub struct Selection {
 impl Selection {
     /// Whether anything but the folder or album is chosen.
     pub fn is_narrowed(&self) -> bool {
-        let Self { folder: _, album: _, tags, dates, cameras, lenses, ranges } = self;
+        !self.without.is_empty() || self.needs_metadata()
+    }
+
+    /// Whether what the files contain decides what is shown.
+    pub fn needs_metadata(&self) -> bool {
+        let Self { folder: _, album: _, without: _, tags, dates, cameras, lenses, ranges } = self;
         let names = [tags, dates, cameras, lenses];
         !ranges.is_empty() || names.iter().any(|chosen| !chosen.is_empty())
+    }
+
+    /// The folder that is left out and has `dir` in it.
+    pub fn left_out(&self, dir: &Path) -> Option<&PathBuf> {
+        self.without.iter().find(|w| dir.starts_with(w))
     }
 
     pub fn contains(&self, facet: &Facet) -> bool {
         match facet {
             Facet::Folder(p) => self.folder.as_ref() == Some(p),
+            Facet::Without(p) => self.without.contains(p),
             Facet::Tag(t) => self.tags.iter().any(|c| c.to_lowercase() == t.to_lowercase()),
             Facet::Date(d) => self.dates.contains(d),
             Facet::Camera(c) => self.cameras.contains(c),
@@ -517,7 +532,16 @@ impl Selection {
     pub fn toggle(&mut self, facet: &Facet) {
         match facet {
             Facet::Folder(_) if self.contains(facet) => self.folder = None,
-            Facet::Folder(p) => (self.folder, self.album) = (Some(p.clone()), None),
+            Facet::Folder(p) => {
+                self.without.retain(|w| !p.starts_with(w));
+                (self.folder, self.album) = (Some(p.clone()), None);
+            }
+            Facet::Without(p) if self.contains(facet) => self.without.retain(|w| w != p),
+            Facet::Without(p) => {
+                self.without.retain(|w| !w.starts_with(p));
+                self.without.push(p.clone());
+                self.folder.take_if(|f| f.starts_with(p));
+            }
             Facet::Album(_) if self.contains(facet) => self.album = None,
             Facet::Album(a) => (self.folder, self.album) = (None, Some(a.clone())),
             Facet::Tag(t) => toggle_nested(&mut self.tags, t),
@@ -1359,12 +1383,18 @@ struct Counts {
 impl Counts {
     /// Counts one image (or several with the same `names`) once per name.
     fn add<'a>(&mut self, names: impl Iterator<Item = &'a str>, images: usize) {
+        self.add_from(0, names, images);
+    }
+
+    /// Names shorter than `from` are only listed.
+    fn add_from<'a>(&mut self, from: usize, names: impl Iterator<Item = &'a str>, images: usize) {
         let mut seen: HashSet<String> = HashSet::new();
         for name in names {
             for end in name.match_indices('/').map(|(i, _)| i).chain([name.len()]) {
                 let key = &name[..end];
                 let key = if self.exact_case { key.to_string() } else { key.to_lowercase() };
                 if seen.insert(key.clone()) {
+                    let images = if end < from { 0 } else { images };
                     self.entries.entry(key).or_insert_with(|| (name[..end].to_string(), 0)).1 += images;
                 }
             }
@@ -1467,6 +1497,7 @@ fn build_view<'a>(
     let mut look_in = |dir: &'a Path, photos: &'a [Photo]| -> usize {
         let of_album = album.map(|a| a.in_folder(dir));
         let in_folder = selection.folder.as_ref().is_none_or(|f| dir.starts_with(f));
+        let left_out = selection.left_out(dir).is_some();
         let mut in_others = 0;
         for photo in photos {
             let shot = &photo.shot;
@@ -1500,7 +1531,7 @@ fn build_view<'a>(
                     })
                 }
             };
-            if !shown {
+            if !shown || left_out {
                 continue;
             }
             if fits_others(0) && let Some(list) = photo_tags.filter(|t| !t.is_empty()) {
@@ -1527,7 +1558,7 @@ fn build_view<'a>(
         in_others
     };
     // An empty folder never has photos that fit.
-    let with_empty = !selection.is_narrowed();
+    let with_empty = !selection.needs_metadata();
     let roots = top_level(&library.shown);
     for root in &roots {
         let is_offline = offline.contains(root);
@@ -1544,17 +1575,24 @@ fn build_view<'a>(
         let empty = empty.filter(|dir| with_empty && !is_offline && library.contains(dir));
         for (dir, photos) in below.chain(empty.map(|dir| (dir, &NO_PHOTOS))) {
             let in_others = look_in(dir, photos);
-            view.total += in_others;
-            if let Ok(rest) = dir.strip_prefix(root) {
-                // The first entry stands for the root, so that it counts everything below it.
-                let name: String =
-                    rest.iter().flat_map(|part| ["/".into(), part.to_string_lossy()]).collect();
-                folders.add([name.as_str()].into_iter(), in_others);
-            }
+            let left_out = selection.left_out(dir);
+            view.total += if left_out.is_some() { 0 } else { in_others };
+            // The first entry stands for the root, so that it counts everything below it.
+            let name_of = |dir: &Path| -> String {
+                let rest = dir.strip_prefix(root).unwrap_or(Path::new(""));
+                rest.iter().flat_map(|part| ["/".into(), part.to_string_lossy()]).collect()
+            };
+            // A folder that is left out still tells what is in it, but those above don't count it.
+            let from = left_out.map_or(0, |w| name_of(w).len());
+            folders.add_from(from, [name_of(dir).as_str()].into_iter(), in_others);
         }
         let to_path = |name: &str| Facet::Folder(root.join(name.trim_start_matches('/')));
         let keep = |facet: &Facet| {
-            with_empty || *facet == Facet::Folder(root.clone()) || selection.contains(facet)
+            let has_left_out = |f: &PathBuf| selection.without.iter().any(|w| w.starts_with(f));
+            with_empty
+                || *facet == Facet::Folder(root.clone())
+                || selection.contains(facet)
+                || matches!(facet, Facet::Folder(f) if has_left_out(f))
         };
         let mut nodes = folders.into_nodes(false, to_path, keep);
         if let Some(first) = nodes.first_mut() {

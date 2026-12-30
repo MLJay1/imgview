@@ -249,6 +249,9 @@ impl AppCore {
         if folders != self.config.library() {
             self.change_library(folders);
         }
+        if let Some(library) = &mut self.library {
+            library.selection.without.retain(|w| !w.starts_with(folder));
+        }
         let shown = self.library.as_mut().and_then(|library| library.selection.folder.as_mut());
         if let Some(shown) = shown.filter(|f| f.starts_with(folder))
             && let Some(parent) = folder.parent()
