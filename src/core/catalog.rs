@@ -130,6 +130,9 @@ struct Index {
     version: u32,
     /// Photos by folder, in natural name order.
     folders: BTreeMap<PathBuf, Vec<Photo>>,
+    /// Folders of the library without photos of their own.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    empty: BTreeSet<PathBuf>,
     /// Folders that have disappeared lately, and new ones; see `take_moved_folders`. Stored too, or
     /// folders that moved would not be recognised if the library is closed in between.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -806,9 +809,11 @@ impl Worker {
             }
         }
         // Until now, a folder taken out of the library could come back without reading it again.
-        let before = self.index.folders.len();
+        let known = |index: &Index| index.folders.len() + index.empty.len();
+        let before = known(&self.index);
         self.index.folders.retain(|dir, _| self.folders.contains(dir) || self.extra.contains_key(dir));
-        self.unsaved |= self.index.folders.len() != before;
+        self.index.empty.retain(|dir| self.folders.contains(dir));
+        self.unsaved |= known(&self.index) != before;
         self.save();
         // After the work, where it delays nothing.
         if self.index_file.is_some() && !cfg!(test) {
@@ -900,6 +905,9 @@ impl Worker {
                             photos.retain(|p| !names.contains(OsStr::new(&p.name)));
                             if photos.is_empty() {
                                 self.index.folders.remove(dir);
+                                if self.folders.contains(dir) {
+                                    self.index.empty.insert(dir.to_path_buf());
+                                }
                             }
                             self.unsaved = true;
                         }
@@ -1040,7 +1048,7 @@ impl Worker {
             (self.on_event)(CatalogEvent::Moved(moved));
         }
         self.answer();
-        // Counts of folders that turned out to be empty, and which files are up to date now.
+        // Which files are up to date now.
         self.view_due = true;
         (self.on_event)(CatalogEvent::Progress(None));
     }
@@ -1115,6 +1123,16 @@ impl Worker {
             .collect();
         if is_new && !images.is_empty() {
             self.index.fresh.insert(dir.to_path_buf(), false);
+        }
+        let is_empty = images.is_empty() && only.is_none();
+        if is_empty != self.index.empty.contains(dir) {
+            if is_empty {
+                self.index.empty.insert(dir.to_path_buf());
+            } else {
+                self.index.empty.remove(dir);
+            }
+            self.unsaved = true;
+            self.view_due = true;
         }
         let mut photos = Vec::with_capacity(images.len());
         let mut to_read: Vec<(&DirItem, [Stamp; 3], bool)> = Vec::new();
@@ -1234,29 +1252,31 @@ impl Worker {
 
     /// Forgets the folders below `dir`, except for those within a child that `keep` accepts.
     fn forget_below(&mut self, dir: &Path, keep: impl Fn(&Path) -> bool) {
-        let gone: Vec<PathBuf> = self
-            .index
-            .folders
-            .range(dir.to_path_buf()..)
-            .map(|(path, _)| path)
+        let is_gone = |path: &&PathBuf| {
+            let child = path.strip_prefix(dir).ok().and_then(|rest| rest.iter().next());
+            child.is_some_and(|name| !keep(&dir.join(name)))
+        };
+        let start = dir.to_path_buf();
+        let below = self.index.empty.range(start.clone()..).take_while(|path| path.starts_with(dir));
+        let gone_empty: Vec<PathBuf> = below.filter(is_gone).cloned().collect();
+        let below = self.index.folders.range(start..).map(|(path, _)| path);
+        let gone: Vec<PathBuf> = below
             .take_while(|path| path.starts_with(dir))
             .filter(|path| !self.extra.contains_key(*path))
-            .filter(|path| {
-                let child = path.strip_prefix(dir).ok().and_then(|rest| rest.iter().next());
-                match child {
-                    Some(name) => !keep(&dir.join(name)),
-                    None => false,
-                }
-            })
+            .filter(is_gone)
             .cloned()
             .collect();
+        for path in &gone_empty {
+            self.index.empty.remove(path);
+        }
         for path in &gone {
             if let Some(photos) = self.index.folders.remove(path) {
                 self.index.gone.insert(path.clone(), Gone { photos, waited: false });
             }
         }
-        self.unsaved |= !gone.is_empty();
-        self.view_due |= !gone.is_empty();
+        let any = !gone.is_empty() || !gone_empty.is_empty();
+        self.unsaved |= any;
+        self.view_due |= any;
     }
 
     fn send_view(&mut self) {
@@ -1387,6 +1407,7 @@ fn build_view<'a>(
     extra: &HashMap<PathBuf, HashSet<String>>,
     query: &Query,
 ) -> LibraryView {
+    static NO_PHOTOS: Vec<Photo> = Vec::new();
     let Query { selection, order, .. } = query;
     let album = query.album.as_deref().filter(|_| selection.album.is_some());
     let mut found: HashSet<&Path> = HashSet::new();
@@ -1465,6 +1486,8 @@ fn build_view<'a>(
         }
         in_others
     };
+    // An empty folder never has photos that fit.
+    let with_empty = !selection.is_narrowed();
     let roots = top_level(&library.shown);
     for root in &roots {
         let is_offline = offline.contains(root);
@@ -1477,7 +1500,9 @@ fn build_view<'a>(
             .filter(|(dir, _)| {
                 !is_offline && !extra.contains_key(*dir) && library.contains(dir)
             });
-        for (dir, photos) in below {
+        let empty = index.empty.range(root.clone()..).take_while(|dir| dir.starts_with(root));
+        let empty = empty.filter(|dir| with_empty && !is_offline && library.contains(dir));
+        for (dir, photos) in below.chain(empty.map(|dir| (dir, &NO_PHOTOS))) {
             let in_others = look_in(dir, photos);
             view.total += in_others;
             if let Ok(rest) = dir.strip_prefix(root) {
@@ -1488,8 +1513,10 @@ fn build_view<'a>(
             }
         }
         let to_path = |name: &str| Facet::Folder(root.join(name.trim_start_matches('/')));
-        let to_root = |facet: &Facet| *facet == Facet::Folder(root.clone()) || selection.contains(facet);
-        let mut nodes = folders.into_nodes(false, to_path, to_root);
+        let keep = |facet: &Facet| {
+            with_empty || *facet == Facet::Folder(root.clone()) || selection.contains(facet)
+        };
+        let mut nodes = folders.into_nodes(false, to_path, keep);
         if let Some(first) = nodes.first_mut() {
             first.facet = Facet::Folder(root.clone());
             first.label = root
@@ -1882,6 +1909,55 @@ mod tests {
     }
 
     #[test]
+    fn folders_without_photos_are_listed() {
+        let mut lib = Lib::new("empty");
+        let photos = lib.dir.join("photos");
+        fs::create_dir_all(photos.join("2027/january/raw")).unwrap();
+        let folders = |view: &LibraryView| -> Vec<(String, usize)> {
+            let nodes = view.nodes.iter().filter(|n| matches!(n.facet, Facet::Folder(_)));
+            nodes.map(|n| (n.label.clone(), n.count)).collect()
+        };
+        let listed = |names: &[(&str, usize)]| -> Vec<(String, usize)> {
+            names.iter().map(|(name, count)| (name.to_string(), *count)).collect()
+        };
+        let mut selection = Selection::default();
+        let (view, _) = lib.show(&selection, SortKey::Name);
+        let with_photos = [("photos", 4), ("2026", 3), ("trip", 1)];
+        let all = [&with_photos[..], &[("2027", 0), ("january", 0), ("raw", 0), ("old", 1)]].concat();
+        assert_eq!(folders(&view), listed(&all));
+        assert_eq!(view.items.len(), 4);
+
+        // Not while looking for something
+        selection.toggle(&Facet::Date("1990".into()));
+        assert_eq!(folders(&lib.show(&selection, SortKey::Name).0), listed(&[("photos", 0)]));
+
+        // The last photo leaves a folder, another one gets its first, and one disappears.
+        selection = Selection::default();
+        fs::rename(photos.join("old/c.jpg"), photos.join("2027/january/c.jpg")).unwrap();
+        fs::remove_dir(photos.join("2027/january/raw")).unwrap();
+        let (view, _) = lib.show(&selection, SortKey::Name);
+        let all = [&with_photos[..], &[("2027", 1), ("january", 1), ("old", 0)]].concat();
+        assert_eq!(folders(&view), listed(&all));
+
+        // Our own move takes the last photo out.
+        let last = photos.join("2027/january/c.jpg");
+        fs::remove_file(&last).unwrap();
+        lib.worker.forget(HashSet::from([last]));
+        let (view, _) = lib.show(&selection, SortKey::Name);
+        assert!(folders(&view).contains(&("january".into(), 0)));
+
+        // Known right away the next time, and gone with the folder above.
+        fs::remove_dir_all(photos.join("2027")).unwrap();
+        let (view, _) = lib.show(&selection, SortKey::Name);
+        assert_eq!(folders(&view), listed(&[("photos", 3), ("2026", 3), ("trip", 1), ("old", 0)]));
+        lib.worker.stop.store(true, Atomic::Release);
+        lib.worker.rescan();
+        std::thread::sleep(Duration::from_millis(100));
+        let index = Index::load(&lib.dir.join("cache/index.json"));
+        assert_eq!(index.empty, BTreeSet::from([photos.clone(), photos.join("old")]));
+    }
+
+    #[test]
     fn a_folder_taken_out_disappears_and_comes_back() {
         let mut lib = Lib::new("hide");
         let photos = lib.dir.join("photos");
@@ -2125,6 +2201,7 @@ mod tests {
             version: INDEX_VERSION,
             gone: BTreeMap::new(),
             fresh: BTreeMap::new(),
+            empty: BTreeSet::new(),
             folders: BTreeMap::from([(
                 root.clone(),
                 vec![
