@@ -3492,7 +3492,9 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                         st.request_redraw();
                     }
                 }
-                st.update_hover_tooltip(overview_tip);
+                let tip = overview_tip
+                    .or_else(|| st.core.shortened_tip(cw_dip, ch_dip, x_dip, y_dip));
+                st.update_hover_tooltip(tip);
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 let (x_dip, y_dip) = st.px_to_dip(st.last_mouse_px.0, st.last_mouse_px.1);

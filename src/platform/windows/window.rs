@@ -4554,6 +4554,8 @@ unsafe extern "system" fn wnd_proc(
                     }
                 }
 
+                let next_tip = next_tip
+                    .or_else(|| state.shortened_tip(client_w_dip, client_h_dip, x_dip, y_dip));
                 state.update_hover_tooltip(next_tip);
                 if changed {
                     state.invalidate();

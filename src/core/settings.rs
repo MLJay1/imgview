@@ -7,6 +7,7 @@ use crate::core::config::{
     DateHeadings, FileManagerPreference, GridViews, RemoveButton, ShowVideos, StartView, TitlebarField, ToolbarItem, TrackpadZoomModifier,
     WheelBehavior,
 };
+use crate::core::fit::LongNames;
 use crate::core::menu::{MenuItem, HIDDEN_BY_DEFAULT, MENU_GROUPS};
 use crate::core::paint::{Ink, Panel, Shape, TextStyle};
 use crate::core::theme::{ColorPart, CustomColor, InterfaceTheme, Theme};
@@ -168,6 +169,7 @@ pub enum SettingsHit {
     SetDateHeadings(DateHeadings),
     SetVideos(ShowVideos),
     SetRemoveButton(RemoveButton),
+    SetLongNames(LongNames),
     SetEscapeKey(EscapeKey),
     SetTheme(InterfaceTheme),
     SetBackground(CanvasBackground),
@@ -637,6 +639,30 @@ impl Page<'_> {
                         "Off: only \"All photos\" does that",
                     );
                 }
+                let shorten = [
+                    ("Middle", LongNames::Middle),
+                    ("Start", LongNames::Start),
+                    ("End", LongNames::End),
+                    ("Each folder", LongNames::EachFolder),
+                ];
+                self.choice(
+                    "Shorten long folder names and paths",
+                    shorten.map(|(l, v)| (l, c.long_names == v, Hit::SetLongNames(v))).to_vec(),
+                );
+                self.note(match c.long_names {
+                    LongNames::Middle => {
+                        "Photos / … / Day 1: leaves out folders in between. Point at it to see all of it."
+                    }
+                    LongNames::Start => {
+                        "… / Italy / Day 1: leaves out the outer folders. Point at it to see all of it."
+                    }
+                    LongNames::End => {
+                        "Photos / 2026 / Ita…: leaves out what is at the end. Point at it to see all of it."
+                    }
+                    LongNames::EachFolder => {
+                        "Pho…s / 2026 / Hol…aly / Day 1: shortens the long names. Point at it to see all of it."
+                    }
+                });
                 let escape = [
                     ("One step back", EscapeKey::StepBack),
                     ("To the image", EscapeKey::ToImage),
@@ -1141,6 +1167,7 @@ impl AppCore {
             SettingsHit::SetGridViews(views) => config.grid_views = views,
             SettingsHit::SetStartView(view) => config.start_view = view,
             SettingsHit::SetRemoveButton(when) => config.library_remove_button = when,
+            SettingsHit::SetLongNames(how) => config.long_names = how,
             SettingsHit::SetEscapeKey(escape) => config.escape_key = escape,
             SettingsHit::SetDateHeadings(headings) => {
                 config.date_headings = headings;

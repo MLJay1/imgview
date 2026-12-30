@@ -1,4 +1,5 @@
 use crate::core::export::ExportOptions;
+use crate::core::fit::LongNames;
 use crate::core::library_folders::{merge_changes, LibraryFolders};
 use crate::core::menu::{MenuItem, HIDDEN_BY_DEFAULT};
 use crate::core::theme::{CustomColor, InterfaceTheme};
@@ -765,6 +766,8 @@ pub struct AppConfig {
     /// Folders inside them that were taken out of the library.
     pub library_hidden_folders: Vec<PathBuf>,
     pub library_remove_button: RemoveButton,
+    /// How folder names and paths are shortened in the views.
+    pub long_names: LongNames,
     /// A click on the chosen folder or album takes the choice back.
     pub library_click_deselects: bool,
     /// Before closing with images that are turned on the screen, but not in their files.
@@ -835,6 +838,7 @@ impl Default for AppConfig {
             library_folders: Vec::new(),
             library_hidden_folders: Vec::new(),
             library_remove_button: RemoveButton::default(),
+            long_names: LongNames::default(),
             library_click_deselects: false,
             ask_to_save_rotations: true,
             window_x: None,

@@ -4,6 +4,7 @@
 use crate::core::app::AppCore;
 use crate::core::catalog::{tag_nodes, toggle_nested, Facet, FacetNode, Selection};
 use crate::core::dates::date_text;
+use crate::core::fit::{fit, fit_path, text_width};
 use crate::core::folder::FilterOption;
 use crate::core::library::{section_of, visible_nodes, SidebarOutcome};
 use crate::core::metadata::MetadataWorker;
@@ -14,7 +15,7 @@ use crate::core::shot::Setting;
 use crate::core::tag_edit::TagChange;
 use crate::core::tags::tag_leaf;
 use crate::core::ui::{
-    dropdown_origin, truncate_middle, DipRect, TextKey, ToolbarIcon, TOOLBAR_HEIGHT_DIP,
+    dropdown_origin, DipRect, TextKey, ToolbarIcon, TOOLBAR_HEIGHT_DIP,
 };
 use std::collections::HashSet;
 use std::path::Path;
@@ -147,19 +148,6 @@ struct ContextBar {
     /// "+2", if there is no room for all of them.
     more: Option<(DipRect, String)>,
     clear: Option<DipRect>,
-}
-
-/// About as wide as the text is in the small font.
-fn text_width(text: &str) -> f32 {
-    text.chars()
-        .map(|c| match c {
-            'i' | 'j' | 'l' | 't' | 'f' | 'r' | 'I' | '.' | ',' | '/' | ' ' | '-' | '(' | ')' => 3.8,
-            'm' | 'w' | 'M' | 'W' => 9.6,
-            'A'..='Z' => 7.6,
-            c if c.is_ascii() => 6.4,
-            _ => 8.5,
-        })
-        .sum()
 }
 
 impl AppCore {
@@ -521,8 +509,7 @@ impl AppCore {
         p.checkbox(DipRect::new(left, r.top + 5.0, 14.0, 14.0), on);
         let left = left + 21.0;
         let right = r.right - 38.0;
-        // The renderers cut off text at the panel, not at its own box.
-        let label = truncate_middle(&node.label, ((right - left) / 6.4).max(5.0) as usize);
+        let label = fit(&node.label, TextStyle::Small, right - left, self.config.long_names);
         let ink = if on || is_hovered { Ink::Text } else { Ink::Muted };
         p.text(DipRect::new(left, r.top, right - left, ROW_H), label, TextStyle::Small, ink);
         let number = DipRect::new(right, r.top, 38.0, ROW_H);
@@ -533,20 +520,20 @@ impl AppCore {
     // Bar above the images
     // ------------------------------------------------------------------------
 
-    /// The folder the images come from: `Alps / Day 1`.
-    fn context_title(&self) -> String {
+    /// The folder the images come from, below the ones it is in.
+    fn context_title(&self) -> Vec<String> {
         let name = |p: &Path| p.file_name().unwrap_or(p.as_os_str()).to_string_lossy().into_owned();
         if self.library.is_none() {
-            return self.folder_index.folder.as_deref().map(name).unwrap_or_default();
+            return self.folder_index.folder.as_deref().map(name).into_iter().collect();
         }
         if let Some(album) = self.chosen().album {
-            return match self.missing_in_album() {
+            return vec![match self.missing_in_album() {
                 Some((_, missing)) => format!("Album: {album} ({} not found)", missing.len()),
                 None => format!("Album: {album}"),
-            };
+            }];
         }
         let chosen = self.chosen().folder;
-        let Some(folder) = chosen else { return "All photos".to_string() };
+        let Some(folder) = chosen else { return vec!["All photos".to_string()] };
         let root = self.config.library_folders.iter().find(|root| folder.starts_with(root));
         let mut parts: Vec<String> = folder
             .ancestors()
@@ -554,7 +541,7 @@ impl AppCore {
             .map(name)
             .collect();
         parts.reverse();
-        parts.join(" / ")
+        parts
     }
 
     fn choices(&self) -> Vec<(String, Choice)> {
@@ -597,17 +584,18 @@ impl AppCore {
         let end = rect.right - PAD - if any { CLEAR_W + GAP } else { 0.0 };
         // The folder may take half of the bar if there is anything else to show.
         let room = (end - left - PAD) * if any { 0.5 } else { 1.0 };
-        let title = truncate_middle(&self.context_title(), (room / 7.4).max(5.0) as usize);
-        // The title font is larger.
-        let title_w = (text_width(&title) * 1.25 + 4.0).min(room.max(20.0));
+        let room = room.max(20.0);
+        let title =
+            fit_path(&self.context_title(), TextStyle::Title, room - 4.0, self.config.long_names);
+        let title_w = (text_width(&title, TextStyle::Title) + 4.0).min(room);
         let title_rect = DipRect::new(left + PAD, top, title_w, CONTEXT_BAR_H);
         let y = top + (CONTEXT_BAR_H - CHIP_H) * 0.5;
         let mut x = title_rect.right + GAP * 2.0;
         let mut chips: Vec<(DipRect, String, Choice)> = Vec::new();
         let count = choices.len();
         for (i, (label, choice)) in choices.into_iter().enumerate() {
-            let label = truncate_middle(&label, 28);
-            let w = text_width(&label) + 32.0;
+            let label = fit(&label, TextStyle::Small, 180.0, self.config.long_names);
+            let w = text_width(&label, TextStyle::Small) + 32.0;
             let spare = if i + 1 < count { MORE_W } else { 0.0 };
             if x + w + spare > end {
                 break;
@@ -620,6 +608,13 @@ impl AppCore {
             (hidden > 0).then(|| (DipRect::new(x, y, MORE_W - 4.0, CHIP_H), format!("+{hidden}")));
         let clear = any.then(|| DipRect::new(rect.right - PAD - CLEAR_W, y, CLEAR_W, CHIP_H));
         Some(ContextBar { rect, title: (title_rect, title), chips, more, clear })
+    }
+
+    /// The whole path, if the bar shows only a part of it at this place.
+    pub(crate) fn shortened_title(&self, client_w_dip: f32, x: f32, y: f32) -> Option<(Vec<String>, DipRect)> {
+        let (rect, shown) = self.context_bar(client_w_dip)?.title;
+        let folders = self.context_title();
+        (rect.contains(x, y) && folders.join(" / ") != shown).then_some((folders, rect))
     }
 
     fn bar_hit(&self, client_w_dip: f32, x: f32, y: f32) -> Option<BarHit> {

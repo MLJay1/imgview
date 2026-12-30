@@ -14,6 +14,7 @@ pub mod dates;
 pub mod decode;
 pub mod duplicates;
 pub mod export;
+pub mod fit;
 pub mod folder;
 pub mod histogram;
 pub mod library;

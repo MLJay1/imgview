@@ -10,6 +10,7 @@ use crate::core::catalog::{
 };
 use crate::core::config::{Action, AppConfig, RemoveButton};
 use crate::core::dates::date_text;
+use crate::core::fit::{fit, fit_path, text_width};
 use crate::core::library_folders::{Added, FolderMoves, LibraryFolders};
 use crate::core::menu::{MenuCommand, MenuEntry};
 use crate::core::metadata::MetadataWorker;
@@ -18,7 +19,7 @@ use crate::core::overview::{FileOp, FileOpKind, OVERVIEW_BAR_HEIGHT_DIP};
 use crate::core::popup::PopupOutcome;
 use crate::core::thumb_cache::decode_cached_thumbnail;
 use crate::core::thumbnails::{decode_overview_thumbnail, DecodedThumbnail};
-use crate::core::ui::{truncate_middle, DipRect, TOOLBAR_HEIGHT_DIP};
+use crate::core::ui::{truncate_middle, DipRect, TooltipState, TOOLBAR_HEIGHT_DIP};
 use crate::core::video::is_video;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -278,6 +279,10 @@ impl Layout {
 /// Left edge of the text of a tree entry; the arrow is before it.
 fn text_left(row: DipRect, depth: u8) -> f32 {
     row.left + 18.0 + f32::from(depth.min(8)) * INDENT
+}
+
+fn node_label(node: &FacetNode) -> String {
+    if node.offline { format!("{} (not available)", node.label) } else { node.label.clone() }
 }
 
 fn quoted_name(folder: &Path) -> String {
@@ -1082,12 +1087,7 @@ impl AppCore {
                 Row::Node(node) => {
                     let on = library.selection.contains(&node.facet);
                     let hit = SidebarHit::Node(node.facet.clone());
-                    let label = if node.offline {
-                        format!("{} (not available)", node.label)
-                    } else {
-                        node.label.clone()
-                    };
-                    self.sidebar_entry(&mut p, r, node.depth, &label, Some(node.count), on, &hit);
+                    self.sidebar_entry(&mut p, r, node.depth, &node_label(node), Some(node.count), on, &hit);
                     if node.has_children {
                         let arrow = if library.expanded.contains(&node.facet) { "▾" } else { "▸" };
                         let left = text_left(r, node.depth) - 15.0;
@@ -1147,6 +1147,67 @@ impl AppCore {
         Some(p)
     }
 
+    fn has_remove_button(&self, hit: &SidebarHit) -> bool {
+        self.config.library_remove_button != RemoveButton::Off
+            && matches!(hit, SidebarHit::Node(Facet::Folder(_)))
+    }
+
+    /// Width for the name of a sidebar entry. The number is centered in 44 to its right.
+    fn entry_room(&self, r: DipRect, depth: u8, count: Option<usize>, hit: &SidebarHit) -> f32 {
+        let button = if self.has_remove_button(hit) { 22.0 } else { 4.0 };
+        let number = count.map_or(0.0, |n| {
+            22.0 + text_width(&n.to_string(), TextStyle::SmallCenter) * 0.5 + 6.0
+        });
+        (r.right - button - number - text_left(r, depth)).max(20.0)
+    }
+
+    /// Tells the whole name or path where the mouse points at one that had to be shortened.
+    pub fn shortened_tip(&self, client_w_dip: f32, client_h_dip: f32, x: f32, y: f32) -> Option<TooltipState> {
+        if self.is_over_popup(client_w_dip, client_h_dip, x, y) {
+            return None;
+        }
+        let (folders, rect) = if self.is_over_sidebar(client_w_dip, client_h_dip, x, y) {
+            self.shortened_entry(client_h_dip, x, y)?
+        } else {
+            self.shortened_title(client_w_dip, x, y)?
+        };
+        // The renderers draw it centered in a box of this size.
+        let width = client_w_dip - 40.0;
+        Some(TooltipState {
+            text: fit_path(&folders, TextStyle::SmallCenter, width, self.config.long_names),
+            anchor_x_dip: (rect.left + rect.right) * 0.5,
+            anchor_y_dip: rect.bottom - 4.0,
+            below: true,
+        })
+    }
+
+    fn shortened_entry(&self, client_h_dip: f32, x: f32, y: f32) -> Option<(Vec<String>, DipRect)> {
+        let library = self.library.as_ref()?;
+        let layout = self.sidebar_layout(client_h_dip);
+        if !layout.list.contains(x, y) {
+            return None;
+        }
+        let rows = library.rows(!self.config.library_folders.is_empty(), &self.albums);
+        let index = ((y - layout.list.top + library.scroll) / ROW_H).floor() as usize;
+        let (depth, name, count, hit) = match rows.get(index)? {
+            Row::Album(album) => {
+                let hit = SidebarHit::Saved(Entry::Album(album.name.clone()));
+                (0, album.name.clone(), Some(album.images.len()), hit)
+            }
+            Row::Search(search) => {
+                let hit = SidebarHit::Saved(Entry::Search(search.name.clone()));
+                (0, search.name.clone(), None, hit)
+            }
+            Row::Node(node) => {
+                (node.depth, node_label(node), Some(node.count), SidebarHit::Node(node.facet.clone()))
+            }
+            Row::All | Row::Caption(..) | Row::Hint(_) => return None,
+        };
+        let rect = layout.row(index, library.scroll);
+        let room = self.entry_room(rect, depth, count, &hit);
+        (text_width(&name, TextStyle::Small) > room).then(|| (vec![name], rect))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn sidebar_entry(
         &self,
@@ -1165,13 +1226,10 @@ impl AppCore {
         }
         let left = text_left(r, depth);
         let ink = if on || hovered { Ink::Text } else { Ink::Muted };
-        // The renderers cut off text at the panel, not at its own box.
-        let room = ((r.right - 58.0 - left) / 6.4).max(3.0) as usize;
-        let label = truncate_middle(label, room);
-        p.text(DipRect::new(left, r.top, r.right - 54.0 - left, ROW_H), label, TextStyle::Small, ink);
-        let has_button = self.config.library_remove_button != RemoveButton::Off
-            && matches!(hit, SidebarHit::Node(Facet::Folder(_)));
-        let right = if has_button { 22.0 } else { 4.0 };
+        let room = self.entry_room(r, depth, count, hit);
+        let label = fit(label, TextStyle::Small, room, self.config.long_names);
+        p.text(DipRect::new(left, r.top, room, ROW_H), label, TextStyle::Small, ink);
+        let right = if self.has_remove_button(hit) { 22.0 } else { 4.0 };
         let number = DipRect::new(r.right - right - 44.0, r.top, 44.0, ROW_H);
         p.shapes.push(Shape::Text {
             rect: number,
