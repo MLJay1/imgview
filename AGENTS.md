@@ -37,8 +37,16 @@ Rust image viewer. Shared code in `src/core`, thin backends in `src/platform/{wi
 - Bug fixes and data-safety code get a test. Don't test trivial code, and don't repeat a
   check that passed if nothing changed since.
 - Never open windows, take focus, or use the clipboard or Recycle Bin on the user's
-  desktop. Use tests or a hidden desktop.
+  desktop. Use tests or a hidden desktop. `L` (show in file manager) reaches the user's file
+  manager even from there.
 - Say what wasn't tested. Linux is only compiled here, never run.
+
+## Commits
+- Commit finished work to `main` without asking, once the checks above pass. No branches:
+  one person works here, and uncommitted work piled up over several tasks.
+- One topic per commit, before starting the next. Leave out changes you didn't make.
+- Push and publish versions only when asked. `v1.2.3-beta.1` becomes a pre-release,
+  `v1.2.3` the version recommended to everyone.
 
 ## Changing this file
 - Add a rule only if it prevents a mistake that happened or saves measurable time.
