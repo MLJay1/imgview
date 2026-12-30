@@ -28,15 +28,16 @@ pub fn may_hide(shown: &ImageRatingMeta, hidden: &ImageRatingMeta) -> bool {
     hidden == shown || *hidden == ImageRatingMeta::default()
 }
 
-/// Every RAW file with exactly one camera image of the same name next to it: `(image, raw)`.
-fn find_pairs(items: &[PathBuf]) -> Vec<(&PathBuf, &PathBuf)> {
+/// Every RAW file with exactly one camera image of the same name next to it: places of
+/// `(image, raw)` in the list.
+pub fn find_pairs(items: &[PathBuf]) -> Vec<(usize, usize)> {
     #[derive(Default)]
-    struct Group<'a> {
-        images: Vec<&'a PathBuf>,
-        raws: Vec<&'a PathBuf>,
+    struct Group {
+        images: Vec<usize>,
+        raws: Vec<usize>,
     }
     let mut groups: HashMap<(&Path, String), Group> = HashMap::new();
-    for path in items {
+    for (i, path) in items.iter().enumerate() {
         let is_raw = is_raw_extension(path);
         if !is_raw && !is_camera_image(path) {
             continue;
@@ -45,7 +46,7 @@ fn find_pairs(items: &[PathBuf]) -> Vec<(&PathBuf, &PathBuf)> {
         let stem = stem.to_string_lossy();
         let stem = if cfg!(windows) { stem.to_lowercase() } else { stem.into_owned() };
         let group = groups.entry((folder, stem)).or_default();
-        if is_raw { group.raws.push(path) } else { group.images.push(path) }
+        if is_raw { group.raws.push(i) } else { group.images.push(i) }
     }
     groups
         .into_values()
@@ -56,33 +57,33 @@ fn find_pairs(items: &[PathBuf]) -> Vec<(&PathBuf, &PathBuf)> {
         .collect()
 }
 
-/// Which files to show for which hidden ones. The image that is open is never the hidden one.
-/// If the list depends on metadata, only pairs whose metadata is known are combined.
+/// Which files to show for which hidden ones, as places in `items`; `pairs` are those found by
+/// `find_pairs`. The image that is open is never the hidden one. If the list depends on metadata,
+/// only pairs whose metadata is known are combined.
 pub fn combine_pairs(
     items: &[PathBuf],
+    pairs: &[(usize, usize)],
     ratings: &HashMap<PathBuf, ImageRatingMeta>,
     needs_metadata: bool,
     active: Option<&Path>,
-) -> HashMap<PathBuf, PathBuf> {
-    let mut out = HashMap::new();
-    for (image, raw) in find_pairs(items) {
-        let hideable = |shown: &PathBuf, hidden: &PathBuf| match (ratings.get(shown), ratings.get(hidden)) {
+) -> Vec<(usize, usize)> {
+    let choose = |&(image, raw): &(usize, usize)| {
+        let rating = |i: usize| ratings.get(&items[i]);
+        let hideable = |shown, hidden| match (rating(shown), rating(hidden)) {
             (Some(shown), Some(hidden)) => may_hide(shown, hidden),
             _ => !needs_metadata,
         };
         // The image, unless only the RAW has been rated.
-        let order = if active == Some(raw.as_path()) {
+        let order = if active == Some(items[raw].as_path()) {
             [Some((raw, image)), None]
-        } else if active == Some(image.as_path()) {
+        } else if active == Some(items[image].as_path()) {
             [Some((image, raw)), None]
         } else {
             [Some((image, raw)), Some((raw, image))]
         };
-        if let Some((shown, hidden)) = order.into_iter().flatten().find(|(s, h)| hideable(s, h)) {
-            out.insert(shown.clone(), hidden.clone());
-        }
-    }
-    out
+        order.into_iter().flatten().find(|&(shown, hidden)| hideable(shown, hidden))
+    };
+    pairs.iter().filter_map(choose).collect()
 }
 
 /// File name for display; `IMG_1.JPG + CR3` for a pair.
@@ -108,6 +109,11 @@ impl FolderIndex {
     /// Images in the folder, before filtering. Pairs and closed stacks count once.
     pub fn total(&self) -> usize {
         self.all_items.len() - self.pairs.len() - self.stacks.hidden_count() - self.hidden_videos
+    }
+
+    /// How many of `total` are videos.
+    pub fn total_videos(&self) -> usize {
+        self.all_items.videos() - self.hidden_videos
     }
 }
 
@@ -266,6 +272,10 @@ mod tests {
         let mut core = core_with(dir, &files);
         assert_eq!(shown(&core)[..2], ["a.JPG + CR3", "b.jpg"]);
         assert_eq!((core.folder_index.items.len(), core.folder_index.total()), (8, 8));
+        // What is known about the list is found out again when it changes.
+        core.folder_index.all_items.push(dir.join("b.cr3"));
+        rebuild(&mut core, None);
+        assert_eq!(shown(&core)[1], "b.jpg + cr3");
 
         let (jpg, raw) = (dir.join("a.JPG"), dir.join("a.CR3"));
         for (jpg_stars, raw_stars, expect) in [

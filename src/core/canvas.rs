@@ -96,6 +96,16 @@ impl ViewTransform {
         }
     }
 
+    /// The EXIF Orientation tag that means this transform.
+    pub fn to_exif(self) -> u16 {
+        (1..=8).find(|&value| Self::from_exif(value) == self).unwrap_or(1)
+    }
+
+    /// What takes this transform back.
+    pub const fn inverse(self) -> Self {
+        Self { m11: self.m11, m12: self.m21, m21: self.m12, m22: self.m22 }
+    }
+
     /// Composes `self` followed by `next` (`p' = (p * self) * next`).
     #[inline]
     pub const fn then(self, next: Self) -> Self {

@@ -1,8 +1,10 @@
 use crate::core::cr3::{read_tiff_u16 as read_u16_e, read_tiff_u32 as read_u32_e};
+use crate::core::canvas::ViewTransform;
 use crate::core::decode::contain_decoder_panic;
 use crate::core::tags::{
     label_in, read_tags, tags_in, write_label, write_tags, ColorLabel, KeepRule, TagSet,
 };
+use crate::core::turns::write_turn;
 use crate::core::video::{is_media, is_video};
 use crate::core::xmp::{declaration, tag_len, Rdf, UNREADABLE_XMP};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -163,7 +165,7 @@ pub fn percent_to_rating(pct: u16) -> u8 {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ContainerKind {
+pub(super) enum ContainerKind {
     Jpeg,
     Png,
     Webp,
@@ -172,7 +174,7 @@ enum ContainerKind {
     Unsupported,
 }
 
-fn detect_container(bytes: &[u8]) -> ContainerKind {
+pub(super) fn detect_container(bytes: &[u8]) -> ContainerKind {
     if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
         ContainerKind::Jpeg
     } else if bytes.len() >= 8 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
@@ -371,6 +373,7 @@ pub fn patch_xmp_packet(existing: Option<&str>, meta: ImageRatingMeta) -> String
 // Zero-Offset-Shift EXIF TIFF IFD0 Reader & Patcher (preserves MakerNotes!)
 // ============================================================================
 
+const TAG_EXIF_ORIENTATION: u16 = 0x0112;
 const TAG_EXIF_RATING: u16 = 0x4746;
 const TAG_EXIF_RATING_PERCENT: u16 = 0x4749;
 const TAG_EXIF_XP_KEYWORDS: u16 = 0x9C9E;
@@ -487,13 +490,16 @@ fn read_xp_keywords(tiff: &[u8]) -> Vec<String> {
 
 /// The EXIF block for `meta`: rating fields updated, and tags that are gone also taken out of
 /// Explorer's own list, which it would otherwise keep showing.
-fn patch_exif(existing: Option<&[u8]>, meta: &ImageRatingMeta) -> Vec<u8> {
+fn patch_exif(existing: Option<&[u8]>, meta: &ImageRatingMeta, with_orientation: bool) -> Vec<u8> {
     let mut tiff = match existing {
         // Tag and label edits need no new directory for a rating that hasn't changed.
         Some(old) if read_exif_rating(old).unwrap_or(0) == meta.rating => old.to_vec(),
         _ => patch_exif_tiff(existing, meta.rating),
     };
     drop_xp_keywords(&mut tiff, &meta.tags);
+    if with_orientation && let Some(turnable) = with_ifd0_values(&tiff, &[(TAG_EXIF_ORIENTATION, 1)]) {
+        tiff = turnable;
+    }
     tiff
 }
 
@@ -529,6 +535,40 @@ fn drop_xp_keywords(tiff: &mut [u8], tags: &TagSet) {
     }
 }
 
+/// Appends a copy of IFD0 that has these values, so that no existing offset moves. `None` if the
+/// block is damaged.
+fn with_ifd0_values(src: &[u8], values: &[(u16, u16)]) -> Option<Vec<u8>> {
+    let le = match src.get(..4)? {
+        [b'I', b'I', 0x2A, 0x00] => true,
+        [b'M', b'M', 0x00, 0x2A] => false,
+        _ => return None,
+    };
+    let ifd0 = read_u32_e(src.get(..8)?, 4, le) as usize;
+    let count = usize::from(read_u16_e(src.get(ifd0..ifd0.checked_add(2)?)?, 0, le));
+    let entries_end = ifd0 + 2 + count * 12;
+    let next_ifd = read_u32_e(src.get(entries_end..entries_end.checked_add(4)?)?, 0, le);
+    let mut entries: Vec<(u16, [u8; 12])> = src[ifd0 + 2..entries_end]
+        .chunks_exact(12)
+        .filter_map(|raw| Some((read_u16_e(raw, 0, le), raw.try_into().ok()?)))
+        .filter(|(tag, _)| values.iter().all(|(new, _)| new != tag))
+        .collect();
+    entries.extend(values.iter().map(|&(tag, value)| (tag, make_short_ifd_entry(tag, value, le))));
+    entries.sort_by_key(|(tag, _)| *tag);
+
+    let mut out = Vec::with_capacity(src.len() + entries.len() * 12 + 7);
+    out.extend_from_slice(src);
+    if out.len() % 2 != 0 {
+        out.push(0);
+    }
+    let new_ifd0 = out.len() as u32;
+    write_u32_e(&mut out, 4, new_ifd0, le);
+    let count = entries.len() as u16;
+    out.extend_from_slice(&if le { count.to_le_bytes() } else { count.to_be_bytes() });
+    out.extend(entries.iter().flat_map(|(_, raw)| raw));
+    out.extend_from_slice(&if le { next_ifd.to_le_bytes() } else { next_ifd.to_be_bytes() });
+    Some(out)
+}
+
 /// Patches `EXIF:Rating` (`0x4746`) and `EXIF:RatingPercent` (`0x4749`) into an EXIF TIFF blob
 /// WITHOUT shifting any existing byte offsets, preserving ExifIFD, GPSIFD, MakerNotes, and IFD1!
 pub fn patch_exif_tiff(existing: Option<&[u8]>, rating: u8) -> Vec<u8> {
@@ -554,7 +594,6 @@ pub fn patch_exif_tiff(existing: Option<&[u8]>, rating: u8) -> Vec<u8> {
                 {
                     let mut rating_off = None;
                     let mut pct_off = None;
-                    let mut entries: Vec<(u16, [u8; 12])> = Vec::with_capacity(count + 2);
                     for i in 0..count {
                         let off = ifd0_off + 2 + i * 12;
                         let tag = read_u16_e(src, off, le);
@@ -568,11 +607,6 @@ pub fn patch_exif_tiff(existing: Option<&[u8]>, rating: u8) -> Vec<u8> {
                         {
                             pct_off = Some(off);
                         }
-                        if tag != TAG_EXIF_RATING && tag != TAG_EXIF_RATING_PERCENT {
-                            let mut raw = [0u8; 12];
-                            raw.copy_from_slice(&src[off..off + 12]);
-                            entries.push((tag, raw));
-                        }
                     }
 
                     // Fast path: both SHORT entries already exist -> overwrite inline in place!
@@ -583,39 +617,10 @@ pub fn patch_exif_tiff(existing: Option<&[u8]>, rating: u8) -> Vec<u8> {
                         return out;
                     }
 
-                    // Append a brand-new IFD0 at the end of the TIFF buffer so ZERO existing offsets move!
-                    let next_ifd_off = read_u32_e(src, entries_end, le);
-                    entries.push((TAG_EXIF_RATING, make_short_ifd_entry(TAG_EXIF_RATING, r_val, le)));
-                    entries.push((
-                        TAG_EXIF_RATING_PERCENT,
-                        make_short_ifd_entry(TAG_EXIF_RATING_PERCENT, pct_val, le),
-                    ));
-                    entries.sort_by_key(|(tag, _)| *tag);
-
-                    let mut out = Vec::with_capacity(src.len() + 2 + entries.len() * 12 + 6);
-                    out.extend_from_slice(src);
-                    if out.len() % 2 != 0 {
-                        out.push(0);
+                    let values = [(TAG_EXIF_RATING, r_val), (TAG_EXIF_RATING_PERCENT, pct_val)];
+                    if let Some(out) = with_ifd0_values(src, &values) {
+                        return out;
                     }
-                    let new_ifd0_off = out.len() as u32;
-                    write_u32_e(&mut out, 4, new_ifd0_off, le);
-
-                    let count_bytes = if le {
-                        (entries.len() as u16).to_le_bytes()
-                    } else {
-                        (entries.len() as u16).to_be_bytes()
-                    };
-                    out.extend_from_slice(&count_bytes);
-                    for (_, raw) in entries {
-                        out.extend_from_slice(&raw);
-                    }
-                    let next_bytes = if le {
-                        next_ifd_off.to_le_bytes()
-                    } else {
-                        next_ifd_off.to_be_bytes()
-                    };
-                    out.extend_from_slice(&next_bytes);
-                    return out;
                 }
             }
         }
@@ -688,12 +693,12 @@ fn read_jpeg_exif_xmp(bytes: &[u8]) -> (Option<Vec<u8>>, Option<String>) {
     (exif, xmp)
 }
 
-fn write_jpeg_metadata(bytes: &[u8], meta: &ImageRatingMeta) -> Result<Vec<u8>, String> {
+fn write_jpeg_metadata(bytes: &[u8], meta: &ImageRatingMeta, with_orientation: bool) -> Result<Vec<u8>, String> {
     if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
         return Err("Invalid JPEG header".into());
     }
     let (old_exif, old_xmp) = read_jpeg_exif_xmp(bytes);
-    let new_tiff = patch_exif(old_exif.as_deref(), meta);
+    let new_tiff = patch_exif(old_exif.as_deref(), meta, with_orientation);
     let new_xmp = try_patch_xmp_packet(old_xmp.as_deref(), meta)?;
 
     // No room left in the 64 KiB segment for a new IFD0: at least keep the existing tags in step.
@@ -944,12 +949,12 @@ fn read_png_exif_xmp(bytes: &[u8]) -> (Option<Vec<u8>>, Option<String>) {
     (exif, xmp)
 }
 
-fn write_png_metadata(bytes: &[u8], meta: &ImageRatingMeta) -> Result<Vec<u8>, String> {
+fn write_png_metadata(bytes: &[u8], meta: &ImageRatingMeta, with_orientation: bool) -> Result<Vec<u8>, String> {
     if bytes.len() < 8 || &bytes[0..8] != b"\x89PNG\r\n\x1a\n" {
         return Err("Invalid PNG signature".into());
     }
     let (old_exif, old_xmp) = read_png_exif_xmp(bytes);
-    let new_tiff = patch_exif(old_exif.as_deref(), meta);
+    let new_tiff = patch_exif(old_exif.as_deref(), meta, with_orientation);
     let new_xmp = try_patch_xmp_packet(old_xmp.as_deref(), meta)?;
 
     let mut itxt_data = Vec::with_capacity(PNG_XMP_KEYWORD.len() + 5 + new_xmp.len());
@@ -1062,12 +1067,12 @@ fn push_riff_chunk(out: &mut Vec<u8>, fourcc: &[u8; 4], data: &[u8]) {
     }
 }
 
-fn write_webp_metadata(bytes: &[u8], meta: &ImageRatingMeta) -> Result<Vec<u8>, String> {
+fn write_webp_metadata(bytes: &[u8], meta: &ImageRatingMeta, with_orientation: bool) -> Result<Vec<u8>, String> {
     if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
         return Err("Invalid WebP header".into());
     }
     let (old_exif, old_xmp) = read_webp_exif_xmp(bytes);
-    let new_tiff = patch_exif(old_exif.as_deref(), meta);
+    let new_tiff = patch_exif(old_exif.as_deref(), meta, with_orientation);
     let new_xmp = try_patch_xmp_packet(old_xmp.as_deref(), meta)?;
 
     let mut chunks: Vec<([u8; 4], Vec<u8>)> = Vec::new();
@@ -1300,7 +1305,7 @@ fn write_jxl_metadata(
     match kind {
         ContainerKind::JxlBare => {
             // Losslessly wrap the bare JXL codestream into a standard ISOBMFF JXL container.
-            let new_tiff = patch_exif(None, meta);
+            let new_tiff = patch_exif(None, meta, false);
             let new_xmp = try_patch_xmp_packet(None, meta)?;
 
             let mut exif_box_payload = Vec::with_capacity(4 + new_tiff.len());
@@ -1317,7 +1322,7 @@ fn write_jxl_metadata(
         }
         ContainerKind::JxlContainer => {
             let (old_exif, old_xmp) = read_jxl_exif_xmp(bytes);
-            let new_tiff = patch_exif(old_exif.as_deref(), meta);
+            let new_tiff = patch_exif(old_exif.as_deref(), meta, false);
             let new_xmp = try_patch_xmp_packet(old_xmp.as_deref(), meta)?;
 
             let mut exif_box_payload = Vec::with_capacity(4 + new_tiff.len());
@@ -1756,7 +1761,7 @@ fn notify_shell_item_updated(path: &Path) {
 type FileStamp = (u64, std::time::SystemTime);
 
 /// `None` if the file does not exist (or can't be examined).
-fn file_stamp(path: &Path) -> Option<FileStamp> {
+pub(super) fn file_stamp(path: &Path) -> Option<FileStamp> {
     let m = fs::metadata(path).ok()?;
     Some((m.len(), m.modified().ok()?))
 }
@@ -1897,7 +1902,7 @@ fn create_replacement(target: &Path, tmp: &Path) -> std::io::Result<fs::File> {
 /// `before` is the state of `target` when its content was read (`None`: it did not exist). If that
 /// has changed, nothing is written and the error is `CHANGED_MEANWHILE`.
 #[cfg(windows)]
-fn atomic_write_file(
+pub(super) fn atomic_write_file(
     target: &Path,
     new_bytes: &[u8],
     preserve_mtime: bool,
@@ -2045,7 +2050,7 @@ pub fn remove_stale_temp_files(files: Vec<PathBuf>) {
 /// 3. Restore extended attributes, original permissions and optional `mtime` via `set_modified()`
 /// 4. Atomically `fs::rename()` over target and best-effort fsync parent dir
 #[cfg(not(windows))]
-fn atomic_write_file(
+pub(super) fn atomic_write_file(
     target: &Path,
     new_bytes: &[u8],
     preserve_mtime: bool,
@@ -2131,7 +2136,7 @@ fn atomic_write_file(
 
 /// Everything in an image file except the metadata that a rating edit rewrites, which is the first
 /// block of each kind. `None` if the file can't be taken apart.
-fn untouched_parts(kind: ContainerKind, bytes: &[u8]) -> Option<Vec<&[u8]>> {
+pub(super) fn untouched_parts(kind: ContainerKind, bytes: &[u8]) -> Option<Vec<&[u8]>> {
     let mut parts = Vec::new();
     let mut pos;
     let (mut exif_seen, mut xmp_seen) = (false, false);
@@ -2234,7 +2239,7 @@ fn untouched_parts(kind: ContainerKind, bytes: &[u8]) -> Option<Vec<&[u8]>> {
     Some(parts)
 }
 
-fn read_exif_xmp(kind: ContainerKind, bytes: &[u8]) -> (Option<Vec<u8>>, Option<String>) {
+pub(super) fn read_exif_xmp(kind: ContainerKind, bytes: &[u8]) -> (Option<Vec<u8>>, Option<String>) {
     match kind {
         ContainerKind::Jpeg => read_jpeg_exif_xmp(bytes),
         ContainerKind::Png => read_png_exif_xmp(bytes),
@@ -2276,11 +2281,12 @@ fn rewrite_metadata(
     kind: ContainerKind,
     bytes: &[u8],
     meta: &ImageRatingMeta,
+    with_orientation: bool,
 ) -> Result<Vec<u8>, String> {
     let updated = match kind {
-        ContainerKind::Jpeg => write_jpeg_metadata(bytes, meta)?,
-        ContainerKind::Png => write_png_metadata(bytes, meta)?,
-        ContainerKind::Webp => write_webp_metadata(bytes, meta)?,
+        ContainerKind::Jpeg => write_jpeg_metadata(bytes, meta, with_orientation)?,
+        ContainerKind::Png => write_png_metadata(bytes, meta, with_orientation)?,
+        ContainerKind::Webp => write_webp_metadata(bytes, meta, with_orientation)?,
         _ => write_jxl_metadata(bytes, kind, meta)?,
     };
     check_rewritten(kind, bytes, &updated, meta)?;
@@ -2291,8 +2297,26 @@ fn rewrite_metadata(
 pub fn embed_metadata(bytes: &[u8], meta: &ImageRatingMeta) -> Result<Vec<u8>, String> {
     match detect_container(bytes) {
         ContainerKind::Unsupported => Err("This format can't hold ratings and tags".into()),
-        kind => rewrite_metadata(kind, bytes, meta),
+        kind => rewrite_metadata(kind, bytes, meta, false),
     }
+}
+
+/// `bytes`, the content of `path`, with an EXIF orientation that says "as stored". Ratings and tags
+/// stay as they are for `path`; as with every edit, those from a sidecar are taken over.
+pub(super) fn add_orientation(path: &Path, kind: ContainerKind, bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let (exif, xmp) = read_exif_xmp(kind, bytes);
+    let meta = with_sidecar_fallback(path, exif.as_deref(), xmp.as_deref())
+        .map_err(|e| format!("Cannot read existing XMP sidecar: {e}"))?;
+    rewrite_metadata(kind, bytes, &meta, true)
+}
+
+/// Whether two versions of an image have the same ratings and tags.
+pub(super) fn same_metadata(kind: ContainerKind, a: &[u8], b: &[u8]) -> bool {
+    let meta = |bytes| {
+        let (exif, xmp) = read_exif_xmp(kind, bytes);
+        embedded_meta(exif.as_deref(), xmp.as_deref())
+    };
+    meta(a) == meta(b)
 }
 
 /// Applies `edit` to the metadata the file holds right now.
@@ -2334,7 +2358,7 @@ fn try_write_image_metadata(
         let stored = with_sidecar_fallback(path, exif.as_deref(), xmp.as_deref())
             .map_err(|e| format!("Cannot read existing XMP sidecar: {e}"))?;
         let meta = &edit.apply(&stored);
-        let updated = rewrite_metadata(kind, &bytes, meta)?;
+        let updated = rewrite_metadata(kind, &bytes, meta, false)?;
         atomic_write_file(path, &updated, preserve_mtime, before)?;
         return Ok(WriteOutcome::WrittenEmbedded);
     }
@@ -2388,6 +2412,12 @@ pub enum MetadataEvent {
         path: PathBuf,
         outcome: Result<WriteOutcome, String>,
     },
+    /// Answer to `MetadataWorker::enqueue_turn`.
+    Turned {
+        path: PathBuf,
+        turn: ViewTransform,
+        result: Result<(), String>,
+    },
 }
 
 /// Rating of `path` from `cache`, reading the file's header right now if it isn't cached yet.
@@ -2411,13 +2441,17 @@ pub fn cached_or_read_rating(
 const MAX_QUEUED_READS: usize = 4096;
 
 struct WriteJob {
-    edit: MetaEdit,
+    edit: Option<MetaEdit>,
+    /// How the image has to be turned further.
+    turn: ViewTransform,
     enable_sidecars: bool,
     preserve_mtime: bool,
 }
 
 struct WorkerInner {
     write_order: VecDeque<PathBuf>,
+    /// Changes to many files at once, written when nothing else is waiting.
+    write_later: VecDeque<PathBuf>,
     write_jobs: HashMap<PathBuf, WriteJob>,
     read_queue: VecDeque<PathBuf>,
     queued_reads: HashSet<PathBuf>,
@@ -2478,6 +2512,20 @@ pub fn should_report_watch_file(file_name: &str, recent_self_write: &RecentSelfW
 /// Dedicated serial background metadata worker:
 /// - Coalesces rapid writes to the same file so UI never blocks and writes never race
 /// - Serializes async metadata reads behind pending writes so reads never return stale values
+impl WorkerInner {
+    /// `false` if something was waiting for this file already, and the edit was added to it.
+    fn add_edit(&mut self, path: PathBuf, edit: MetaEdit, enable_sidecars: bool, preserve_mtime: bool) -> bool {
+        let (edit, turn, is_new) = match self.write_jobs.remove(&path) {
+            Some(WriteJob { edit: Some(waiting), turn, .. }) => (waiting.then(edit), turn, false),
+            Some(WriteJob { edit: None, turn, .. }) => (edit, turn, false),
+            None => (edit, ViewTransform::IDENTITY, true),
+        };
+        let job = WriteJob { edit: Some(edit), turn, enable_sidecars, preserve_mtime };
+        self.write_jobs.insert(path, job);
+        is_new
+    }
+}
+
 pub struct MetadataWorker {
     inner: Arc<(Mutex<WorkerInner>, Condvar)>,
     join: Option<std::thread::JoinHandle<()>>,
@@ -2493,6 +2541,7 @@ impl MetadataWorker {
         let inner = Arc::new((
             Mutex::new(WorkerInner {
                 write_order: VecDeque::new(),
+                write_later: VecDeque::new(),
                 write_jobs: HashMap::new(),
                 read_queue: VecDeque::new(),
                 queued_reads: HashSet::new(),
@@ -2521,12 +2570,19 @@ impl MetadataWorker {
                                 guard.writing_path = Some(path.clone());
                                 break Some(Task::Write(path, job));
                             }
-                            if guard.shutdown {
-                                break None;
-                            }
-                            if let Some(path) = guard.read_queue.pop_front() {
+                            if !guard.shutdown
+                                && let Some(path) = guard.read_queue.pop_front()
+                            {
                                 guard.queued_reads.remove(&path);
                                 break Some(Task::Read(path));
+                            }
+                            if let Some(path) = guard.write_later.pop_front() {
+                                let Some(job) = guard.write_jobs.remove(&path) else { continue };
+                                guard.writing_path = Some(path.clone());
+                                break Some(Task::Write(path, job));
+                            }
+                            if guard.shutdown {
+                                break None;
                             }
                             guard = cv.wait(guard).unwrap();
                         }
@@ -2554,21 +2610,26 @@ impl MetadataWorker {
                             }
                             // The file is only touched by the final atomic replace, so a panic
                             // while building the new bytes leaves the original intact.
-                            let outcome = contain_decoder_panic(
-                                Err("Unexpected metadata layout; file left unchanged".to_string()),
-                                || {
+                            const PANICKED: &str = "Unexpected metadata layout; file left unchanged";
+                            let outcome = job.edit.as_ref().map(|edit| {
+                                contain_decoder_panic(Err(PANICKED.to_string()), || {
                                     write_image_metadata(
                                         &path,
-                                        &job.edit,
+                                        edit,
                                         job.enable_sidecars,
                                         job.preserve_mtime,
                                     )
-                                },
-                            );
+                                })
+                            });
+                            let turned = (!job.turn.is_identity()).then(|| {
+                                contain_decoder_panic(Err(PANICKED.to_string()), || {
+                                    write_turn(&path, job.turn)
+                                })
+                            });
                             if let Some(ref name) = file_name {
                                 record_self_write(&recent_self_write, name);
                             }
-                            if let Ok(WriteOutcome::WrittenSidecar(ref sp)) = outcome
+                            if let Some(Ok(WriteOutcome::WrittenSidecar(ref sp))) = outcome
                                 && let Some(sname) = sp.file_name()
                             {
                                 record_self_write(&recent_self_write, &sname.to_string_lossy());
@@ -2576,7 +2637,12 @@ impl MetadataWorker {
                                 record_self_write(&recent_self_write, sname);
                             }
                             inner_bg.0.lock().unwrap().writing_path = None;
-                            on_event(MetadataEvent::Written { path, outcome });
+                            if let Some(outcome) = outcome {
+                                on_event(MetadataEvent::Written { path: path.clone(), outcome });
+                            }
+                            if let Some(result) = turned {
+                                on_event(MetadataEvent::Turned { path, turn: job.turn, result });
+                            }
                         }
                         Task::Read(path) => match read_metadata_contained(&path) {
                             Some(meta) => on_event(MetadataEvent::Read { path, meta }),
@@ -2672,21 +2738,40 @@ impl MetadataWorker {
     ) {
         let (lock, cv) = &*self.inner;
         let mut guard = lock.lock().unwrap();
-        let edit = match guard.write_jobs.remove(&path) {
-            Some(waiting) => waiting.edit.then(edit),
-            None => {
-                guard.write_order.push_back(path.clone());
-                edit
+        if guard.add_edit(path.clone(), edit, enable_sidecars, preserve_mtime) {
+            guard.write_order.push_back(path);
+        }
+        cv.notify_one();
+    }
+
+    /// The same for many files. Reading and single edits go first, so that the app stays usable.
+    pub fn enqueue_writes_later(
+        &self,
+        edits: impl Iterator<Item = (PathBuf, MetaEdit)>,
+        enable_sidecars: bool,
+        preserve_mtime: bool,
+    ) {
+        let (lock, cv) = &*self.inner;
+        let mut guard = lock.lock().unwrap();
+        for (path, edit) in edits {
+            if guard.add_edit(path.clone(), edit, enable_sidecars, preserve_mtime) {
+                guard.write_later.push_back(path);
             }
-        };
-        guard.write_jobs.insert(
-            path,
-            WriteJob {
-                edit,
-                enable_sidecars,
-                preserve_mtime,
-            },
-        );
+        }
+        cv.notify_one();
+    }
+
+    /// Turns the image in the file further. Follows after a rating that is still waiting.
+    pub fn enqueue_turn(&self, path: PathBuf, turn: ViewTransform) {
+        let (lock, cv) = &*self.inner;
+        let mut guard = lock.lock().unwrap();
+        if let Some(waiting) = guard.write_jobs.get_mut(&path) {
+            waiting.turn = waiting.turn.then(turn);
+            return;
+        }
+        guard.write_order.push_back(path.clone());
+        let job = WriteJob { edit: None, turn, enable_sidecars: false, preserve_mtime: false };
+        guard.write_jobs.insert(path, job);
         cv.notify_one();
     }
 }
@@ -2855,9 +2940,9 @@ mod tests {
             let old = fs::read(&path).unwrap();
             let kind = detect_container(&old);
             let new = match kind {
-                ContainerKind::Jpeg => write_jpeg_metadata(&old, &four()),
-                ContainerKind::Png => write_png_metadata(&old, &four()),
-                _ => write_webp_metadata(&old, &four()),
+                ContainerKind::Jpeg => write_jpeg_metadata(&old, &four(), false),
+                ContainerKind::Png => write_png_metadata(&old, &four(), false),
+                _ => write_webp_metadata(&old, &four(), false),
             }
             .unwrap();
             check_rewritten(kind, &old, &new, &four()).unwrap();
@@ -2983,7 +3068,7 @@ mod tests {
             crafted.extend_from_slice(&orig_png[pos..chunk_end]);
             pos = chunk_end;
         }
-        let patched = write_png_metadata(&crafted, &four()).unwrap();
+        let patched = write_png_metadata(&crafted, &four(), false).unwrap();
         check_rewritten(ContainerKind::Png, &crafted, &patched, &four()).unwrap();
         assert!(patched.windows(7).any(|w| w == b"keep-me"));
         let fctl_pos = patched.windows(4).position(|w| w == b"fcTL").unwrap();
@@ -3151,7 +3236,7 @@ mod tests {
         let entry = mpf_header + 26 + 16 + 8;
         jpg[entry..entry + 4].copy_from_slice(&((preview_at - mpf_header) as u32).to_le_bytes());
 
-        let out = write_jpeg_metadata(&jpg, &ImageRatingMeta { rating: 3, pick_label: PICK_NONE, ..Default::default() })
+        let out = write_jpeg_metadata(&jpg, &ImageRatingMeta { rating: 3, pick_label: PICK_NONE, ..Default::default() }, false)
             .unwrap();
         let find = |needle: &[u8]| out.windows(needle.len()).position(|w| w == needle);
         let header = find(b"MPF\0").unwrap() + 4;
@@ -3193,7 +3278,7 @@ mod tests {
         }
         push_png_chunk(&mut png, b"IDAT", &[]);
         push_png_chunk(&mut png, b"IEND", &[]);
-        assert!(rewrite_metadata(ContainerKind::Png, &png, &four()).is_err());
+        assert!(rewrite_metadata(ContainerKind::Png, &png, &four(), false).is_err());
 
         // Neither is a sidecar that can't be read taken for "unrated".
         let raw = dir.join("b.cr3");
@@ -3219,7 +3304,7 @@ mod tests {
         let compressed = [PNG_XMP_KEYWORD, &[0, 1, 0, 0, 0, 0x78, 0x9C]].concat();
         push_png_chunk(&mut png, b"iTXt", &compressed);
         push_png_chunk(&mut png, b"IEND", &[]);
-        assert!(write_png_metadata(&png, &meta).is_err());
+        assert!(write_png_metadata(&png, &meta, false).is_err());
     }
 
     #[test]
@@ -3234,7 +3319,7 @@ mod tests {
         jpg.extend_from_slice(&((payload.len() + 2) as u16).to_be_bytes());
         jpg.extend_from_slice(&payload);
         jpg.extend_from_slice(&[0xFF, 0xD9]);
-        assert!(write_jpeg_metadata(&jpg, &ImageRatingMeta::default()).is_err());
+        assert!(write_jpeg_metadata(&jpg, &ImageRatingMeta::default(), false).is_err());
 
         let dir = temp_test_dir("bad_sidecar");
         let raw = dir.join("a.cr3");
@@ -3540,10 +3625,10 @@ mod tests {
             tags: TagSet::new(t.iter().map(|t| t.to_string())),
             ..Default::default()
         };
-        assert_eq!(patch_exif(Some(&tiff), &keep(&["Old", "Animals/Owl"])), tiff);
-        let one = patch_exif(Some(&tiff), &keep(&["Animals/Owl"]));
+        assert_eq!(patch_exif(Some(&tiff), &keep(&["Old", "Animals/Owl"]), false), tiff);
+        let one = patch_exif(Some(&tiff), &keep(&["Animals/Owl"]), false);
         assert_eq!(read_xp_keywords(&one), ["Owl"]);
         assert!(one.len() == tiff.len() && one.ends_with(b"rest"));
-        assert!(read_xp_keywords(&patch_exif(Some(&tiff), &keep(&[]))).is_empty());
+        assert!(read_xp_keywords(&patch_exif(Some(&tiff), &keep(&[]), false)).is_empty());
     }
 }

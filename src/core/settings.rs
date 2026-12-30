@@ -3,7 +3,7 @@
 
 use crate::core::app::AppCore;
 use crate::core::config::{
-    toggle_in, AccentColor, Action, AppConfig, CanvasBackground, DoubleClickAction,
+    toggle_in, AccentColor, Action, AppConfig, CanvasBackground, DoubleClickAction, EscapeKey,
     DateHeadings, FileManagerPreference, GridViews, RemoveButton, ShowVideos, StartView, TitlebarField, ToolbarItem, TrackpadZoomModifier,
     WheelBehavior,
 };
@@ -61,6 +61,8 @@ impl SettingsTab {
 pub enum Switch {
     SingleInstance,
     StartViewForImages,
+    ClickDeselects,
+    AskRotations,
     Toasts,
     Checkerboard,
     Loop,
@@ -85,6 +87,8 @@ impl Switch {
         match self {
             Self::SingleInstance => c.single_instance,
             Self::StartViewForImages => c.start_view_for_images,
+            Self::ClickDeselects => c.library_click_deselects,
+            Self::AskRotations => c.ask_to_save_rotations,
             Self::Toasts => c.show_toasts,
             Self::Checkerboard => c.checkerboard_transparency,
             Self::Loop => c.gallery_overflow,
@@ -109,6 +113,8 @@ impl Switch {
         match self {
             Self::SingleInstance => c.single_instance = on,
             Self::StartViewForImages => c.start_view_for_images = on,
+            Self::ClickDeselects => c.library_click_deselects = on,
+            Self::AskRotations => c.ask_to_save_rotations = on,
             Self::Toasts => c.show_toasts = on,
             Self::Checkerboard => c.checkerboard_transparency = on,
             Self::Loop => c.gallery_overflow = on,
@@ -162,6 +168,7 @@ pub enum SettingsHit {
     SetDateHeadings(DateHeadings),
     SetVideos(ShowVideos),
     SetRemoveButton(RemoveButton),
+    SetEscapeKey(EscapeKey),
     SetTheme(InterfaceTheme),
     SetBackground(CanvasBackground),
     SetAccent(AccentColor),
@@ -623,7 +630,26 @@ impl Page<'_> {
                         when.map(|(l, v)| (l, shown == v, Hit::SetRemoveButton(v))).to_vec(),
                     );
                     self.note("A right-click on a folder removes it as well. Files are never touched.");
+                    self.switch(
+                        c,
+                        Switch::ClickDeselects,
+                        "Library: click the chosen folder to show all photos",
+                        "Off: only \"All photos\" does that",
+                    );
                 }
+                let escape = [
+                    ("One step back", EscapeKey::StepBack),
+                    ("To the image", EscapeKey::ToImage),
+                    ("Nothing", EscapeKey::Off),
+                ];
+                self.choice(
+                    "Esc",
+                    escape.map(|(l, v)| (l, c.escape_key == v, Hit::SetEscapeKey(v))).to_vec(),
+                );
+                self.note(
+                    "One step back: out of fullscreen, then from an image to the view you opened it in. \
+                     Esc always closes menus and clears the selection first.",
+                );
                 let videos = [
                     ("Hide", ShowVideos::Off),
                     ("In the library", ShowVideos::Library),
@@ -863,6 +889,13 @@ impl Page<'_> {
                     Switch::KeepFileDate,
                     "Keep the file date when rating",
                     "Otherwise a rated image counts as modified today",
+                );
+                self.heading("Rotated images");
+                self.switch(
+                    c,
+                    Switch::AskRotations,
+                    "Ask to save rotations before closing",
+                    "Otherwise rotations that haven't been saved are dropped",
                 );
                 #[cfg(windows)]
                 {
@@ -1108,6 +1141,7 @@ impl AppCore {
             SettingsHit::SetGridViews(views) => config.grid_views = views,
             SettingsHit::SetStartView(view) => config.start_view = view,
             SettingsHit::SetRemoveButton(when) => config.library_remove_button = when,
+            SettingsHit::SetEscapeKey(escape) => config.escape_key = escape,
             SettingsHit::SetDateHeadings(headings) => {
                 config.date_headings = headings;
                 self.folder_index.follow_config(&self.config);
@@ -1311,7 +1345,7 @@ mod tests {
                 ],
             ),
             (SettingsTab::Toolbar, vec![Switch::Toolbar]),
-            (SettingsTab::Files, vec![Switch::Sidecars, Switch::KeepFileDate]),
+            (SettingsTab::Files, vec![Switch::Sidecars, Switch::KeepFileDate, Switch::AskRotations]),
         ];
         for (tab, switches) in all {
             for switch in switches {

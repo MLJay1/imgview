@@ -1,5 +1,6 @@
+use crate::core::canvas::ViewTransform;
 use crate::core::decode::{
-    decode_file_progressive, decode_file_with_mode, try_decode_fast_scrub_preview, DecodeMode,
+    decode_file_progressive, decode_file_with_mode, has_fast_scrub_preview, try_decode_fast_scrub_preview, DecodeMode,
     DecodedImage,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -107,19 +108,32 @@ impl DecodedRamCache {
                 keep.push(c.key.path);
                 continue;
             }
-            let compact = c.want_compact && !self.no_compact.contains(&c.key.path);
+            let has_preview = !self.no_compact.contains(&c.key.path);
+            let mut compact = c.want_compact && has_preview;
             let cached = self
                 .entries
                 .get(&c.key)
                 .filter(|img| compact || !img.meta.is_progressive_preview);
-            let size = match cached {
+            let mut size = match cached {
                 Some(img) => img.bgra.len(),
                 None if compact => COMPACT_PREVIEW_ESTIMATE_BYTES,
                 None => *self.full_bytes.get(&c.key).unwrap_or(&self.last_full_bytes),
             };
             // The next image is always worth having, however large it is.
             if rank > 0 && size > budget {
-                continue;
+                // For another a preview still helps.
+                if cached.is_some() || compact || !has_preview || !has_fast_scrub_preview(&c.key.path) {
+                    continue;
+                }
+                (compact, size) = (true, COMPACT_PREVIEW_ESTIMATE_BYTES);
+                if size > budget {
+                    continue;
+                }
+                if self.entries.contains_key(&c.key) {
+                    budget -= size;
+                    keep.push(c.key.path);
+                    continue;
+                }
             }
             budget = budget.saturating_sub(size);
             keep.push(c.key.path.clone());
@@ -229,6 +243,18 @@ impl DecodedRamCache {
         self.total_bytes += size;
         self.entries.insert(key.clone(), img);
         self.lru.push_back(key);
+    }
+
+    /// The image file has been turned; its pixels are still the same.
+    pub fn turn_path(&mut self, path: &Path, turn: ViewTransform) {
+        let keys: Vec<CacheKey> = self.entries.keys().filter(|k| k.path == path).cloned().collect();
+        for key in keys {
+            // A copy would be as large as the image, so it is read again if someone else has it.
+            match self.entries.get_mut(&key).and_then(Arc::get_mut) {
+                Some(img) => img.meta.base_orientation = img.meta.base_orientation.then(turn),
+                None => drop(self.take(&key)),
+            }
+        }
     }
 
     pub fn remove_path(&mut self, path: &Path) {
@@ -813,6 +839,16 @@ impl DecodeScheduler {
         guard.prefetch_queue.clear();
     }
 
+    /// Loads one more image in advance, before the neighbours.
+    pub fn load_ahead(&self, key: CacheKey, generation: u64) {
+        let mut guard = self.sync.lock.lock().unwrap();
+        let job = InFlightKey { key: key.clone(), compact: false };
+        if !guard.in_flight.contains(&job) {
+            guard.prefetch_queue.push_front(PrefetchJob { key, compact_cr3: false, generation });
+            self.sync.prefetch_cv.notify_all();
+        }
+    }
+
     pub fn schedule_prefetch(&self, requests: Vec<PrefetchRequest>, generation: u64) {
         let mut guard = self.sync.lock.lock().unwrap();
         guard.prefetch_queue.clear();
@@ -1013,6 +1049,29 @@ mod tests {
         }
         assert!(last_round < 5, "still decoding in round {last_round}");
         assert!(cache.contains_full(&key(0)));
+    }
+
+    #[test]
+    fn a_neighbour_too_large_for_the_cache_is_replaced_by_its_preview() {
+        let photo = 100 * 1024 * 1024;
+        let mut cache = DecodedRamCache::new(photo * 2);
+        let key = |i: usize| CacheKey::new(format!("{i}.jpg").into(), DecodeMode::FastPreview);
+        cache.last_full_bytes = photo;
+        let candidates = || {
+            let candidate = |i| PrefetchCandidate { key: key(i), want_compact: false, in_vram: i == 1 };
+            (0..4).map(candidate).collect::<Vec<_>>()
+        };
+        let (requests, keep) = cache.plan_prefetch(candidates());
+        let asked: Vec<bool> = requests.iter().map(|r| r.compact_cr3).collect();
+        assert_eq!((asked, keep.len()), (vec![false, false], 3), "two photos fill the cache exactly");
+        cache.max_bytes -= 1;
+        let (requests, _) = cache.plan_prefetch(candidates());
+        assert_eq!(requests.iter().map(|r| r.compact_cr3).collect::<Vec<_>>(), [false, true, true]);
+        for r in requests.into_iter().skip(1) {
+            cache.insert(r.key, dummy_img(8, false, true), None);
+        }
+        let (requests, keep) = cache.plan_prefetch(candidates());
+        assert_eq!((requests.len(), keep.len()), (1, 4), "previews are not loaded twice");
     }
 
     #[test]

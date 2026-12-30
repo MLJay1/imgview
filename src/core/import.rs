@@ -1087,8 +1087,7 @@ impl AppCore {
         PopupOutcome::Redraw
     }
 
-    /// The answer to `PopupOutcome::AskFolder`.
-    pub fn import_folder_chosen(&mut self, folder: PathBuf) {
+    pub(crate) fn import_folder_chosen(&mut self, folder: PathBuf) {
         let folder = self.config.library().respell(folder);
         let Some(state) = self.import_state() else { return };
         if state.asking_for_source {

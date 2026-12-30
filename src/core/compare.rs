@@ -351,6 +351,15 @@ impl AppCore {
         }
     }
 
+    /// The image file has been turned.
+    pub(crate) fn turn_compared(&mut self, path: &Path, turn: ViewTransform) {
+        for pane in self.compare.iter_mut().flat_map(|c| &mut c.panes) {
+            if pane.path == path && let PaneImage::Ready { orientation, .. } = &mut pane.image {
+                *orientation = orientation.then(turn);
+            }
+        }
+    }
+
     /// Size and orientation as shown, if the image is loaded.
     fn shown_size(&self, pane: &Pane) -> Option<((u32, u32), ViewTransform)> {
         let PaneImage::Ready { size, orientation, .. } = &pane.image else { return None };
@@ -468,6 +477,7 @@ impl AppCore {
             }
             Action::EditTags
             | Action::UndoMetadata
+            | Action::SaveRotations
             | Action::ToggleFullscreen
             | Action::ToggleAlwaysOnTop
             | Action::CloseWindow => CompareOutcome::Normal,

@@ -9,8 +9,10 @@ use crate::core::browse::{BrowseState, CONTEXT_BAR_H};
 use crate::core::cache::{CacheKey, DecodedRamCache, DEFAULT_RAM_CACHE_BYTES};
 use crate::core::canvas::{CanvasCamera, ViewTransform, ViewportRect};
 use crate::core::compare::{CompareState, LABEL_H};
-use crate::core::config::{Action, AppConfig, KeyChord, ShowVideos, StartView};
-use crate::core::decode::{is_raw_extension, DecodedAnimation, DecodeMode, ImageMeta};
+use crate::core::config::{Action, AppConfig, EscapeKey, KeyChord, ShowVideos, StartView};
+use crate::core::decode::{
+    has_fast_scrub_preview, is_cr3_extension, is_raw_extension, DecodedAnimation, DecodeMode, ImageMeta,
+};
 use crate::core::duplicates::DuplicateSearch;
 use crate::core::export::{ExportJob, ExportState};
 use crate::core::import::{ImportJob, ImportPopup};
@@ -19,6 +21,7 @@ use crate::core::histogram::HistogramData;
 use crate::core::library::LibraryCore;
 use crate::core::library_folders::LibraryFolders;
 use crate::core::toast::ToastState;
+use crate::core::turns::{can_store_turn, TurnsBeingSaved};
 use crate::core::metadata::{
     cached_or_read_rating, record_self_write, supports_embedded_metadata, ImageRatingMeta,
     MetaEdit, MetadataEvent, MetadataWorker, RecentSelfWrite, UndoStep, WriteOutcome,
@@ -32,6 +35,7 @@ use crate::core::popup::TaskSender;
 use crate::core::rename::RenameState;
 use crate::core::settings::SettingsState;
 use crate::core::tag_picker::TagPickerState;
+use crate::core::tag_edit::TagEdits;
 use crate::core::tags::ColorLabel;
 use crate::core::thumbnails::ThumbnailScheduler;
 use crate::core::video::is_video;
@@ -49,7 +53,13 @@ use std::time::{Duration, Instant};
 
 pub const SETTLE_HQ_DELAY_MS: u64 = 60;
 pub const PREFETCH_PROMOTE_DELAY_MS: u64 = 50;
-pub const RAPID_SCRUB_WINDOW_MS: u64 = 180;
+/// Steps closer together than this only show previews, like a key held down. Someone tapping the key
+/// is slower, and then two images can be loaded completely in advance.
+pub const RAPID_SCRUB_WINDOW_MS: u64 = 70;
+/// The mouse has to rest on an image of the strip for this long before it is loaded in advance.
+pub const HOVER_LOAD_DELAY_MS: u64 = 50;
+/// Steps closer together than this are likely to go on.
+const QUICK_STEP: Duration = Duration::from_millis(450);
 pub const TOOLTIP_DELAY_MS: u64 = 450;
 pub const TITLEBAR_THROTTLE_MS: u64 = 50;
 /// How often the overview catches up with ratings still being read from disk.
@@ -191,8 +201,14 @@ pub struct MetaEventEffects {
     pub redraw: bool,
     pub update_title: bool,
     pub toast: Option<String>,
+    /// Shown with a button for `AppCore::undo_from_toast`.
+    pub undo_toast: Option<String>,
     pub warning: Option<String>,
     pub start_pending_file_op: Option<FileOp>,
+    /// This image file has been turned: turn what the renderer has of it, and get a new thumbnail.
+    pub turned: Option<(PathBuf, ViewTransform)>,
+    /// Everything is saved that the window was waiting for before closing.
+    pub close: bool,
 }
 
 /// Side effects of processing externally changed files reported by `FolderWatcher`.
@@ -224,7 +240,10 @@ pub struct AppCore {
     /// Per-image view-only rotations & flips remembered within this folder session.
     /// See `UndoStep::id`.
     pub(crate) last_edit_id: u64,
+    /// How images are turned on the screen, on top of what their files say.
     pub user_transforms: HashMap<PathBuf, ViewTransform>,
+    pub turns_being_saved: TurnsBeingSaved,
+    pub tag_edits: TagEdits,
     /// Per-image RAW direct demosaic toggles remembered within this folder session.
     pub raw_demosaic_toggled: HashSet<PathBuf>,
     /// True while an async `D` RAW demosaic is actively running for the current image.
@@ -233,6 +252,10 @@ pub struct AppCore {
     pub last_nav_dir: i8,
     /// Timestamp of the last `open_path` switch (used to detect rapid arrow-key scrubbing).
     pub last_open_time: Instant,
+    /// Time between the last two images.
+    step_gap: Duration,
+    /// Loaded because the mouse is on it in the strip.
+    pub hover_load: Option<CacheKey>,
     /// True while dispatching an auto-repeating key press.
     pub key_auto_repeat: bool,
     pub decode_generation: u64,
@@ -293,6 +316,9 @@ pub struct AppCore {
     pub last_titlebar_update: Instant,
     pub titlebar_dirty: bool,
     pub overview: Option<Box<OverviewCore>>,
+    /// The image was picked in a grid, or there was none to begin with: Esc leads back to the grid,
+    /// not to the image.
+    pub grid_is_home: bool,
     /// Replaces the folder as the source of images while it is open.
     pub library: Option<Box<LibraryCore>>,
     /// Waits until changed ratings are saved before starting a batch file operation.
@@ -312,6 +338,7 @@ impl AppCore {
         initial_path: Option<PathBuf>,
         loading_initial: bool,
     ) -> Self {
+        let grid_is_home = initial_path.is_none();
         Self {
             ram_cache: DecodedRamCache::new(DEFAULT_RAM_CACHE_BYTES),
             folder_index: FolderIndex::new(&config),
@@ -326,10 +353,14 @@ impl AppCore {
             undo_stacks: HashMap::new(),
             last_edit_id: 0,
             user_transforms: HashMap::new(),
+            turns_being_saved: TurnsBeingSaved::default(),
+            tag_edits: TagEdits::default(),
             raw_demosaic_toggled: HashSet::new(),
             demosaicing_current: false,
             last_nav_dir: 1,
             last_open_time: Instant::now() - Duration::from_secs(10),
+            step_gap: Duration::from_secs(10),
+            hover_load: None,
             key_auto_repeat: false,
             decode_generation: 1,
             loading_initial,
@@ -381,6 +412,7 @@ impl AppCore {
             last_titlebar_update: Instant::now(),
             titlebar_dirty: false,
             overview: None,
+            grid_is_home,
             library: None,
             pending_file_op: None,
             failed_writes: HashSet::new(),
@@ -517,7 +549,13 @@ impl AppCore {
             .map(|a| (self.anim_frame_idx + 1, a.frames.len()))
     }
 
+    /// The title of the window, with a `*` while there is something to save.
     pub fn format_current_title(&self) -> String {
+        let title = self.plain_title();
+        if self.unsaved_turns() > 0 { format!("*{title}") } else { title }
+    }
+
+    fn plain_title(&self) -> String {
         if let Some(compare) = &self.compare {
             return format!("Comparing {} images", compare.count());
         }
@@ -688,10 +726,28 @@ impl AppCore {
         self.resort_shown();
     }
 
+    /// Whether Esc closes the open grid. Otherwise it leaves fullscreen.
+    pub fn escape_closes_grid(&self) -> bool {
+        match self.config.escape_key {
+            EscapeKey::StepBack => !self.grid_is_home && !self.fullscreen,
+            EscapeKey::ToImage => true,
+            EscapeKey::Off => false,
+        }
+    }
+
+    /// Whether Esc leads from the image back to the grid it was picked in.
+    pub fn escape_opens_grid(&self) -> bool {
+        self.config.escape_key == EscapeKey::StepBack
+            && self.grid_is_home
+            && self.overview.is_none()
+            && (self.library.is_some()
+                || self.folder_index.folder.is_some() && self.config.grid_views.has_overview())
+    }
+
     /// Call as soon as a grid is closed.
     pub fn grid_closed(&mut self) {
         self.folder_index.show_videos = false;
-        if self.folder_index.all_items.iter().any(|p| is_video(p)) {
+        if self.folder_index.all_items.videos() > 0 {
             self.resort_shown();
         }
     }
@@ -883,7 +939,7 @@ impl AppCore {
             status: status_text(
                 (ov.ui.selected_count(), self.stacked_behind_selection()),
                 self.folder_index.items.len(),
-                self.folder_index.total(),
+                (self.folder_index.total(), self.folder_index.total_videos()),
                 ov.ratings_left,
             ),
             empty_text: self.overview_empty_text(),
@@ -997,6 +1053,55 @@ impl AppCore {
         }
     }
 
+    /// Call when another image is opened. Returns whether they pass by too quickly to load them
+    /// completely.
+    pub fn note_step(&mut self) -> bool {
+        self.step_gap = std::mem::replace(&mut self.last_open_time, Instant::now()).elapsed();
+        self.key_auto_repeat || self.step_gap < Duration::from_millis(RAPID_SCRUB_WINDOW_MS)
+    }
+
+    /// The mouse rests on an image in the strip: a click will most likely follow, and then it should
+    /// be there at once. Returns what to load for that.
+    pub fn hovered_to_load(&mut self) -> Option<CacheKey> {
+        let path = self.folder_index.items.get(self.gallery_state.hovered_index?)?;
+        let key = CacheKey::new(path.clone(), self.decode_mode_for(path));
+        if key.mode != DecodeMode::FastPreview
+            || is_video(path)
+            || self.current_path.as_ref() == Some(path)
+            || self.ram_cache.contains_full(&key)
+        {
+            return None;
+        }
+        self.hover_load = Some(key.clone());
+        Some(key)
+    }
+
+    /// The mouse has left that image again.
+    pub fn forget_hovered(&mut self) {
+        let Some(key) = self.hover_load.take() else { return };
+        let near = self.folder_index.prefetch_neighbors_directional(
+            PREFETCH_AHEAD,
+            self.last_nav_dir,
+            self.config.gallery_overflow,
+        );
+        if !near.contains(&key.path) {
+            self.ram_cache.take(&key);
+        }
+    }
+
+    /// Whether a small preview is enough for the neighbour at place `rank` in the order of
+    /// `prefetch_neighbors_directional`: the next one, the one before, and those further ahead.
+    pub fn preloads_preview(&self, path: &Path, mode: DecodeMode, rank: usize, rapid_scrub: bool) -> bool {
+        let is_far = match rank {
+            0 => false,
+            // Large, and mostly still in the memory of the graphics card.
+            1 => is_cr3_extension(path),
+            2 => self.step_gap >= QUICK_STEP,
+            _ => true,
+        };
+        mode == DecodeMode::FastPreview && (rapid_scrub || is_far) && has_fast_scrub_preview(path)
+    }
+
     /// Clears per-folder caches on folder switch so memory never grows unboundedly and returning
     /// to an earlier folder never applies stale ratings over external edits.
     pub fn clear_per_folder_state(&mut self, meta_worker: &MetadataWorker) {
@@ -1004,7 +1109,8 @@ impl AppCore {
             .retain(|p, _| meta_worker.has_pending_write_for(p));
         self.unreadable_ratings.clear();
         self.undo_stacks.clear();
-        self.user_transforms.clear();
+        // Those that can be saved are still waiting for that.
+        self.user_transforms.retain(|path, turn| !turn.is_identity() && can_store_turn(path));
         self.raw_demosaic_toggled.clear();
         self.recent_histograms.clear();
         self.ram_cache.clear_folder_history();
@@ -1125,7 +1231,7 @@ impl AppCore {
     }
 
     /// Whether the files must be left alone at the moment. Exports and imports only read them.
-    fn edits_blocked(&self, file_op_busy: bool) -> bool {
+    pub(crate) fn edits_blocked(&self, file_op_busy: bool) -> bool {
         let only_reads = self.running_export.is_some() || self.running_import.is_some();
         (file_op_busy && !only_reads) || self.pending_file_op.is_some()
     }
@@ -1420,7 +1526,12 @@ impl AppCore {
                     fx.redraw = true;
                     fx.update_title = self.current_path.as_ref() == Some(&path);
                 }
+                let stops_file_op =
+                    outcome.is_err() && self.pending_file_op.as_ref().is_some_and(|op| op.paths.contains(&path));
+                // A change of many files reports its problems at the end.
+                let is_reported = self.tag_written(&path, &outcome, &mut fx);
                 match &outcome {
+                    _ if is_reported && !stops_file_op => {}
                     Ok(WriteOutcome::SkippedSidecarsDisabled) => {
                         fx.toast = Some(
                             "Cannot embed metadata in this format — enable XMP sidecars in Settings"
@@ -1428,11 +1539,7 @@ impl AppCore {
                         );
                     }
                     Err(err) => {
-                        if self
-                            .pending_file_op
-                            .as_ref()
-                            .is_some_and(|op| op.paths.contains(&path))
-                        {
+                        if stops_file_op {
                             self.pending_file_op = None;
                             fx.warning = Some(format!(
                                 "File operation cancelled — rating not saved: {err}"
@@ -1443,13 +1550,16 @@ impl AppCore {
                     }
                     Ok(WriteOutcome::WrittenEmbedded | WriteOutcome::WrittenSidecar(_)) => {}
                 }
-                if self.pending_file_op.is_some()
-                    && !meta_worker.has_pending_writes()
-                    && let Some(op) = self.pending_file_op.take()
-                {
-                    fx.start_pending_file_op = Some(*op);
-                }
             }
+            MetadataEvent::Turned { path, turn, result } => {
+                self.turn_written(path, turn, result, &mut fx);
+            }
+        }
+        if self.pending_file_op.is_some()
+            && !meta_worker.has_pending_writes()
+            && let Some(op) = self.pending_file_op.take()
+        {
+            fx.start_pending_file_op = Some(*op);
         }
         fx
     }

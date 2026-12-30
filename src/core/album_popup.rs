@@ -3,18 +3,20 @@
 
 use crate::core::albums::{path_key, Entry, SearchFor};
 use crate::core::app::AppCore;
-use crate::core::catalog::{Facet, Selection};
+use crate::core::catalog::Selection;
 use crate::core::library::{LibraryCommand, SidebarOutcome};
 use crate::core::overview::{plural, FileOp, FileOpKind};
 use crate::core::paint::{Ink, Panel, Shape, TextStyle};
 use crate::core::popup::PopupOutcome;
+use crate::core::tag_edit::TagPlan;
 use crate::core::tag_picker::{check_row, match_rank, RowState};
 use crate::core::ui::{truncate_middle, DipRect, SearchBarState, TextKey, TOOLBAR_HEIGHT_DIP};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 const CARD_W: f32 = 340.0;
 const ROW_H: f32 = 26.0;
+const NOTE_H: f32 = 18.0;
 const VISIBLE_ROWS: usize = 8;
 
 #[derive(Debug)]
@@ -25,6 +27,8 @@ pub struct AlbumPopup {
     highlighted: usize,
     first_visible: usize,
     error: Option<String>,
+    /// Marked in the Browse panel, which opens again after "Cancel".
+    tags: Option<Vec<String>>,
 }
 
 #[derive(Debug)]
@@ -34,7 +38,9 @@ enum Kind {
     NewAlbum,
     SaveSearch(SearchFor),
     Rename(Entry),
-    Ask { question: String, answers: Vec<(String, Answer)> },
+    /// New name for one tag, or one name for several.
+    TagName(Vec<String>),
+    Ask { question: String, notes: Vec<String>, answers: Vec<(String, Answer)> },
 }
 
 #[derive(Debug, Clone)]
@@ -43,6 +49,9 @@ enum Answer {
     Delete(Entry),
     TakeOut { album: String, images: Vec<PathBuf> },
     Recycle(FileOp),
+    ChangeTags(TagPlan),
+    SaveTurns,
+    DropTurns,
 }
 
 #[derive(Debug, Clone)]
@@ -57,14 +66,21 @@ impl AlbumPopup {
     fn new(kind: Kind, text: &str) -> Self {
         let mut input = SearchBarState { query: text.to_string(), ..Default::default() };
         input.open_and_focus();
-        Self { kind, input, rows: Vec::new(), highlighted: 0, first_visible: 0, error: None }
+        Self { kind, input, rows: Vec::new(), highlighted: 0, first_visible: 0, error: None, tags: None }
     }
 
     fn row_count(&self) -> usize {
         match &self.kind {
             Kind::Pick(_) => self.rows.len(),
             Kind::Ask { answers, .. } => answers.len(),
-            Kind::NewAlbum | Kind::SaveSearch(_) | Kind::Rename(_) => 0,
+            Kind::NewAlbum | Kind::SaveSearch(_) | Kind::Rename(_) | Kind::TagName(_) => 0,
+        }
+    }
+
+    fn notes(&self) -> &[String] {
+        match &self.kind {
+            Kind::Ask { notes, .. } => notes,
+            _ => &[],
         }
     }
 
@@ -90,6 +106,7 @@ impl AlbumPopup {
 struct Layout {
     card: DipRect,
     title: DipRect,
+    notes: Vec<DipRect>,
     input: Option<DipRect>,
     rows: Vec<DipRect>,
     footer: DipRect,
@@ -100,9 +117,12 @@ fn compute_layout(popup: &AlbumPopup, client_w_dip: f32, show_toolbar: bool) -> 
     let x = (client_w_dip - w) * 0.5;
     let top = if show_toolbar { TOOLBAR_HEIGHT_DIP + 10.0 } else { 14.0 };
     let title = DipRect::new(x + 14.0, top + 8.0, w - 28.0, 22.0);
+    let notes: Vec<DipRect> = (0..popup.notes().len())
+        .map(|i| DipRect::new(title.left, title.bottom + 4.0 + i as f32 * NOTE_H, title.width(), NOTE_H))
+        .collect();
     let input =
         popup.has_input().then(|| DipRect::new(x + 12.0, title.bottom + 6.0, w - 24.0, 30.0));
-    let rows_top = input.map_or(title.bottom, |i| i.bottom) + 8.0;
+    let rows_top = input.or(notes.last().copied()).map_or(title.bottom, |i| i.bottom) + 8.0;
     // Picking has a fixed size, so that the card doesn't jump while typing.
     let shown = match popup.kind {
         Kind::Pick(_) => VISIBLE_ROWS,
@@ -113,7 +133,7 @@ fn compute_layout(popup: &AlbumPopup, client_w_dip: f32, show_toolbar: bool) -> 
         .collect();
     let footer_top = rows_top + shown as f32 * ROW_H + if shown > 0 { 10.0 } else { 4.0 };
     let footer = DipRect::new(x + 14.0, footer_top, w - 28.0, 18.0);
-    Layout { card: DipRect::new(x, top, w, footer.bottom + 6.0 - top), title, input, rows, footer }
+    Layout { card: DipRect::new(x, top, w, footer.bottom + 6.0 - top), title, notes, input, rows, footer }
 }
 
 /// "3 images", without counting the second file of RAW+JPEG pairs.
@@ -201,6 +221,15 @@ impl AppCore {
     fn confirm_album_popup(&mut self) -> PopupOutcome {
         let Some(popup) = self.album_popup.as_mut() else { return PopupOutcome::Redraw };
         let name = popup.input.query.clone();
+        if let Kind::TagName(tags) = &popup.kind {
+            let tags = tags.clone();
+            return self.tag_name_typed(&tags, &name).unwrap_or_else(|error| {
+                if let Some(popup) = self.album_popup.as_mut() {
+                    popup.error = Some(error);
+                }
+                PopupOutcome::Redraw
+            });
+        }
         let result = match &popup.kind {
             Kind::Pick(images) => {
                 let Some(row) = popup.rows.get(popup.highlighted) else {
@@ -228,10 +257,16 @@ impl AppCore {
                 }
                 renamed.map(|_| None)
             }
+            // Handled above.
+            Kind::TagName(_) => return PopupOutcome::Redraw,
             Kind::Ask { answers, .. } => {
                 let Some((_, answer)) = answers.get(popup.highlighted).cloned() else {
                     return PopupOutcome::Redraw;
                 };
+                if matches!(answer, Answer::Cancel) {
+                    self.cancel_album_popup();
+                    return PopupOutcome::Redraw;
+                }
                 self.album_popup = None;
                 return self.answered(answer);
             }
@@ -255,6 +290,15 @@ impl AppCore {
     fn answered(&mut self, answer: Answer) -> PopupOutcome {
         let result = match answer {
             Answer::Cancel => return PopupOutcome::Redraw,
+            Answer::ChangeTags(plan) => {
+                self.edit_tags(Vec::new());
+                return self.tag_change_confirmed(plan);
+            }
+            Answer::SaveTurns => return PopupOutcome::SaveTurnsAndClose,
+            Answer::DropTurns => {
+                self.user_transforms.clear();
+                return PopupOutcome::Close;
+            }
             Answer::Recycle(op) => {
                 self.delete_confirmed = true;
                 return PopupOutcome::FileOp(op);
@@ -286,6 +330,10 @@ impl AppCore {
     pub fn resume_file_op(&mut self, op: FileOp, running: bool, unsaved: bool) -> FileOpStart {
         if running || self.pending_file_op.is_some() {
             return FileOpStart::Refused("Another file operation is still running");
+        }
+        // The job knows how the images are turned on the screen, which is about to change.
+        if matches!(op.kind, FileOpKind::Export(_)) && !self.turns_being_saved.is_empty() {
+            return FileOpStart::Refused("Rotations are being saved, try again in a moment");
         }
         if unsaved {
             self.pending_file_op = Some(Box::new(op));
@@ -325,7 +373,66 @@ impl AppCore {
         answers.push((format!("Move {all}to the {bin}"), Answer::Recycle(op.clone())));
         answers.push(("Cancel".to_string(), Answer::Cancel));
         let question = format!("Delete {}?", op.describe_files());
-        self.show_album_popup(Kind::Ask { question, answers }, "");
+        self.ask(question, Vec::new(), answers);
+        true
+    }
+
+    fn ask(&mut self, question: String, notes: Vec<String>, answers: Vec<(String, Answer)>) {
+        self.show_album_popup(Kind::Ask { question, notes, answers }, "");
+    }
+
+    /// Asks for the name of tags that are to be renamed or merged.
+    pub(crate) fn ask_for_tag_name(&mut self, tags: Vec<String>) {
+        let name = tags.first().cloned().unwrap_or_default();
+        self.show_album_popup(Kind::TagName(tags.clone()), &name);
+        if let Some(popup) = self.album_popup.as_mut() {
+            popup.tags = Some(tags);
+        }
+    }
+
+    /// Without `answer` there is nothing to agree to, or not yet.
+    pub(crate) fn ask_about_tags(
+        &mut self,
+        question: String,
+        notes: Vec<String>,
+        answer: Option<(String, TagPlan)>,
+        marked: Vec<String>,
+    ) {
+        let cancel = ("Cancel".to_string(), Answer::Cancel);
+        let answer = answer.map(|(label, plan)| (label, Answer::ChangeTags(plan)));
+        self.ask(question, notes, answer.into_iter().chain([cancel]).collect());
+        if let Some(popup) = self.album_popup.as_mut() {
+            popup.tags = Some(marked);
+        }
+    }
+
+    pub(crate) fn is_asking_about_tags(&self) -> bool {
+        let popup = self.album_popup.as_deref();
+        popup.is_some_and(|p| p.tags.is_some() && matches!(p.kind, Kind::Ask { .. }))
+    }
+
+    fn cancel_album_popup(&mut self) {
+        if let Some(tags) = self.album_popup.take().and_then(|popup| popup.tags) {
+            self.edit_tags(tags);
+        }
+    }
+
+    /// Call before the window closes. `true` if the user is asked now whether to save rotations; the
+    /// answer closes the window.
+    pub fn asks_before_closing(&mut self) -> bool {
+        let count = self.unsaved_turns();
+        if count == 0 || !self.config.ask_to_save_rotations {
+            return false;
+        }
+        self.settings.open = false;
+        let what = if count == 1 { "it is" } else { "they are" };
+        let notes = vec![format!("On the screen {what} turned, in the {} not yet.", if count == 1 { "file" } else { "files" })];
+        let answers = vec![
+            ("Save and close".to_string(), Answer::SaveTurns),
+            ("Close without saving".to_string(), Answer::DropTurns),
+            ("Cancel".to_string(), Answer::Cancel),
+        ];
+        self.ask(format!("Save the rotation of {}?", plural(count)), notes, answers);
         true
     }
 
@@ -337,6 +444,9 @@ impl AppCore {
         gone: &HashSet<PathBuf>,
         moved: &[(PathBuf, PathBuf)],
     ) -> Option<String> {
+        if *kind == FileOpKind::Recycle {
+            self.tag_edits.files_deleted(gone);
+        }
         if *kind != FileOpKind::Recycle {
             return self.albums_follow(moved);
         }
@@ -350,6 +460,13 @@ impl AppCore {
         if moved.is_empty() {
             return None;
         }
+        for (from, to) in moved {
+            if let Some(turn) = self.user_transforms.remove(from) {
+                self.user_transforms.insert(to.clone(), turn);
+            }
+        }
+        let places: HashMap<&PathBuf, &PathBuf> = moved.iter().map(|(from, to)| (from, to)).collect();
+        self.tag_edits.files_moved(|path| places.get(&path.to_path_buf()).map(|to| (*to).clone()));
         let result = self.albums.follow(moved);
         self.albums_changed();
         result.err()
@@ -438,6 +555,10 @@ impl AppCore {
                 let folder = self.take_menu_folder();
                 folder.map_or(PopupOutcome::Redraw, |f| PopupOutcome::Toast(self.add_library_folder(f)))
             }
+            LibraryCommand::LocateFolder => {
+                let Some(folder) = self.locate_menu_folder() else { return PopupOutcome::Redraw };
+                PopupOutcome::AskFolder("Where is this folder now?", folder.parent().map(Into::into))
+            }
             LibraryCommand::Rename => {
                 if let Some(entry) = self.take_menu_entry() {
                     let name = entry.name().to_string();
@@ -456,7 +577,7 @@ impl AppCore {
                     (note.to_string(), Answer::Delete(entry)),
                     ("Cancel".to_string(), Answer::Cancel),
                 ];
-                self.show_album_popup(Kind::Ask { question, answers }, "");
+                self.ask(question, Vec::new(), answers);
                 PopupOutcome::Redraw
             }
             LibraryCommand::ForgetMissing => {
@@ -469,7 +590,7 @@ impl AppCore {
                     ("Cancel, the drive may not be connected".to_string(), Answer::Cancel),
                     ("Remove them from the album".to_string(), Answer::TakeOut { album, images }),
                 ];
-                self.show_album_popup(Kind::Ask { question, answers }, "");
+                self.ask(question, Vec::new(), answers);
                 PopupOutcome::Redraw
             }
             LibraryCommand::TakeOut => {
@@ -490,7 +611,7 @@ impl AppCore {
     pub(crate) fn album_popup_key(&mut self, key: &TextKey) -> PopupOutcome {
         let Some(popup) = self.album_popup.as_mut() else { return PopupOutcome::Redraw };
         match key {
-            TextKey::Escape => self.album_popup = None,
+            TextKey::Escape => self.cancel_album_popup(),
             TextKey::Up => popup.highlight(-1),
             TextKey::Down => popup.highlight(1),
             TextKey::Enter => return self.confirm_album_popup(),
@@ -555,11 +676,22 @@ impl AppCore {
                 "Name",
                 "Enter rename  •  Esc close",
             ),
+            Kind::TagName(tags) => (
+                match tags.as_slice() {
+                    [tag] => format!("Rename {}", truncate_middle(tag, 30)),
+                    _ => format!("Merge {} tags into", tags.len()),
+                },
+                "Name, for example Places/Austria",
+                "Enter next  •  Esc back",
+            ),
             Kind::Ask { question, .. } => {
                 (question.clone(), "", "\u{2191}\u{2193} Enter choose  •  Esc cancel")
             }
         };
         p.text(layout.title, title, TextStyle::Title, Ink::Text);
+        for (rect, note) in layout.notes.iter().zip(popup.notes()) {
+            p.text(*rect, note.clone(), TextStyle::Small, Ink::Muted);
+        }
         if let Some(i) = layout.input {
             let border = if popup.error.is_some() { Ink::Red } else { Ink::AccentBorder };
             p.boxed(i, 6.0, Some(Ink::Pill), Some((border, 1.2)));
@@ -595,7 +727,7 @@ impl AppCore {
                     let rect = DipRect::new(r.left + 8.0, r.top, r.width() - 16.0, r.height());
                     p.text(rect, label.clone(), TextStyle::Small, ink);
                 }
-                Kind::NewAlbum | Kind::SaveSearch(_) | Kind::Rename(_) => {}
+                Kind::NewAlbum | Kind::SaveSearch(_) | Kind::Rename(_) | Kind::TagName(_) => {}
             }
         }
         if matches!(popup.kind, Kind::Pick(_)) && popup.rows.is_empty() {
@@ -620,8 +752,4 @@ impl AppCore {
         (!missing.is_empty()).then_some((album, missing))
     }
 
-    /// Chooses an album in the sidebar, or everything if it was chosen already.
-    pub(crate) fn choose_album(&mut self, name: &str) {
-        self.choose_in_library(&Facet::Album(name.to_string()));
-    }
 }

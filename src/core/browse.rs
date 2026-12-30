@@ -2,7 +2,7 @@
 //! data, and the bar above the images that says which folder and which choices they come from.
 
 use crate::core::app::AppCore;
-use crate::core::catalog::{tag_nodes, Facet, FacetNode, Selection};
+use crate::core::catalog::{tag_nodes, toggle_nested, Facet, FacetNode, Selection};
 use crate::core::dates::date_text;
 use crate::core::folder::FilterOption;
 use crate::core::library::{section_of, visible_nodes, SidebarOutcome};
@@ -11,6 +11,7 @@ use crate::core::overview::PAD;
 use crate::core::paint::{Ink, Panel, TextStyle};
 use crate::core::popup::PopupOutcome;
 use crate::core::shot::Setting;
+use crate::core::tag_edit::TagChange;
 use crate::core::tags::tag_leaf;
 use crate::core::ui::{
     dropdown_origin, truncate_middle, DipRect, TextKey, ToolbarIcon, TOOLBAR_HEIGHT_DIP,
@@ -29,6 +30,8 @@ const INDENT: f32 = 12.0;
 /// Title and column captions.
 const HEAD_H: f32 = 56.0;
 const FOOT_H: f32 = 34.0;
+/// With buttons.
+const EDIT_FOOT_H: f32 = 66.0;
 /// Caption of each column, and what it says if there is nothing in it.
 const COLUMNS: [(&str, &str); 3] =
     [("TAGS", "No tags yet"), ("DATES", "No dates"), ("CAMERA", "No camera data")];
@@ -41,6 +44,7 @@ fn heading_of(facet: &Facet) -> Option<&'static str> {
         Facet::Range(range) => match range.setting {
             Setting::Iso => "ISO",
             Setting::Aperture => "Aperture",
+            Setting::Shutter => "Shutter speed",
             Setting::FocalLength => "Focal length",
         },
         Facet::Folder(_) | Facet::Tag(_) | Facet::Date(_) | Facet::Album(_) => return None,
@@ -68,6 +72,8 @@ pub struct BrowseState {
     min_rows: usize,
     /// Column the mouse is over.
     column: usize,
+    /// Tags to be renamed, merged or deleted. `Some` while the panel is there for that.
+    marked: Option<Vec<String>>,
     hovered: Option<BrowseHit>,
     bar_hovered: Option<BarHit>,
 }
@@ -76,6 +82,7 @@ impl BrowseState {
     pub fn close(&mut self) {
         self.open = false;
         self.nodes.clear();
+        self.marked = None;
         self.hovered = None;
         self.min_rows = 0;
     }
@@ -83,7 +90,12 @@ impl BrowseState {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum BrowseHit {
+    /// Or "Done" while tags are being marked.
     Clear,
+    EditTags,
+    /// Or merges them.
+    RenameTags,
+    DeleteTags,
     Node(Facet),
     Expander(Facet),
     Heading(&'static str),
@@ -109,6 +121,10 @@ struct Layout {
     /// The list of each column.
     lists: Vec<DipRect>,
     rows: usize,
+    /// To the right of the heading of the tags.
+    edit: Option<DipRect>,
+    /// Rename and delete, while tags are being marked.
+    buttons: Option<[DipRect; 2]>,
     footer: DipRect,
 }
 
@@ -155,6 +171,7 @@ impl AppCore {
         self.close_menus();
         self.close_popups();
         self.browse.open = true;
+        self.browse.column = 0;
         if self.library.is_none() {
             // The list fills up as the files are read.
             self.prefetch_missing_folder_metadata(meta_worker);
@@ -173,6 +190,15 @@ impl AppCore {
         self.browse.expanded.extend(newest_year);
         self.browse.expanded.extend(chosen.tags.iter().flat_map(|t| above(t)).map(Facet::Tag));
         self.browse.expanded.extend(chosen.dates.iter().flat_map(|d| above(d)).map(Facet::Date));
+    }
+
+    /// Shows the tags to choose which ones to rename, merge or delete.
+    pub(crate) fn edit_tags(&mut self, marked: Vec<String>) {
+        self.close_popups();
+        self.browse.open = true;
+        self.browse.marked = Some(marked);
+        self.browse.column = 0;
+        self.refresh_browse();
     }
 
     /// Counts the tags of the folder again after files were read or edited.
@@ -203,7 +229,7 @@ impl AppCore {
     }
 
     fn browse_columns(&self) -> usize {
-        if self.library.is_some() { COLUMNS.len() } else { 1 }
+        if self.library.is_some() && self.browse.marked.is_none() { COLUMNS.len() } else { 1 }
     }
 
     /// Entries of a column whose parents are all expanded, below their headings.
@@ -231,7 +257,8 @@ impl AppCore {
         let toolbar = self.toolbar_layout(client_w_dip);
         let (x, top) =
             dropdown_origin(&toolbar, ToolbarIcon::Browse, w, client_w_dip, self.is_toolbar_shown());
-        let room = (client_h_dip - top - HEAD_H - FOOT_H - 8.0) / ROW_H;
+        let foot_h = if self.browse.marked.is_some() { EDIT_FOOT_H } else { FOOT_H };
+        let room = (client_h_dip - top - HEAD_H - foot_h - 8.0) / ROW_H;
         let longest = (0..columns).map(|c| self.browse_rows(c).len()).max().unwrap_or(0);
         let rows = (room.max(3.0) as usize).min(longest.clamp(MIN_ROWS.max(self.browse.min_rows), MAX_ROWS));
         let list_h = rows as f32 * ROW_H;
@@ -242,9 +269,18 @@ impl AppCore {
                 DipRect::new(left, top + HEAD_H, column_w, list_h)
             })
             .collect();
-        let card = DipRect::new(x, top, w, HEAD_H + list_h + FOOT_H);
+        let is_editing = self.browse.marked.is_some();
+        let card = DipRect::new(x, top, w, HEAD_H + list_h + if is_editing { EDIT_FOOT_H } else { FOOT_H });
+        let button = |i: f32| {
+            let button_w = (w - PAD * 3.0) * 0.5;
+            DipRect::new(x + PAD + i * (button_w + PAD), card.bottom - 61.0, button_w, 26.0)
+        };
+        let has_tags = self.browse_nodes().iter().any(|n| matches!(n.facet, Facet::Tag(_)));
         Layout {
             card,
+            edit: (has_tags && !is_editing)
+                .then(|| DipRect::new(x + PAD + column_w - 44.0, top + HEAD_H - 21.0, 44.0, 18.0)),
+            buttons: is_editing.then(|| [button(0.0), button(1.0)]),
             clear: DipRect::new(card.right - PAD - 58.0, top + 8.0, 58.0, 22.0),
             lists,
             rows,
@@ -262,6 +298,17 @@ impl AppCore {
         let layout = self.browse_layout(w, h);
         if layout.clear.contains(x, y) {
             return Some(BrowseHit::Clear);
+        }
+        if layout.edit.is_some_and(|r| r.contains(x, y)) {
+            return Some(BrowseHit::EditTags);
+        }
+        if let Some([rename, delete]) = layout.buttons {
+            if rename.contains(x, y) {
+                return Some(BrowseHit::RenameTags);
+            }
+            if delete.contains(x, y) {
+                return Some(BrowseHit::DeleteTags);
+            }
         }
         let column = layout.lists.iter().position(|list| list.contains(x, y))?;
         let slot = ((y - layout.lists[column].top) / ROW_H) as usize;
@@ -299,7 +346,7 @@ impl AppCore {
     }
 
     pub fn browse_key(&mut self, key: &TextKey) -> PopupOutcome {
-        if *key == TextKey::Escape {
+        if *key == TextKey::Escape && self.browse.marked.take().is_none() {
             self.browse.close();
         }
         PopupOutcome::Redraw
@@ -308,6 +355,25 @@ impl AppCore {
     pub fn browse_click(&mut self, w: f32, h: f32, x: f32, y: f32) -> PopupOutcome {
         self.browse.min_rows = self.browse_layout(w, h).rows;
         match self.browse_hit(w, h, x, y) {
+            Some(BrowseHit::Clear) if self.browse.marked.is_some() => {
+                self.browse.marked = None;
+                PopupOutcome::Redraw
+            }
+            Some(BrowseHit::EditTags) => {
+                self.browse.marked = Some(Vec::new());
+                PopupOutcome::Redraw
+            }
+            Some(BrowseHit::RenameTags) => {
+                let tags = self.browse.marked.clone().unwrap_or_default();
+                if !tags.is_empty() {
+                    self.ask_for_tag_name(tags);
+                }
+                PopupOutcome::Redraw
+            }
+            Some(BrowseHit::DeleteTags) => match self.browse.marked.clone() {
+                Some(tags) if !tags.is_empty() => self.look_for_tags(TagChange::new(tags, None)),
+                _ => PopupOutcome::Redraw,
+            },
             Some(BrowseHit::Clear) => {
                 self.folder_index.filter.tags.clear();
                 self.clear_library_choices();
@@ -340,6 +406,10 @@ impl AppCore {
 
     /// Adds a tag, date, camera and so on to what is shown, or takes it back.
     fn choose(&mut self, facet: &Facet) -> PopupOutcome {
+        if let (Some(marked), Facet::Tag(tag)) = (&mut self.browse.marked, facet) {
+            toggle_nested(marked, tag);
+            return PopupOutcome::Redraw;
+        }
         if self.choose_in_library(facet) {
             return PopupOutcome::Redraw;
         }
@@ -354,13 +424,34 @@ impl AppCore {
         let layout = self.browse_layout(client_w_dip, client_h_dip);
         let mut p = Panel::new(layout.card);
         let title = DipRect::new(layout.card.left + PAD, layout.clear.top, 160.0, 22.0);
-        p.text(title, "Browse", TextStyle::Title, Ink::Text);
-        p.clear_button(
-            layout.clear,
-            self.is_browse_active(),
-            self.browse.hovered == Some(BrowseHit::Clear),
-        );
-        let chosen = self.chosen();
+        let is_hovered = |hit: BrowseHit| self.browse.hovered == Some(hit);
+        let marked = self.browse.marked.as_ref();
+        p.text(title, if marked.is_some() { "Edit tags" } else { "Browse" }, TextStyle::Title, Ink::Text);
+        if marked.is_some() {
+            p.pill(layout.clear, false, is_hovered(BrowseHit::Clear));
+            p.text(layout.clear, "Done", TextStyle::SmallCenter, Ink::Text);
+        } else {
+            p.clear_button(layout.clear, self.is_browse_active(), is_hovered(BrowseHit::Clear));
+        }
+        if let Some(r) = layout.edit {
+            let hovered = is_hovered(BrowseHit::EditTags);
+            p.pill(r, false, hovered);
+            p.text(r, "Edit", TextStyle::SmallCenter, if hovered { Ink::Text } else { Ink::Muted });
+        }
+        if let (Some([rename, delete]), Some(marked)) = (layout.buttons, marked) {
+            let label = if marked.len() > 1 { "Merge\u{2026}" } else { "Rename\u{2026}" };
+            for (r, label, hit) in
+                [(rename, label, BrowseHit::RenameTags), (delete, "Delete\u{2026}", BrowseHit::DeleteTags)]
+            {
+                let is_on = !marked.is_empty();
+                p.pill(r, false, is_on && is_hovered(hit));
+                p.text(r, label, TextStyle::SmallCenter, if is_on { Ink::Text } else { Ink::Dim });
+            }
+        }
+        let chosen = match marked {
+            Some(tags) => Selection { tags: tags.clone(), ..Default::default() },
+            None => self.chosen(),
+        };
         for (column, list) in layout.lists.iter().enumerate() {
             let (caption, nothing) = COLUMNS[column];
             let rect = DipRect::new(list.left, list.top - 18.0, list.width(), 14.0);
@@ -391,7 +482,9 @@ impl AppCore {
                 p.boxed(DipRect::new(list.right + 1.0, y, 3.0, thumb), 1.5, Some(Ink::Border), None);
             }
         }
-        let hint = if self.library.is_some() {
+        let hint = if marked.is_some() {
+            "A tag includes all tags below it"
+        } else if self.library.is_some() {
             "Several of one kind add up; every other kind narrows down further"
         } else {
             "For dates and camera data, open the library"

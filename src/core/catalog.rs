@@ -28,7 +28,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Raise when the stored form or the meaning of a field changes; older files are then rebuilt.
-const INDEX_VERSION: u32 = 3;
+const INDEX_VERSION: u32 = 4;
 const READ_THREADS: usize = 4;
 const READ_CHUNK: usize = 32;
 /// The list on screen is refreshed this often while new files are being read.
@@ -130,6 +130,20 @@ struct Index {
     version: u32,
     /// Photos by folder, in natural name order.
     folders: BTreeMap<PathBuf, Vec<Photo>>,
+    /// Folders that have disappeared lately, and new ones; see `take_moved_folders`. Stored too, or
+    /// folders that moved would not be recognised if the library is closed in between.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    gone: BTreeMap<PathBuf, Gone>,
+    /// `true`: since before the last pass.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    fresh: BTreeMap<PathBuf, bool>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Gone {
+    photos: Vec<Photo>,
+    /// Since before the last pass.
+    waited: bool,
 }
 
 /// Where the index is stored: with the caches, not with the settings.
@@ -157,6 +171,94 @@ impl Index {
         let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
         fs::create_dir_all(dir)?;
         replace_file_with(path, &serde_json::to_vec(self)?, false)
+    }
+
+    /// Call when all folders have been looked at. Returns those that were moved or renamed:
+    /// `(from, to)`. The others wait for one more pass: if a folder is moved during a pass, that one
+    /// may only see that it is gone, or only that there is a new one.
+    fn take_moved_folders(&mut self, library: &LibraryFolders) -> Vec<(PathBuf, PathBuf)> {
+        let leaves = self.moved_leaves();
+        let moved = self.moved_tops(library, &leaves);
+        for (from, to) in &leaves {
+            self.gone.remove(from);
+            self.fresh.remove(to);
+        }
+        let folders = &self.folders;
+        self.gone.retain(|dir, gone| !std::mem::replace(&mut gone.waited, true) && !folders.contains_key(dir));
+        self.fresh.retain(|_, waited| !std::mem::replace(waited, true));
+        moved
+    }
+
+    /// Folders with photos of which most are in a new folder now. In doubt, a folder is left out.
+    fn moved_leaves(&self) -> Vec<(PathBuf, PathBuf)> {
+        // The change time is left out: copying to another drive sets it.
+        fn mark(photo: &Photo) -> (&str, u64, i64) {
+            (&photo.name, photo.stamps[0].0, photo.stamps[0].1)
+        }
+        let gone = self.gone.iter().filter(|(dir, _)| !self.folders.contains_key(*dir));
+        let gone: Vec<(&PathBuf, &Vec<Photo>)> = gone.map(|(dir, gone)| (dir, &gone.photos)).collect();
+        if gone.is_empty() {
+            return Vec::new();
+        }
+        let mut places: HashMap<(&str, u64, i64), Vec<&PathBuf>> = HashMap::new();
+        for dir in self.fresh.keys() {
+            for photo in self.folders.get(dir).into_iter().flatten() {
+                places.entry(mark(photo)).or_default().push(dir);
+            }
+        }
+        let same_end = |a: &Path, b: &Path| {
+            a.components().rev().zip(b.components().rev()).take_while(|(a, b)| a == b).count()
+        };
+        let mut moved: Vec<(&Path, &Path)> = Vec::new();
+        for (from, photos) in gone {
+            let mut shared: HashMap<&PathBuf, usize> = HashMap::new();
+            for dir in photos.iter().filter_map(|p| places.get(&mark(p))).flatten() {
+                *shared.entry(dir).or_default() += 1;
+            }
+            // Most photos of both folders have to be the same: a few copies are no sign of a move.
+            shared.retain(|dir, n| *n * 2 > photos.len().max(self.folders[*dir].len()));
+            let closest = shared.keys().map(|dir| same_end(from, dir)).max();
+            let mut fitting = shared.keys().filter(|dir| Some(same_end(from, dir)) == closest);
+            if let (Some(to), None) = (fitting.next(), fitting.next()) {
+                moved.push((from, to));
+            }
+        }
+        let claims = |to: &Path| moved.iter().filter(|(_, t)| *t == to).count();
+        let clear = moved.iter().filter(|(_, to)| claims(to) == 1);
+        clear.map(|(from, to)| (from.to_path_buf(), to.to_path_buf())).collect()
+    }
+
+    /// If a folder above `leaves` was moved, it is that one: it may have no photos of its own.
+    fn moved_tops(&self, library: &LibraryFolders, leaves: &[(PathBuf, PathBuf)]) -> Vec<(PathBuf, PathBuf)> {
+        let is_root_above = |dir: &Path| library.shown.iter().any(|root| root.starts_with(dir));
+        let was_there = |dir: &Path| {
+            let known = self.folders.keys().filter(|d| !self.fresh.contains_key(*d)).chain(self.gone.keys());
+            known.into_iter().any(|d| d.starts_with(dir))
+        };
+        let top = |(from, to): &(PathBuf, PathBuf)| {
+            let (mut from, mut to) = (from.as_path(), to.as_path());
+            while from.file_name() == to.file_name()
+                && let (Some(above), Some(new)) = (from.parent(), to.parent())
+                && !is_root_above(above)
+                && !is_root_above(new)
+                && (path_key(above) == path_key(new)
+                    || matches!(above.try_exists(), Ok(false)) && !was_there(new))
+            {
+                (from, to) = (above, new);
+            }
+            (from.to_path_buf(), to.to_path_buf())
+        };
+        let tops: Vec<(PathBuf, PathBuf)> = leaves.iter().map(top).collect();
+        let mut out: Vec<(PathBuf, PathBuf)> = Vec::new();
+        for (leaf, (from, to)) in leaves.iter().zip(&tops) {
+            // Its folders may also have been spread, or put together in one.
+            let is_clear = tops.iter().all(|(f, t)| (f == from) == (t == to));
+            let found = if is_clear { (from.clone(), to.clone()) } else { leaf.clone() };
+            if !out.contains(&found) {
+                out.push(found);
+            }
+        }
+        out
     }
 }
 
@@ -466,6 +568,23 @@ pub enum CatalogEvent {
     Progress(Option<usize>),
     /// Images rewritten by another program since the index last saw them.
     Changed(Vec<PathBuf>),
+    /// Folders are somewhere else now: `(from, to)`.
+    Moved(Vec<(PathBuf, PathBuf)>),
+    /// The answer to `CatalogWorker::find_tagged`.
+    Tagged(Box<TaggedPhotos>),
+    /// The answer to `CatalogWorker::locate`: these are other photos.
+    NotLocated { from: PathBuf, to: PathBuf },
+}
+
+/// All photos of the library that have certain tags, whatever is chosen at the moment.
+#[derive(Debug, Default)]
+pub struct TaggedPhotos {
+    pub id: u64,
+    pub photos: HashMap<PathBuf, ImageRatingMeta>,
+    /// Have the tags too, but their drive isn't connected.
+    pub offline: usize,
+    /// Not known what they contain.
+    pub unreadable: usize,
 }
 
 /// For finding out whether a photo is in the library already.
@@ -479,6 +598,8 @@ pub struct KnownPhoto {
 enum Command {
     /// Answered when all folders have been looked at.
     List(Sender<Vec<KnownPhoto>>),
+    /// Likewise, with an event.
+    FindTagged { id: u64, tags: Vec<String> },
     SetFolders(LibraryFolders),
     Show(Query),
     Rescan,
@@ -486,6 +607,7 @@ enum Command {
     Forget(HashSet<PathBuf>),
     /// We have just written to this image ourselves.
     Refresh(PathBuf),
+    Locate { from: PathBuf, to: PathBuf },
 }
 
 /// What the window wants to see.
@@ -541,6 +663,7 @@ impl CatalogWorker {
                 to_look_through: BTreeSet::new(),
                 pass_again: false,
                 asked: Vec::new(),
+                tags_asked: None,
                 progress: None,
                 view_due: false,
                 last_view: Instant::now(),
@@ -580,11 +703,22 @@ impl CatalogWorker {
         let _ = self.commands.send(Command::Forget(paths));
     }
 
+    /// The user says that the missing folder `from` is now at `to`. Answered with an event.
+    pub fn locate(&self, from: PathBuf, to: PathBuf) {
+        let _ = self.commands.send(Command::Locate { from, to });
+    }
+
     /// Everything in the library, as soon as it is up to date. Fails if it closes before.
     pub fn known_photos(&self) -> Receiver<Vec<KnownPhoto>> {
         let (reply, answer) = channel();
         let _ = self.commands.send(Command::List(reply));
         answer
+    }
+
+    /// Asks for the photos with one of these tags or a tag below them, as soon as the library is up
+    /// to date.
+    pub fn find_tagged(&self, id: u64, tags: Vec<String>) {
+        let _ = self.commands.send(Command::FindTagged { id, tags });
     }
 
     /// Leaves the disk to the viewer for a moment.
@@ -625,6 +759,7 @@ struct Worker {
     pass_again: bool,
     /// Waiting for the end of this pass.
     asked: Vec<Sender<Vec<KnownPhoto>>>,
+    tags_asked: Option<(u64, Vec<String>)>,
     progress: Option<usize>,
     view_due: bool,
     last_view: Instant,
@@ -661,6 +796,7 @@ impl Worker {
             {
                 self.to_look_through.remove(&dir);
             }
+            self.answer_tags();
             let idle = self.is_idle();
             if self.view_due && (idle || self.last_view.elapsed() >= VIEW_INTERVAL) {
                 self.send_view();
@@ -717,6 +853,10 @@ impl Worker {
                         self.answer();
                     }
                 }
+                Command::FindTagged { id, tags } => {
+                    self.tags_asked = Some((id, tags));
+                    self.answer_tags();
+                }
                 Command::SetFolders(folders) => {
                     self.folders = folders;
                     self.verified.retain(|dir| self.folders.contains(dir));
@@ -772,8 +912,46 @@ impl Worker {
                         self.own_writes.insert(path);
                     }
                 }
+                Command::Locate { from, to } => self.locate(from, to),
             }
         }
+    }
+
+    /// Checks whether the photos known from `from` are in `to`, and takes over what is known of them.
+    fn locate(&mut self, from: PathBuf, to: PathBuf) {
+        const ENOUGH: usize = 500;
+        let below = self.index.folders.range(from.clone()..).map(|(dir, _)| dir);
+        let below: Vec<PathBuf> = below.take_while(|dir| dir.starts_with(&from)).cloned().collect();
+        let place = |dir: &Path| dir.strip_prefix(&from).map_or_else(|_| to.clone(), |rest| to.join(rest));
+        let (mut found, mut of) = (0, 0);
+        for dir in &below {
+            let there: HashMap<String, Stamp> =
+                list_dir(&place(dir)).unwrap_or_default().into_iter().map(|i| (i.name, i.stamp)).collect();
+            // Cameras use the same names again. A rating changes the size, a copy may change the date.
+            let is_there = |photo: &&Photo| {
+                let known = photo.stamps[0];
+                there.get(&photo.name).is_some_and(|now| now.0 == known.0 || now.1 == known.1)
+            };
+            let photos = &self.index.folders[dir];
+            of += photos.len();
+            found += photos.iter().filter(is_there).count();
+            if of >= ENOUGH {
+                break;
+            }
+        }
+        // Without an index there is nothing to compare with, and the user has chosen it.
+        if of > 0 && found * 2 <= of {
+            (self.on_event)(CatalogEvent::NotLocated { from, to });
+            return;
+        }
+        for dir in below {
+            let new = place(&dir);
+            if let Some(photos) = self.index.folders.remove(&dir) {
+                self.index.folders.entry(new).or_insert(photos);
+            }
+        }
+        self.unsaved = true;
+        (self.on_event)(CatalogEvent::Moved(vec![(from, to)]));
     }
 
     /// Finds out which folders outside the library the album needs. Returns those that have to be
@@ -815,6 +993,31 @@ impl Worker {
         }
     }
 
+    fn answer_tags(&mut self) {
+        if self.progress.is_some() || !self.refresh.is_empty() {
+            return;
+        }
+        let Some((id, tags)) = self.tags_asked.take() else { return };
+        let mut found = TaggedPhotos { id, ..Default::default() };
+        for (dir, photos) in &self.index.folders {
+            if !self.folders.contains(dir) && !self.extra.contains_key(dir) {
+                continue;
+            }
+            let is_offline = dir.ancestors().any(|d| self.offline.contains(d));
+            for photo in photos {
+                match &photo.meta {
+                    None => found.unreadable += 1,
+                    Some(meta) if !tags.iter().any(|t| meta.tags.is_under(t)) => {}
+                    Some(_) if is_offline => found.offline += 1,
+                    Some(meta) => {
+                        found.photos.insert(dir.join(&photo.name), meta.clone());
+                    }
+                }
+            }
+        }
+        (self.on_event)(CatalogEvent::Tagged(Box::new(found)));
+    }
+
     fn start_pass(&mut self) {
         self.queue = top_level(&self.folders.shown).into_iter().chain(self.extra.keys().cloned()).collect();
         self.progress = Some(0);
@@ -831,6 +1034,11 @@ impl Worker {
             return;
         }
         self.progress = None;
+        self.unsaved |= !self.index.gone.is_empty() || !self.index.fresh.is_empty();
+        let moved = self.index.take_moved_folders(&self.folders);
+        if !moved.is_empty() {
+            (self.on_event)(CatalogEvent::Moved(moved));
+        }
         self.answer();
         // Counts of folders that turned out to be empty, and which files are up to date now.
         self.view_due = true;
@@ -892,10 +1100,9 @@ impl Worker {
             let stem = item.name.rsplit_once('.').map_or(item.name.as_str(), |(stem, _)| stem);
             [item.stamp, sidecar(stem), sidecar(&item.name)]
         };
-        let known: HashMap<String, Photo> = self
-            .index
-            .folders
-            .remove(dir)
+        let known = self.index.folders.remove(dir);
+        let is_new = known.is_none() && only.is_none();
+        let known: HashMap<String, Photo> = known
             .unwrap_or_default()
             .into_iter()
             .map(|p| (p.name.clone(), p))
@@ -906,6 +1113,9 @@ impl Worker {
             .filter(|i| !i.is_dir && is_listed(Path::new(&i.name), self.folders.videos))
             .filter(|i| only.as_ref().is_none_or(|only| only.contains(&path_key(Path::new(&i.name)))))
             .collect();
+        if is_new && !images.is_empty() {
+            self.index.fresh.insert(dir.to_path_buf(), false);
+        }
         let mut photos = Vec::with_capacity(images.len());
         let mut to_read: Vec<(&DirItem, [Stamp; 3], bool)> = Vec::new();
         let mut kept: HashMap<String, (Stamp, Option<Look>)> = HashMap::new();
@@ -1041,7 +1251,9 @@ impl Worker {
             .cloned()
             .collect();
         for path in &gone {
-            self.index.folders.remove(path);
+            if let Some(photos) = self.index.folders.remove(path) {
+                self.index.gone.insert(path.clone(), Gone { photos, waited: false });
+            }
         }
         self.unsaved |= !gone.is_empty();
         self.view_due |= !gone.is_empty();
@@ -1211,6 +1423,7 @@ fn build_view<'a>(
                 in_range(Setting::ALL[0]),
                 in_range(Setting::ALL[1]),
                 in_range(Setting::ALL[2]),
+                in_range(Setting::ALL[3]),
             ];
             let misses = fits.iter().filter(|fit| !**fit).count();
             // Whether it fits all choices but those of one kind.
@@ -1707,6 +1920,175 @@ mod tests {
         assert_eq!(index.folders.into_keys().collect::<Vec<_>>(), [photos.join("old")]);
     }
 
+    impl Lib {
+        /// Folders reported as moved by a complete pass, relative to `photos`.
+        fn moved(&mut self) -> Vec<(String, String)> {
+            let photos = self.dir.join("photos");
+            let name = |p: &Path| p.strip_prefix(&photos).unwrap().to_string_lossy().replace('\\', "/");
+            self.worker.rescan();
+            let mut out = Vec::new();
+            let mut finished = false;
+            while let Ok(event) =
+                self.events.recv_timeout(Duration::from_millis(if finished { 150 } else { 20_000 }))
+            {
+                match event {
+                    CatalogEvent::Progress(p) => finished = p.is_none(),
+                    CatalogEvent::Moved(moves) => out.extend(moves.iter().map(|(a, b)| (name(a), name(b)))),
+                    _ => {}
+                }
+            }
+            out.sort();
+            out
+        }
+
+        fn rename(&self, from: &str, to: &str) {
+            let photos = self.dir.join("photos");
+            let to = photos.join(to);
+            fs::create_dir_all(to.parent().unwrap()).unwrap();
+            fs::rename(photos.join(from), to).unwrap();
+        }
+
+        fn reopen(&mut self) {
+            self.worker.stop.store(true, Atomic::Release);
+            self.worker.rescan();
+            // Until the thread has saved the index and ended.
+            while self.events.recv_timeout(Duration::from_secs(20)).is_ok() {}
+            (self.worker, self.events) = Self::open(&self.dir);
+        }
+    }
+
+    fn pairs(of: &[(&str, &str)]) -> Vec<(String, String)> {
+        of.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
+    }
+
+    #[test]
+    fn moved_and_renamed_folders_are_recognised() {
+        let mut lib = Lib::new("moved");
+        assert_eq!(lib.moved(), [], "all folders are new");
+        lib.rename("2026", "2026 Trips");
+        assert_eq!(lib.moved(), pairs(&[("2026", "2026 Trips")]), "one move, not one per folder");
+        assert_eq!(lib.moved(), [], "reported only once");
+
+        // While the library is closed, and to a place that has other photos
+        lib.reopen();
+        lib.rename("2026 Trips/trip", "old/trip");
+        assert_eq!(lib.moved(), pairs(&[("2026 Trips/trip", "old/trip")]));
+
+        // Into a new folder without photos of its own, whose name changes later
+        lib.rename("old/trip", "all/2026/trip");
+        assert_eq!(lib.moved(), pairs(&[("old/trip", "all/2026/trip")]));
+        lib.rename("all", "everything");
+        assert_eq!(lib.moved(), pairs(&[("all", "everything")]));
+        lib.rename("everything", "Everything");
+        if cfg!(windows) {
+            assert_eq!(lib.moved(), pairs(&[("everything", "Everything")]));
+        }
+    }
+
+    #[test]
+    fn unclear_moves_are_not_guessed() {
+        let mut lib = Lib::new("unclear");
+        let photos = lib.dir.join("photos");
+        lib.moved();
+        // Two copies: either could be the one.
+        fs::create_dir_all(photos.join("x/one")).unwrap();
+        fs::create_dir_all(photos.join("x/two")).unwrap();
+        let file = photos.join("old/c.jpg");
+        let modified = fs::metadata(&file).unwrap().modified().unwrap();
+        for copy in ["x/one/c.jpg", "x/two/c.jpg"] {
+            fs::copy(&file, photos.join(copy)).unwrap();
+            let copy = fs::OpenOptions::new().write(true).open(photos.join(copy)).unwrap();
+            copy.set_modified(modified).unwrap();
+        }
+        fs::remove_dir_all(photos.join("old")).unwrap();
+        assert_eq!(lib.moved(), []);
+        // Another photo of the same name
+        fs::remove_dir_all(photos.join("2026/trip")).unwrap();
+        fs::create_dir_all(photos.join("trip")).unwrap();
+        image::RgbImage::new(9, 9).save(photos.join("trip/b.png")).unwrap();
+        assert_eq!(lib.moved(), []);
+        // Only one of many photos went there.
+        for i in 0..4 {
+            image::RgbImage::new(20 + i, 9).save(photos.join(format!("x/one/{i}.png"))).unwrap();
+        }
+        lib.moved();
+        fs::create_dir_all(photos.join("best")).unwrap();
+        fs::rename(photos.join("x/one/0.png"), photos.join("best/0.png")).unwrap();
+        fs::remove_dir_all(photos.join("x/one")).unwrap();
+        assert_eq!(lib.moved(), []);
+    }
+
+    #[test]
+    fn a_move_is_recognised_even_if_the_library_closes_in_between() {
+        let lib = Lib::new("halfway");
+        let photos = lib.dir.join("photos");
+        let library = LibraryFolders { shown: vec![photos.clone()], ..Default::default() };
+        let photo = Photo {
+            name: "a.jpg".into(),
+            stamps: [Stamp(5, 6, 7), Stamp::default(), Stamp::default()],
+            taken: String::new(),
+            shot: Shot::default(),
+            meta: None,
+            look: None,
+        };
+        let (a, b) = (photos.join("a"), photos.join("b"));
+        let disappear = |index: &mut Index| {
+            index.gone.insert(a.clone(), Gone { photos: vec![photo.clone()], waited: false });
+        };
+        let appear = |index: &mut Index| {
+            index.folders.insert(b.clone(), vec![photo.clone()]);
+            index.fresh.insert(b.clone(), false);
+        };
+        // The folder is moved during a pass, which only sees one half of it, and the library is
+        // closed before the next one.
+        let halves: [&dyn Fn(&mut Index); 2] = [&disappear, &appear];
+        for (first, second) in [(0, 1), (1, 0)] {
+            let mut index = Index { version: INDEX_VERSION, ..Default::default() };
+            halves[first](&mut index);
+            assert!(index.take_moved_folders(&library).is_empty());
+            let file = lib.dir.join("halfway.json");
+            index.save(&file).unwrap();
+            let mut index = Index::load(&file);
+            halves[second](&mut index);
+            assert_eq!(index.take_moved_folders(&library), [(a.clone(), b.clone())]);
+            assert!(index.gone.is_empty() && index.fresh.is_empty());
+        }
+        // Much later, it is another folder.
+        let mut index = Index { version: INDEX_VERSION, ..Default::default() };
+        disappear(&mut index);
+        assert!(index.take_moved_folders(&library).is_empty());
+        assert!(index.take_moved_folders(&library).is_empty());
+        appear(&mut index);
+        assert!(index.take_moved_folders(&library).is_empty());
+    }
+
+    #[test]
+    fn a_missing_library_folder_is_only_replaced_by_one_with_its_photos() {
+        let mut lib = Lib::new("locate");
+        let (photos, away) = (lib.dir.join("photos"), lib.dir.join("away/pictures"));
+        lib.show(&Selection::default(), SortKey::Name);
+        fs::create_dir_all(away.parent().unwrap()).unwrap();
+        fs::rename(&photos, &away).unwrap();
+        lib.show(&Selection::default(), SortKey::Name);
+        let answer = |to: &Path| {
+            lib.worker.locate(photos.clone(), to.to_path_buf());
+            loop {
+                match lib.events.recv_timeout(Duration::from_secs(20)).unwrap() {
+                    CatalogEvent::Moved(moves) => return Some(moves),
+                    CatalogEvent::NotLocated { .. } => return None,
+                    _ => {}
+                }
+            }
+        };
+        assert_eq!(answer(&lib.dir.join("cache")), None);
+        assert_eq!(answer(&away.join("2026")), None);
+        assert_eq!(answer(&away), Some(vec![(photos.clone(), away.clone())]));
+        lib.worker.set_folders(LibraryFolders { shown: vec![away.clone()], ..Default::default() });
+        let (view, changed) = lib.show(&Selection::default(), SortKey::Name);
+        assert_eq!((view.items.len(), changed.len()), (4, 0));
+        assert!(!node(&view, "pictures").offline);
+    }
+
     #[test]
     fn an_unplugged_folder_is_hidden_but_not_forgotten() {
         let mut lib = Lib::new("offline");
@@ -1731,6 +2113,7 @@ mod tests {
                 lens: format!("{} mm", size * 20),
                 iso: 100 * size as u32,
                 aperture: 28,
+                shutter: 4000,
                 focal_length: 20 * size as u32,
             },
             meta: Some(ImageRatingMeta::default()),
@@ -1740,6 +2123,8 @@ mod tests {
         let folders = LibraryFolders { shown: vec![root.clone()], ..Default::default() };
         let index = Index {
             version: INDEX_VERSION,
+            gone: BTreeMap::new(),
+            fresh: BTreeMap::new(),
             folders: BTreeMap::from([(
                 root.clone(),
                 vec![

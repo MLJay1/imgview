@@ -1,7 +1,7 @@
 use crate::core::app::{
     AppCore, EditToast, OverviewCore, OverviewRatingOutcome, OverviewUndoOutcome,
     SearchKeyOutcome, SingleRatingOutcome, UndoSingleOutcome, OVERVIEW_REBUILD_DELAY_MS, PREFETCH_AHEAD, PREFETCH_PROMOTE_DELAY_MS,
-    RAPID_SCRUB_WINDOW_MS, SETTLE_HQ_DELAY_MS, TITLEBAR_THROTTLE_MS,
+    HOVER_LOAD_DELAY_MS, RAPID_SCRUB_WINDOW_MS, SETTLE_HQ_DELAY_MS, TITLEBAR_THROTTLE_MS,
     TOOLTIP_DELAY_MS,
 };
 use crate::core::cache::{CacheKey, DecodeEvent, DecodeScheduler, PrefetchCandidate};
@@ -13,7 +13,7 @@ use crate::core::config::{
     WheelBehavior,
 };
 use crate::core::decode::{
-    decode_animation_while, decode_file_progressive, has_fast_scrub_preview, is_cr3_extension,
+    decode_animation_while, decode_file_progressive, has_fast_scrub_preview,
     is_raw_extension, DecodedAnimation, DecodeMode, DecodedImage, ImageMeta,
 };
 use crate::core::dates::Days;
@@ -139,6 +139,7 @@ const WHEEL_NAV_RESET_MS: u64 = 300;
 const LIVE_RESIZE_GAP_MS: u64 = 100;
 /// Checks whether everything is saved, so a window the user has closed can go away.
 const TIMER_CLOSE_WHEN_IDLE: usize = 9;
+const TIMER_HOVER_LOAD: usize = 10;
 /// Windows waits about five seconds for an answer at shutdown.
 const SHUTDOWN_SAVE_TIME: Duration = Duration::from_millis(3500);
 
@@ -381,6 +382,8 @@ enum DeferredOp {
     RegisterDefaultApp,
     UnregisterDefaultApp,
     DestroyWindow,
+    /// Brings a minimized window back, because it has a question.
+    RestoreWindow,
     HideWindow,
     ApplyDpiRect {
         rect: RECT,
@@ -850,12 +853,7 @@ impl WindowState {
         for (idx, path) in neighbors.into_iter().enumerate() {
             let mode = self.decode_mode_for(&path);
             let key = CacheKey::new(path.clone(), mode);
-            // Tiered prefetch: immediate N+1 (idx 0) and N-1 (idx 1, except huge CR3) stay
-            // full-res for instant single-tap & A<->B switching, while deep lookahead (idx >= 2)
-            // uses compact ~7 MB HD previews (~65% less RAM, 15x faster multi-step warmup!).
-            let want_compact = mode == DecodeMode::FastPreview
-                && has_fast_scrub_preview(&path)
-                && (rapid_scrub || (is_cr3_extension(&path) && idx > 0) || idx >= 2);
+            let want_compact = self.core.preloads_preview(&path, mode, idx, rapid_scrub);
 
             if promote_next_to_vram
                 && !promoted
@@ -893,6 +891,7 @@ impl WindowState {
             // Once navigation pauses, drop stale FastPreview entries outside the active
             // neighborhood so idle RAM stays low while every neighbor remains hot.
             keep.extend(self.current_path.clone());
+            keep.extend(self.hover_load.as_ref().map(|key| key.path.clone()));
             self.ram_cache.retain_neighbors(&keep);
         }
         if !to_decode.is_empty() {
@@ -911,6 +910,18 @@ impl WindowState {
         }
     }
 
+    /// Loads what the mouse is on in the strip, if it stays there for a moment.
+    fn hovered_image_changed(&mut self) {
+        self.core.forget_hovered();
+        unsafe {
+            if self.gallery_state.hovered_index.is_some() {
+                SetTimer(Some(self.hwnd), TIMER_HOVER_LOAD, HOVER_LOAD_DELAY_MS as u32, None);
+            } else {
+                let _ = KillTimer(Some(self.hwnd), TIMER_HOVER_LOAD);
+            }
+        }
+    }
+
     fn request_metadata_if_needed(&self, path: &Path) {
         self.core.request_metadata_if_needed(&self.meta_worker, path);
     }
@@ -920,12 +931,7 @@ impl WindowState {
     /// 2. **RAM Decoded Cache HIT** (`< 0.5 ms` for compact CR3 `PRVW`, `~3–10 ms` for full!)
     /// 3. **Dedicated Interactive Worker** (Lane 0a fast / Lane 0b demosaic, never blocked behind prefetches!)
     fn open_path(&mut self, path: PathBuf, preserve_camera_for_same_path: bool) -> String {
-        let now = Instant::now();
-        let rapid_scrub = !preserve_camera_for_same_path
-            && (self.key_auto_repeat
-                || now.duration_since(self.last_open_time)
-                    < Duration::from_millis(RAPID_SCRUB_WINDOW_MS));
-        self.last_open_time = now;
+        let rapid_scrub = self.core.note_step() && !preserve_camera_for_same_path;
 
         self.decode_generation = self.decode_generation.wrapping_add(1);
         let generation = self.decode_generation;
@@ -1280,7 +1286,9 @@ impl WindowState {
             );
             let is_companion_of_current = self.current_path.as_ref() == Some(&event.key.path);
             let is_next_in_direction = neighbors.first() == Some(&event.key.path);
-            let is_neighbor = is_next_in_direction || neighbors.contains(&event.key.path);
+            let is_neighbor = is_next_in_direction
+                || neighbors.contains(&event.key.path)
+                || self.hover_load.as_ref() == Some(&event.key);
             let is_expensive_demosaic = event.key.mode == DecodeMode::RawDemosaic;
 
             if !is_companion_of_current && !is_neighbor && !is_expensive_demosaic {
@@ -1408,6 +1416,22 @@ impl WindowState {
                 self.set_toast(ToastState::with_undo(message));
                 DeferredOp::None
             }
+            PopupOutcome::ChangeTags => {
+                let message = self.core.change_tags(&self.meta_worker, self.file_op_running);
+                self.rebuild_gallery_filter_and_search();
+                self.show_toast(message);
+                DeferredOp::SetTitle(self.format_current_title())
+            }
+            PopupOutcome::SaveTurnsAndClose => {
+                let (done, message) =
+                    self.core.save_turns_and_close(&self.meta_worker, self.file_op_running);
+                if done {
+                    return self.request_close();
+                }
+                self.show_toast(message);
+                DeferredOp::None
+            }
+            PopupOutcome::Close => self.request_close(),
         }
     }
 
@@ -1658,7 +1682,7 @@ impl WindowState {
             }
         }
         if action == Action::UndoMetadata
-            && let Some(outcome) = self.core.undo_folder_removal()
+            && let Some(outcome) = self.core.undo_from_toast()
         {
             return self.apply_popup_outcome(outcome);
         }
@@ -1666,6 +1690,11 @@ impl WindowState {
             && let Some(op) = self.core.undo_rename()
         {
             return self.start_file_op(op);
+        }
+        if action == Action::UndoMetadata
+            && let Some(outcome) = self.core.undo_tags()
+        {
+            return self.apply_popup_outcome(outcome);
         }
         if self.edits_selection()
             && let Some(op) = self.handle_overview_action(action)
@@ -2009,6 +2038,11 @@ impl WindowState {
             Action::FlipVertical => self
                 .mutate_user_transform(|t| t.toggle_flip_v())
                 .map_or(DeferredOp::None, DeferredOp::SetTitle),
+            Action::SaveRotations => {
+                let message = self.core.save_turns(&self.meta_worker, self.file_op_running);
+                self.show_toast(message);
+                DeferredOp::None
+            }
             Action::ToggleGallery => {
                 if self.fullscreen {
                     self.fullscreen_gallery_override = !self.fullscreen_gallery_override;
@@ -2313,6 +2347,8 @@ impl WindowState {
     /// Returns to normal viewing, showing `open` if given.
     fn close_overview(&mut self, open: Option<PathBuf>) -> DeferredOp {
         self.core.compare = None;
+        // Until an image is picked in a grid again.
+        self.core.grid_is_home &= open.is_some();
         if self.overview.take().is_none() {
             return DeferredOp::None;
         }
@@ -2420,6 +2456,9 @@ impl WindowState {
         let fx = self.core.handle_library_message(&self.meta_worker, message);
         if !fx.changed_files.is_empty() {
             self.reload_changed_files(&fx.changed_files);
+        }
+        if let Some(message) = fx.toast {
+            self.show_toast(message);
         }
         if fx.items_changed {
             self.last_synced_gallery_index = None;
@@ -2533,6 +2572,7 @@ impl WindowState {
                 {
                     self.last_nav_dir = if next < prev { -1 } else { 1 };
                 }
+                self.core.grid_is_home = true;
                 self.close_overview(Some(path))
             }
             None => DeferredOp::None,
@@ -2600,6 +2640,7 @@ impl WindowState {
             | Action::ToggleAlwaysOnTop
             | Action::OpenFile
             | Action::OpenSettings
+            | Action::SaveRotations
             | Action::CloseWindow => return None,
             Action::NextImage => CursorMove::Right,
             Action::PrevImage => CursorMove::Left,
@@ -2697,7 +2738,13 @@ impl WindowState {
                     self.invalidate();
                     return Some(DeferredOp::None);
                 }
-                return Some(self.close_overview(None));
+                if self.core.escape_closes_grid() {
+                    return Some(self.close_overview(None));
+                }
+                if self.fullscreen {
+                    return Some(self.handle_action(Action::ToggleFullscreen));
+                }
+                return Some(DeferredOp::None);
             }
             _ => return None,
         };
@@ -3005,6 +3052,10 @@ impl WindowState {
     /// Closes the window once no file is being changed any more. Ratings are saved in the
     /// background, so for those it disappears right away.
     fn request_close(&mut self) -> DeferredOp {
+        if self.core.asks_before_closing() {
+            self.invalidate();
+            return DeferredOp::RestoreWindow;
+        }
         self.closing = true;
         self.core.cancel_background_jobs();
         if self.file_op_running || self.pending_file_op.is_some() {
@@ -3027,6 +3078,13 @@ impl WindowState {
 
     /// Windows is about to log off or shut down. Returns whether it may go ahead.
     fn prepare_shutdown(&mut self) -> bool {
+        if self.core.asks_before_closing() {
+            self.invalidate();
+            unsafe {
+                let _ = ShutdownBlockReasonCreate(self.hwnd, w!("Rotated images have not been saved."));
+            }
+            return false;
+        }
         self.core.cancel_background_jobs();
         let reason = if self.file_op_running || self.pending_file_op.is_some() {
             w!("Images are still being moved, copied or deleted.")
@@ -3653,11 +3711,18 @@ unsafe extern "system" fn wnd_proc(
             if fx.rebuild_filter_now {
                 state.rebuild_gallery_filter_and_search();
             }
+            if let Some((path, turn)) = fx.turned {
+                state.renderer.turn_path(&path, turn);
+                state.request_visible_thumbnails();
+            }
             if fx.redraw {
                 state.invalidate();
             }
             if let Some(msg) = fx.toast {
                 state.show_toast(msg);
+            }
+            if let Some(msg) = fx.undo_toast {
+                state.set_toast(ToastState::with_undo(msg));
             }
             if let Some(msg) = fx.warning {
                 state.show_warning(msg);
@@ -3667,6 +3732,8 @@ unsafe extern "system" fn wnd_proc(
                 let running = state.file_op_running;
                 let start = state.core.resume_file_op(pending, running, unsaved);
                 state.apply_file_op_start(start)
+            } else if fx.close {
+                state.request_close()
             } else if fx.update_title {
                 DeferredOp::SetTitle(state.format_current_title())
             } else {
@@ -3958,6 +4025,16 @@ unsafe extern "system" fn wnd_proc(
                 } else {
                     (Some(LRESULT(0)), DeferredOp::None)
                 }
+            } else if wparam.0 == TIMER_HOVER_LOAD {
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), TIMER_HOVER_LOAD);
+                }
+                if let Some(key) = state.core.hovered_to_load()
+                    && !state.renderer.has_vram_cached(&key)
+                {
+                    state.scheduler.load_ahead(key, state.decode_generation);
+                }
+                (Some(LRESULT(0)), DeferredOp::None)
             } else if wparam.0 == TIMER_PREFETCH_PROMOTE {
                 unsafe {
                     let _ = KillTimer(Some(hwnd), TIMER_PREFETCH_PROMOTE);
@@ -4235,6 +4312,7 @@ unsafe extern "system" fn wnd_proc(
                 changed = true;
             }
             if state.gallery_state.hovered_index.take().is_some() {
+                state.hovered_image_changed();
                 changed = true;
             }
             if state.gallery_state.scrollbar_hovered {
@@ -4413,6 +4491,7 @@ unsafe extern "system" fn wnd_proc(
                 };
                 if next_gal != state.gallery_state.hovered_index {
                     state.gallery_state.hovered_index = next_gal;
+                    state.hovered_image_changed();
                     changed = true;
                 }
 
@@ -4854,7 +4933,8 @@ unsafe extern "system" fn wnd_proc(
                     && (chord.ctrl || chord.alt || vk >= 0x70)
                     && match action {
                         Action::CloseWindow => true,
-                        Action::UndoMetadata | Action::EditTags => state.tag_picker.open,
+                        Action::UndoMetadata => state.tag_picker.open || state.browse.open,
+                        Action::EditTags => state.tag_picker.open,
                         Action::ToggleBrowse => state.browse.open || !state.core.is_popup_open(),
                         Action::ToggleSearch
             | Action::ToggleFilterMenu
@@ -4892,6 +4972,8 @@ unsafe extern "system" fn wnd_proc(
             } else if vk == 0x1B && state.slideshow_active {
                 let op = state.handle_action(Action::ToggleSlideshow);
                 (Some(LRESULT(0)), op)
+            } else if vk == 0x1B && state.core.escape_opens_grid() {
+                (Some(LRESULT(0)), state.open_overview())
             } else if let Some(chord) = vk_to_keychord(vk)
                 && let Some(action) = state.config.action_for_chord(&chord)
             {
@@ -5168,7 +5250,7 @@ fn execute_deferred(hwnd: HWND, cell: &Rc<RefCell<WindowState>>, deferred: Defer
                 && is_window_alive(cell)
             {
                 let mut st = cell.borrow_mut();
-                st.core.import_folder_chosen(folder);
+                st.core.folder_chosen(folder);
                 st.invalidate();
             }
         }
@@ -5270,6 +5352,11 @@ fn execute_deferred(hwnd: HWND, cell: &Rc<RefCell<WindowState>>, deferred: Defer
                 }
             }
         }
+        DeferredOp::RestoreWindow => unsafe {
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+        },
         DeferredOp::DestroyWindow => unsafe {
             let _ = DestroyWindow(hwnd);
         },

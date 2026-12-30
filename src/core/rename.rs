@@ -724,7 +724,7 @@ impl AppCore {
                 index.days.insert(short_hash(new), day);
             }
         }
-        for p in index.all_items.iter_mut().chain(&mut index.items) {
+        for p in index.all_items.iter_mut().chain(index.items.iter_mut()) {
             *p = renamed(p);
         }
         if let Some(view) = &mut index.duplicates {

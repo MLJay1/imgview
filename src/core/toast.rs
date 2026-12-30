@@ -77,6 +77,14 @@ impl AppCore {
         self.toast.as_mut().is_some_and(|t| std::mem::replace(&mut t.undo_hovered, over) != over)
     }
 
+    /// Takes back what the message says, if it has a button for that.
+    pub fn undo_from_toast(&mut self) -> Option<PopupOutcome> {
+        if let Some(undone) = self.undo_folder_removal() {
+            return Some(undone);
+        }
+        if self.has_undo_toast() { self.plan_tag_undo() } else { None }
+    }
+
     /// Call before a click goes anywhere else; `None` if it wasn't meant for the message.
     pub fn toast_click(
         &mut self,
@@ -89,7 +97,7 @@ impl AppCore {
             return None;
         }
         let (_, button) = self.toast_rects(client_w_dip, client_h_dip)?;
-        let undone = button.filter(|b| b.contains(x, y)).and_then(|_| self.undo_folder_removal());
+        let undone = button.filter(|b| b.contains(x, y)).and_then(|_| self.undo_from_toast());
         Some(undone.unwrap_or_default())
     }
 

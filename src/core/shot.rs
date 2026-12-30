@@ -19,25 +19,38 @@ pub struct Shot {
     /// In tenths: 28 is f/2.8.
     #[serde(rename = "a", skip_serializing_if = "is_zero")]
     pub aperture: u32,
+    /// Exposure time in microseconds.
+    #[serde(rename = "s", skip_serializing_if = "is_zero")]
+    pub shutter: u32,
     /// As written on the lens, in whole millimeters.
     #[serde(rename = "f", skip_serializing_if = "is_zero")]
     pub focal_length: u32,
+}
+
+/// An exposure time of `num / den` seconds as in `Shot::shutter`.
+pub fn micros(num: u32, den: u32) -> u32 {
+    if den == 0 { 0 } else { (f64::from(num) * 1e6 / f64::from(den)).round() as u32 }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Setting {
     Iso,
     Aperture,
+    Shutter,
     FocalLength,
 }
 
+/// `1/n` seconds, as cameras offer them.
+const SHUTTER_SPEEDS: [u32; 12] = [1000, 800, 250, 200, 60, 50, 15, 13, 8, 4, 3, 2];
+
 impl Setting {
-    pub const ALL: [Self; 3] = [Self::Iso, Self::Aperture, Self::FocalLength];
+    pub const ALL: [Self; 4] = [Self::Iso, Self::Aperture, Self::Shutter, Self::FocalLength];
 
     pub fn of(self, shot: &Shot) -> u32 {
         match self {
             Self::Iso => shot.iso,
             Self::Aperture => shot.aperture,
+            Self::Shutter => shot.shutter,
             Self::FocalLength => shot.focal_length,
         }
     }
@@ -47,6 +60,7 @@ impl Setting {
         match self {
             Self::Iso => &[200, 800, 3200, 12800],
             Self::Aperture => &[18, 28, 56, 110],
+            Self::Shutter => &[1_000, 4_000, 16_667, 66_667, 1_000_000],
             Self::FocalLength => &[24, 35, 70, 200],
         }
     }
@@ -55,6 +69,11 @@ impl Setting {
         match self {
             Self::Aperture if value % 10 == 0 => format!("f/{}", value / 10),
             Self::Aperture => format!("f/{}.{}", value / 10, value % 10),
+            // The next speed a camera has: a range starts 1 µs after the one before ends.
+            Self::Shutter => match SHUTTER_SPEEDS.iter().find(|n| micros(1, **n) >= value) {
+                Some(n) => format!("1/{n}"),
+                None => (value / 1_000_000).max(1).to_string(),
+            },
             Self::Iso | Self::FocalLength => value.to_string(),
         }
     }
@@ -95,6 +114,7 @@ impl ShotRange {
         match self.setting {
             Setting::Iso => format!("ISO {range}"),
             Setting::Aperture => range,
+            Setting::Shutter => format!("{range} s"),
             Setting::FocalLength => format!("{range} mm"),
         }
     }
@@ -111,6 +131,7 @@ mod tests {
             match setting {
                 Setting::Iso => shot.iso = value,
                 Setting::Aperture => shot.aperture = value,
+                Setting::Shutter => shot.shutter = value,
                 Setting::FocalLength => shot.focal_length = value,
             }
             let range = ShotRange::of(setting, &shot)?;
@@ -129,6 +150,21 @@ mod tests {
         ];
         assert_eq!(iso, expected.map(|l| l.map(String::from)));
         assert_eq!(label(Setting::Aperture, 28).unwrap(), "f/1.9 – f/2.8");
+        let shutter = [(1, 8000), (1, 1000), (10, 8000), (1, 250), (1, 60), (1, 50), (1, 1), (13, 10)];
+        assert_eq!(
+            shutter.map(|(num, den)| label(Setting::Shutter, micros(num, den)).unwrap()),
+            [
+                "up to 1/1000 s",
+                "up to 1/1000 s",
+                "1/800 – 1/250 s",
+                "1/800 – 1/250 s",
+                "1/200 – 1/60 s",
+                "1/50 – 1/15 s",
+                "1/13 – 1 s",
+                "above 1 s"
+            ]
+        );
+        assert_eq!((micros(1, 0), micros(u32::MAX, 1)), (0, u32::MAX));
         assert_eq!(label(Setting::Aperture, 160).unwrap(), "above f/11");
         assert_eq!(label(Setting::FocalLength, 50).unwrap(), "36 – 70 mm");
     }

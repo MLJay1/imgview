@@ -280,6 +280,7 @@ struct ExifSummary {
     /// As in `Shot`.
     iso: u32,
     aperture: u32,
+    shutter: u32,
     focal_length: u32,
 }
 
@@ -419,6 +420,7 @@ fn extract_exif_fields(exif: &exif::Exif) -> ExifSummary {
         && let Some(r) = v.first()
     {
         summary.details.shutter = format_shutter(r.num, r.denom);
+        summary.shutter = crate::core::shot::micros(r.num, r.denom);
     }
     if let Some(field) = exif.get_field(exif::Tag::PhotographicSensitivity, exif::In::PRIMARY)
         && let Some(iso) = field.value.get_uint(0)
@@ -523,6 +525,7 @@ pub fn read_capture_info(path: &Path, embedded: Option<&[u8]>) -> (Option<String
         lens: lens.unwrap_or_default(),
         iso: summary.iso,
         aperture: summary.aperture,
+        shutter: summary.shutter,
         focal_length: summary.focal_length,
     };
     (summary.date_taken, shot)
@@ -1249,6 +1252,7 @@ fn merge_exif_summaries(primary: ExifSummary, secondary: ExifSummary) -> ExifSum
     ExifSummary {
         iso: known(secondary.iso, primary.iso),
         aperture: known(secondary.aperture, primary.aperture),
+        shutter: known(secondary.shutter, primary.shutter),
         focal_length: known(secondary.focal_length, primary.focal_length),
         orientation: if primary.orientation > 1 {
             primary.orientation
@@ -3673,6 +3677,7 @@ mod tests {
                 field(Tag::LensModel, Value::Ascii(vec![lens.into()])),
                 field(Tag::PhotographicSensitivity, Value::Short(vec![640])),
                 field(Tag::FNumber, ratio(28, 10)),
+                field(Tag::ExposureTime, ratio(1, 250)),
                 field(Tag::FocalLength, ratio(231, 10)),
             ];
             let mut writer = exif::experimental::Writer::new();
@@ -3683,7 +3688,7 @@ mod tests {
         };
         let shot = read("23mm F2");
         assert_eq!((shot.camera.as_str(), shot.lens.as_str()), ("X100V", "23mm F2"));
-        assert_eq!((shot.iso, shot.aperture, shot.focal_length), (640, 28, 23));
+        assert_eq!((shot.iso, shot.aperture, shot.shutter, shot.focal_length), (640, 28, 4000, 23));
         assert_eq!(read("----").lens, "", "not a lens");
 
         for name in ["1L3A0076.CR3", "DSC00910.ARW", "DSC05828.JPG"] {
@@ -3695,6 +3700,7 @@ mod tests {
             let shot = read_capture_info(&path, embedded.as_deref()).1;
             assert!(!shot.camera.is_empty() && !shot.lens.is_empty(), "{name}: {shot:?}");
             assert!(shot.iso > 0 && shot.aperture > 0 && shot.focal_length > 0, "{name}: {shot:?}");
+            assert!(shot.shutter > 0, "{name}: {shot:?}");
         }
     }
 

@@ -25,6 +25,41 @@ pub enum Added {
     Already,
 }
 
+/// Folders that are somewhere else now, or have another name.
+#[derive(Debug, Default)]
+pub struct FolderMoves {
+    /// `path_key` of the old place, and the new one. The deepest folders come first.
+    moves: Vec<(PathBuf, PathBuf)>,
+}
+
+impl FolderMoves {
+    pub fn new(moves: &[(PathBuf, PathBuf)]) -> Self {
+        let mut moves: Vec<(PathBuf, PathBuf)> =
+            moves.iter().map(|(from, to)| (path_key(from).into(), to.clone())).collect();
+        moves.sort_by_key(|(from, _)| std::cmp::Reverse(from.components().count()));
+        Self { moves }
+    }
+
+    /// Where a file or folder is now, if it was in one of them.
+    pub fn new_place(&self, path: &Path) -> Option<PathBuf> {
+        let key = PathBuf::from(path_key(path));
+        let (from, to) = self.moves.iter().find(|(from, _)| key.starts_with(from))?;
+        let rest = path.components().skip(from.components().count());
+        Some(rest.fold(to.clone(), |place, part| place.join(part)))
+    }
+
+    /// Changes `path` to its new place. `false` if it stays where it is.
+    pub fn follow(&self, path: &mut PathBuf) -> bool {
+        match self.new_place(path) {
+            Some(place) => {
+                *path = place;
+                true
+            }
+            None => false,
+        }
+    }
+}
+
 fn deepest<'a>(folders: &'a [PathBuf], dir: &Path) -> Option<&'a Path> {
     folders
         .iter()
@@ -107,6 +142,18 @@ impl LibraryFolders {
             self.hidden.push(folder.to_path_buf());
         }
         self.tidy();
+    }
+
+    /// Keeps the folders that have moved. `false` if there are none.
+    pub fn follow(&mut self, moves: &FolderMoves) -> bool {
+        let mut any = false;
+        for folder in self.shown.iter_mut().chain(&mut self.hidden) {
+            any |= moves.follow(folder);
+        }
+        if any {
+            self.tidy();
+        }
+        any
     }
 
     /// Drops entries that make no difference.
@@ -208,6 +255,23 @@ mod tests {
     }
 
     #[cfg(windows)]
+    #[test]
+    fn folders_are_followed_to_their_new_place() {
+        let moves = [("/p/2025", "/p/2025 Trips"), ("/p/2025/rome", "/q/rome"), ("/gone", "/p/x")];
+        let moves = FolderMoves::new(&moves.map(|(a, b)| (a.into(), b.into())));
+        let place = |path: &str| moves.new_place(Path::new(path));
+        assert_eq!(place("/p/2025/day/a.jpg"), Some("/p/2025 Trips/day/a.jpg".into()));
+        assert_eq!(place("/p/2025"), Some("/p/2025 Trips".into()));
+        assert_eq!(place("/p/2025/rome/a.jpg"), Some("/q/rome/a.jpg".into()), "the closest one counts");
+        assert_eq!((place("/p/2025b/a.jpg"), place("/p")), (None, None));
+        assert_eq!(place("/P/2025").is_some(), cfg!(windows));
+
+        let mut folders = library(&["/p", "/gone"], &["/p/2025/private"]);
+        assert!(folders.follow(&moves));
+        assert_eq!(folders, library(&["/p"], &["/p/2025 Trips/private"]), "listed only once");
+        assert!(!folders.follow(&moves));
+    }
+
     #[test]
     fn upper_and_lower_case_are_the_same_folder() {
         let f = library(&[r"C:\Photos\Alps"], &[]);

@@ -354,21 +354,31 @@ impl OverviewBar {
     }
 }
 
-/// Left-hand text of the action bar. `stacked` images are hidden behind the selected ones.
+/// Left-hand text of the action bar. `stacked` images are hidden behind the selected ones. `total`
+/// comes with the number of videos in it.
 pub fn status_text(
     (selected, stacked): (usize, usize),
     shown: usize,
-    total: usize,
+    (total, videos): (usize, usize),
     ratings_left: usize,
 ) -> String {
+    let count_videos = || format!("{videos} video{}", if videos == 1 { "" } else { "s" });
     let mut text = if stacked > 0 {
         format!("{selected} of {shown} selected ({})", plural(selected + stacked))
     } else if selected > 0 {
         format!("{selected} of {shown} selected")
     } else if shown == total {
-        format!("{total} image{}", if total == 1 { "" } else { "s" })
-    } else {
+        match (total - videos, videos) {
+            (images, 0) => plural(images),
+            (0, _) => count_videos(),
+            (images, _) => format!("{}, {}", plural(images), count_videos()),
+        }
+    } else if videos == 0 {
         format!("{shown} of {total} images")
+    } else if videos == total {
+        format!("{shown} of {total} videos")
+    } else {
+        format!("{shown} of {total} images and videos")
     };
     if ratings_left > 0 {
         text.push_str(&format!("  ·  reading ratings, {ratings_left} left"));

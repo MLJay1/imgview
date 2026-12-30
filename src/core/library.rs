@@ -10,7 +10,7 @@ use crate::core::catalog::{
 };
 use crate::core::config::{Action, AppConfig, RemoveButton};
 use crate::core::dates::date_text;
-use crate::core::library_folders::{Added, LibraryFolders};
+use crate::core::library_folders::{Added, FolderMoves, LibraryFolders};
 use crate::core::menu::{MenuCommand, MenuEntry};
 use crate::core::metadata::MetadataWorker;
 use crate::core::paint::{Ink, Panel, Shape, TextStyle};
@@ -81,6 +81,8 @@ pub struct LibraryCore {
     missing: Vec<PathBuf>,
     loaded: bool,
     last_scan: Instant,
+    /// Missing folder the user is asked about.
+    locating: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,6 +112,8 @@ pub enum LibraryCommand {
     RemoveFolder,
     /// Brings back the folders below it that were removed.
     RestoreFolders,
+    /// Asks where a missing folder is now.
+    LocateFolder,
     Rename,
     Delete,
     ForgetMissing,
@@ -165,6 +169,7 @@ pub struct LibraryEffects {
     pub redraw: bool,
     /// Rewritten by another program: treat like a report of the folder watcher.
     pub changed_files: Vec<PathBuf>,
+    pub toast: Option<String>,
 }
 
 /// Kinds of entries by their place in `LibraryView::nodes`.
@@ -222,6 +227,10 @@ impl LibraryCore {
         });
         let (order, bursts) = (config.sort_order(), config.stack_bursts);
         self.worker.show(self.query_id, self.selection.clone(), album, order, bursts);
+    }
+
+    pub(crate) fn find_tagged(&self, id: u64, tags: Vec<String>) {
+        self.worker.find_tagged(id, tags);
     }
 
     pub(crate) fn known_photos(&self) -> Receiver<Vec<KnownPhoto>> {
@@ -373,6 +382,7 @@ impl AppCore {
             missing: Vec::new(),
             loaded: false,
             last_scan: Instant::now(),
+            locating: None,
         };
         self.albums.reload();
         library.query(&self.config, &self.albums);
@@ -404,6 +414,12 @@ impl AppCore {
         message: LibraryMessage,
     ) -> LibraryEffects {
         let mut fx = LibraryEffects::default();
+        // This also concerns the albums, so it counts even if the library has been closed since.
+        if let CatalogEvent::Moved(moves) = &message.event {
+            fx.toast = self.follow_moved_folders(moves);
+            fx.redraw = true;
+            return fx;
+        }
         let Some(library) = self.library.as_mut().filter(|l| l.id == message.library) else {
             return fx;
         };
@@ -426,8 +442,85 @@ impl AppCore {
             }
             // The answer to an earlier choice.
             CatalogEvent::View(_) => {}
+            CatalogEvent::Tagged(found) => {
+                self.tagged_photos_found(*found);
+                fx.redraw = true;
+            }
+            CatalogEvent::NotLocated { from, to } => {
+                let (from, to) = (quoted_name(&from), quoted_name(&to));
+                fx.toast = Some(format!("Nothing was changed: {to} doesn't have the photos of {from}"));
+            }
+            CatalogEvent::Moved(_) => {}
         }
         fx
+    }
+
+    /// Albums, saved searches and settings keep pointing at folders that are somewhere else now.
+    /// Returns what to tell the user, if any of them were concerned.
+    fn follow_moved_folders(&mut self, moves: &[(PathBuf, PathBuf)]) -> Option<String> {
+        let places = FolderMoves::new(moves);
+        self.tag_edits.folders_moved(&places);
+        let albums = self.albums.follow_folders(&places);
+        let mut folders = self.config.library();
+        let library_changed = folders.follow(&places);
+        let import_changed = self.config.import_folder.as_mut().is_some_and(|f| places.follow(f));
+        if library_changed {
+            self.config.set_library(folders);
+            self.folder_undo = None;
+        }
+        if library_changed || import_changed {
+            self.save_config();
+        }
+        if let Some(library) = &mut self.library {
+            if library.selection.folder.as_mut().is_some_and(|f| places.follow(f)) {
+                library.query(&self.config, &self.albums);
+            }
+            let expanded = std::mem::take(&mut library.expanded).into_iter().map(|facet| match facet {
+                Facet::Folder(mut folder) => {
+                    places.follow(&mut folder);
+                    Facet::Folder(folder)
+                }
+                other => other,
+            });
+            library.expanded = expanded.collect();
+        }
+        if library_changed {
+            self.sync_library_folders();
+        }
+        self.albums_changed();
+        let concerned = match albums {
+            Ok(concerned) => concerned || library_changed,
+            Err(error) => return Some(error),
+        };
+        concerned.then(|| match moves {
+            [(from, to)] if from.file_name() == to.file_name() => {
+                let above = to.parent().unwrap_or(to);
+                format!("{} is in {} now. The library and albums follow it.", quoted_name(from), quoted_name(above))
+            }
+            [(from, to)] => {
+                format!("{} is {} now. The library and albums follow it.", quoted_name(from), quoted_name(to))
+            }
+            _ => format!("{} folders were moved or renamed. The library and albums follow them.", moves.len()),
+        })
+    }
+
+    /// The answer to `PopupOutcome::AskFolder`.
+    pub fn folder_chosen(&mut self, folder: PathBuf) {
+        if self.import.is_some() {
+            self.import_folder_chosen(folder);
+        } else if let Some(library) = &mut self.library
+            && let Some(missing) = library.locating.take()
+        {
+            library.worker.locate(missing, folder);
+        }
+    }
+
+    /// For `LibraryCommand::LocateFolder`: the folder to ask for, and where to start.
+    pub(crate) fn locate_menu_folder(&mut self) -> Option<PathBuf> {
+        let folder = self.take_menu_folder()?;
+        let library = self.library.as_mut()?;
+        library.locating = Some(folder.clone());
+        Some(folder)
     }
 
     fn apply_library_view(&mut self, meta_worker: &MetadataWorker, view: LibraryView) {
@@ -440,7 +533,13 @@ impl AppCore {
         library.loaded = true;
         // What we know already is at least as recent. Changes by other programs are reported
         // separately and remove the entry first.
+        let just_written =
+            |path: &PathBuf| library.own_writes.get(path).is_some_and(|at| at.elapsed() < OWN_WRITE_READ_TIME);
         for (path, meta) in view.metas {
+            // The library may not have read it again yet. It is read from the file when needed.
+            if self.tag_edits.is_waiting(&path) || just_written(&path) {
+                continue;
+            }
             self.unreadable_ratings.remove(&path);
             self.rating_cache.entry(path).or_insert(meta);
         }
@@ -452,12 +551,12 @@ impl AppCore {
         let index = &mut self.folder_index;
         index.days = view.days;
         index.stacks.bursts = view.bursts;
-        if self.overview.is_none() && index.by_rating.is_some() && index.all_items == view.items {
+        if self.overview.is_none() && index.by_rating.is_some() && *index.all_items == view.items {
             // Only ratings have changed. The next image must not be another one because of that;
             // the grid is sorted again when it is opened.
             return;
         }
-        index.all_items = view.items;
+        index.all_items = view.items.into();
         let active = self.current_path.clone();
         self.folder_index.rebuild_filtered_items(&self.rating_cache, active.as_deref());
         self.refresh_tag_picker();
@@ -612,7 +711,11 @@ impl AppCore {
         };
         let Some(library) = &mut self.library else { return Vec::new() };
         let label = format!("Remove {} from Library", quoted_name(&folder));
-        let mut menu = vec![Self::sidebar_menu_entry(label, LibraryCommand::RemoveFolder)];
+        let mut menu = Vec::new();
+        if library.nodes.iter().any(|n| n.offline && n.facet == Facet::Folder(folder.clone())) {
+            menu.push(Self::sidebar_menu_entry("Locate Folder…", LibraryCommand::LocateFolder));
+        }
+        menu.push(Self::sidebar_menu_entry(label, LibraryCommand::RemoveFolder));
         match self.config.library().hidden_below(&folder) {
             0 => {}
             1 => menu.push(Self::sidebar_menu_entry(
@@ -907,7 +1010,7 @@ impl AppCore {
             }
             Some(SidebarHit::NewAlbum) => self.ask_for_new_album(),
             Some(SidebarHit::SaveSearch) => return self.ask_to_save_search(),
-            Some(SidebarHit::Saved(Entry::Album(name))) => self.choose_album(&name),
+            Some(SidebarHit::Saved(Entry::Album(name))) => self.click_choice(&Facet::Album(name)),
             Some(SidebarHit::Saved(Entry::Search(name))) => return self.open_search(&name),
             Some(SidebarHit::Node(facet)) if double => {
                 // The first click may have taken the choice back.
@@ -921,12 +1024,19 @@ impl AppCore {
                     library.expanded.insert(facet);
                 }
             }
-            Some(SidebarHit::Node(facet)) => {
-                self.choose_in_library(&facet);
-            }
+            Some(SidebarHit::Node(facet)) => self.click_choice(&facet),
         }
         self.sidebar_scroll(client_h_dip, 0.0);
         SidebarOutcome::Redraw
+    }
+
+    /// Chooses a folder or album. If it is chosen already, that is only taken back if wanted: a
+    /// double-click opens and closes folders and starts with such a click.
+    fn click_choice(&mut self, facet: &Facet) {
+        let is_chosen = self.library.as_ref().is_some_and(|l| l.selection.contains(facet));
+        if !is_chosen || self.config.library_click_deselects {
+            self.choose_in_library(facet);
+        }
     }
 
     pub fn sidebar_panel(&self, client_w_dip: f32, client_h_dip: f32) -> Option<Panel> {
@@ -1076,7 +1186,7 @@ impl AppCore {
 mod tests {
     use super::*;
     use crate::core::album_popup::FileOpStart;
-    use crate::core::config::{AppConfig, GridViews};
+    use crate::core::config::{AppConfig, EscapeKey, GridViews};
     use crate::core::metadata::{ImageRatingMeta, RecentSelfWrite};
     use crate::core::overview::OverviewState;
     use crate::core::popup::PopupOutcome;
@@ -1215,15 +1325,28 @@ mod tests {
         let all = ["one/a.jpg", "one/b.jpg", "one/day/c.jpg", "one/day/raw/d.jpg"];
         assert_eq!(w.shown(), all);
 
+        // Clicking the chosen folder again changes nothing, unless wanted.
+        let one = Some(w.dir.join("one"));
+        let chosen = |w: &Window| w.core.library.as_ref().unwrap().selection.folder.clone();
+        w.point_and_click("one", None, false);
+        w.point_and_click("one", None, false);
+        assert_eq!(chosen(&w), one);
+        w.point_and_click("All photos", None, false);
+        assert_eq!(chosen(&w), None);
+        w.core.config.library_click_deselects = true;
+        w.point_and_click("one", None, false);
+        w.point_and_click("one", None, false);
+        assert_eq!(chosen(&w), None);
+
         // A double-click chooses a folder and opens it, another one closes it.
         let listed = |w: &Window, label: &str| w.sidebar_texts().iter().any(|(t, _)| t == label);
         w.core.library.as_mut().unwrap().expanded.clear();
-        for open in [true, false, true] {
+        for (open, deselects) in [(true, true), (false, true), (true, false), (false, false), (true, false)] {
+            w.core.config.library_click_deselects = deselects;
             w.point_and_click("one", None, false);
             w.point_and_click("one", None, true);
             assert_eq!(listed(&w, "day"), open);
-            let one = Some(w.dir.join("one"));
-            assert_eq!(w.core.library.as_ref().unwrap().selection.folder, one);
+            assert_eq!(chosen(&w), one);
         }
 
         // The button is only there if it is wanted.
@@ -1490,6 +1613,40 @@ mod tests {
     }
 
     #[test]
+    fn escape_leads_back_to_where_the_image_was_picked() {
+        let mut w = Window::new("escape");
+        w.settle();
+        let core = &mut w.core;
+        let leads = |core: &AppCore| (core.escape_closes_grid(), core.escape_opens_grid());
+        assert!(core.grid_is_home, "there was no image to begin with");
+        assert_eq!(leads(core), (false, false));
+        core.config.escape_key = EscapeKey::ToImage;
+        assert_eq!(leads(core), (true, false));
+        core.config.escape_key = EscapeKey::StepBack;
+
+        let grid = core.overview.take();
+        assert_eq!(leads(core), (false, true));
+        core.config.escape_key = EscapeKey::Off;
+        assert_eq!(leads(core), (false, false));
+        core.config.escape_key = EscapeKey::StepBack;
+        core.leave_library();
+        assert!(!core.escape_opens_grid(), "no folder is loaded");
+        core.folder_index.folder = Some(w.dir.clone());
+        assert!(core.escape_opens_grid());
+        core.config.grid_views = GridViews::LibraryOnly;
+        assert!(!core.escape_opens_grid());
+
+        // An image opened from outside
+        core.grid_is_home = false;
+        core.config.grid_views = GridViews::Both;
+        assert!(!core.escape_opens_grid());
+        core.overview = grid;
+        assert_eq!(leads(core), (true, false));
+        core.fullscreen = true;
+        assert_eq!(leads(core), (false, false), "leaves fullscreen first");
+    }
+
+    #[test]
     fn the_context_menu_removes_the_clicked_folder_but_no_files() {
         let mut w = Window::new("menu");
         std::fs::create_dir_all(w.dir.join("one").join("sub")).unwrap();
@@ -1517,6 +1674,57 @@ mod tests {
         let (x, y) = place("one");
         assert_eq!(w.core.sidebar_menu(H, x, y).len(), 2, "it can be shown again");
         assert!(w.dir.join("one/sub/c.jpg").exists() && w.dir.join("one/a.jpg").exists());
+    }
+
+    #[test]
+    fn albums_searches_and_removed_folders_survive_a_rename() {
+        let mut w = Window::new("follow");
+        for file in ["one/day/c.jpg", "one/day/private/d.jpg"] {
+            let to = w.dir.join(file);
+            std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+            image::RgbImage::from_pixel(9, file.len() as u32, image::Rgb([90; 3])).save(to).unwrap();
+        }
+        w.core.sync_library_folders();
+        w.settle();
+        w.click("one");
+        w.core.reveal_folder(&w.dir.join("one/day"));
+        w.core.remove_library_folder(&w.dir.join("one/day/private"));
+        w.core.albums.add("Best", &[w.dir.join("one/day/c.jpg")]).unwrap();
+        w.core.albums.save_search("Day", w.core.current_search()).unwrap();
+        w.settle();
+        assert_eq!(w.shown(), ["one/day/c.jpg"]);
+
+        let new = w.dir.join("one/night");
+        std::fs::rename(w.dir.join("one/day"), &new).unwrap();
+        w.core.library.as_ref().unwrap().worker.rescan();
+        w.settle();
+        assert_eq!(w.shown(), ["one/night/c.jpg"], "still chosen, still without the removed folder");
+        assert_eq!(w.core.config.library_hidden_folders, [new.join("private")]);
+        assert_eq!(w.core.albums.album("Best").unwrap().images, [new.join("c.jpg")]);
+        assert_eq!(w.core.albums.search("Day").unwrap().what.folder, Some(new));
+    }
+
+    #[test]
+    fn a_missing_library_folder_is_located() {
+        let mut w = Window::new("locate");
+        w.settle();
+        w.core.albums.add("Best", &[w.dir.join("one/b.jpg")]).unwrap();
+        std::fs::rename(w.dir.join("one"), w.dir.join("1")).unwrap();
+        w.core.library.as_ref().unwrap().worker.rescan();
+        w.settle();
+        let row = w.sidebar_texts().into_iter().find(|(t, _)| t.starts_with("one")).unwrap().1;
+        for (to, works) in [("two", false), ("1", true)] {
+            let menu = w.core.sidebar_menu(H, row.left + 2.0, row.top + 4.0);
+            assert!(matches!(&menu[0], MenuEntry::Item { label, .. } if label.starts_with("Locate")));
+            let asked = w.core.library_command(LibraryCommand::LocateFolder);
+            assert!(matches!(asked, PopupOutcome::AskFolder(..)));
+            w.core.folder_chosen(w.dir.join(to));
+            w.settle();
+            let folder = if works { "1" } else { "one" };
+            assert_eq!(w.core.config.library_folders, [w.dir.join(folder)]);
+            assert_eq!(w.core.albums.album("Best").unwrap().images, [w.dir.join(folder).join("b.jpg")]);
+        }
+        assert_eq!(w.shown(), ["1/a.jpg", "1/b.jpg"]);
     }
 
     #[test]
@@ -1549,7 +1757,7 @@ mod tests {
         let mut w = Window::new("stale");
         w.settle();
         let paths = w.core.folder_index.items.clone();
-        let op = |kind| FileOp { kind, paths: paths.clone(), pairs: 0 };
+        let op = |kind| FileOp { kind, paths: paths.to_vec(), pairs: 0 };
         let elsewhere = w.dir.join("two");
         assert_eq!(w.core.check_library_files(&op(FileOpKind::Recycle)), Ok(()));
         image::RgbImage::from_pixel(9, 9, image::Rgb([1; 3])).save(&paths[1]).unwrap();
@@ -1592,7 +1800,7 @@ mod tests {
         assert_eq!(bar_texts(&w.core), ["Album: Best"]);
 
         // Deleting asks what is meant; the first answer keeps the file.
-        let op = |core: &AppCore| core.file_op(FileOpKind::Recycle, core.folder_index.items.clone());
+        let op = |core: &AppCore| core.file_op(FileOpKind::Recycle, core.folder_index.items.to_vec());
         let delete = op(&w.core);
         assert!(w.core.asks_before_delete(&delete));
         w.core.popup_key(&TextKey::Down);

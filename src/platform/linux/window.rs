@@ -2,7 +2,7 @@ use crate::core::album_popup::FileOpStart;
 use crate::core::app::{
     AppCore, OverviewCore, OverviewRatingOutcome, OverviewUndoOutcome, SearchKeyOutcome,
     SingleRatingOutcome, UndoSingleOutcome, OVERVIEW_REBUILD_DELAY_MS, PREFETCH_AHEAD, PREFETCH_PROMOTE_DELAY_MS,
-    RAPID_SCRUB_WINDOW_MS, SETTLE_HQ_DELAY_MS, TITLEBAR_THROTTLE_MS,
+    HOVER_LOAD_DELAY_MS, RAPID_SCRUB_WINDOW_MS, SETTLE_HQ_DELAY_MS, TITLEBAR_THROTTLE_MS,
     TOOLTIP_DELAY_MS,
 };
 use crate::core::cache::{CacheKey, DecodeEvent, DecodeScheduler, PrefetchCandidate};
@@ -14,7 +14,7 @@ use crate::core::config::{
     WheelBehavior,
 };
 use crate::core::decode::{
-    decode_animation_while, decode_file_progressive, has_fast_scrub_preview, is_cr3_extension,
+    decode_animation_while, decode_file_progressive, has_fast_scrub_preview,
     is_raw_extension, DecodedAnimation, DecodeMode, DecodedImage, ImageMeta,
 };
 use crate::core::dates::Days;
@@ -240,6 +240,7 @@ struct LinuxState {
     timer_anim_frame: Option<Instant>,
     timer_slideshow: Option<Instant>,
     timer_prefetch_promote: Option<Instant>,
+    timer_hover_load: Option<Instant>,
     timer_filter_rebuild: Option<Instant>,
     occluded: bool,
     should_close: bool,
@@ -654,9 +655,7 @@ impl LinuxState {
                         .upload_and_cache(key.clone(), &cached.meta, &cached.bgra, false);
                 }
             }
-            let want_compact = mode == DecodeMode::FastPreview
-                && has_fast_scrub_preview(p)
-                && (rapid_scrub || (is_cr3_extension(p) && idx > 0) || idx >= 2);
+            let want_compact = self.core.preloads_preview(p, mode, idx, rapid_scrub);
             candidates.push(PrefetchCandidate {
                 in_vram: self.renderer.has_vram_cached(&key),
                 key,
@@ -666,11 +665,21 @@ impl LinuxState {
         let (reqs, mut keep) = self.ram_cache.plan_prefetch(candidates);
         if promote_next_to_vram {
             keep.extend(self.current_path.clone());
+            keep.extend(self.hover_load.as_ref().map(|key| key.path.clone()));
             self.ram_cache.retain_neighbors(&keep);
         }
         if !reqs.is_empty() {
             self.scheduler.schedule_prefetch(reqs, self.decode_generation);
         }
+    }
+
+    /// Loads what the mouse is on in the strip, if it stays there for a moment.
+    fn hovered_image_changed(&mut self) {
+        self.core.forget_hovered();
+        self.timer_hover_load = self
+            .gallery_state
+            .hovered_index
+            .map(|_| Instant::now() + Duration::from_millis(HOVER_LOAD_DELAY_MS));
     }
 
     fn open_path(&mut self, path: PathBuf, preserve_camera_for_same_path: bool) {
@@ -679,12 +688,7 @@ impl LinuxState {
             self.stop_anim_timer();
             self.cached_histogram = None;
         }
-        let now = Instant::now();
-        let rapid_scrub = !same_path
-            && (self.key_auto_repeat
-                || now.duration_since(self.last_open_time)
-                    < Duration::from_millis(RAPID_SCRUB_WINDOW_MS));
-        self.last_open_time = now;
+        let rapid_scrub = self.core.note_step() && !same_path;
 
         self.decode_generation = self.decode_generation.wrapping_add(1);
         self.scheduler.set_generation(self.decode_generation);
@@ -971,7 +975,7 @@ impl LinuxState {
             }
             PopupOutcome::AskFolder(title, start) => {
                 if let Some(folder) = pick_folder_dialog(title, start.as_deref()) {
-                    self.core.import_folder_chosen(folder);
+                    self.core.folder_chosen(folder);
                 }
                 self.request_redraw();
             }
@@ -986,6 +990,20 @@ impl LinuxState {
             }
             PopupOutcome::Toast(message) => self.show_toast(message),
             PopupOutcome::UndoToast(message) => self.set_toast(ToastState::with_undo(message)),
+            PopupOutcome::ChangeTags => {
+                let busy = self.file_op_thread.is_some();
+                let message = self.core.change_tags(&self.meta_worker, busy);
+                self.rebuild_gallery_filter_and_search();
+                self.show_toast(message);
+                self.update_title(true);
+            }
+            PopupOutcome::SaveTurnsAndClose => {
+                let busy = self.file_op_thread.is_some();
+                let (done, message) = self.core.save_turns_and_close(&self.meta_worker, busy);
+                self.should_close = done;
+                self.show_toast(message);
+            }
+            PopupOutcome::Close => self.should_close = true,
         }
     }
 
@@ -1239,7 +1257,7 @@ impl LinuxState {
             }
         }
         if action == Action::UndoMetadata
-            && let Some(outcome) = self.core.undo_folder_removal()
+            && let Some(outcome) = self.core.undo_from_toast()
         {
             self.apply_popup_outcome(outcome);
             return;
@@ -1248,6 +1266,12 @@ impl LinuxState {
             && let Some(op) = self.core.undo_rename()
         {
             self.start_file_op(op);
+            return;
+        }
+        if action == Action::UndoMetadata
+            && let Some(outcome) = self.core.undo_tags()
+        {
+            self.apply_popup_outcome(outcome);
             return;
         }
         if self.edits_selection() && self.handle_overview_action(action) {
@@ -1621,6 +1645,11 @@ impl LinuxState {
             Action::CloseWindow => {
                 self.should_close = true;
             }
+            Action::SaveRotations => {
+                let busy = self.file_op_thread.is_some();
+                let message = self.core.save_turns(&self.meta_worker, busy);
+                self.show_toast(message);
+            }
         }
     }
 
@@ -1667,6 +1696,14 @@ impl LinuxState {
             if let Some(tip) = self.pending_tooltip.take() {
                 self.active_tooltip = Some(tip);
                 self.request_redraw();
+            }
+        }
+        if self.timer_hover_load.is_some_and(|t| now >= t) {
+            self.timer_hover_load = None;
+            if let Some(key) = self.core.hovered_to_load()
+                && !self.renderer.has_vram_cached(&key)
+            {
+                self.scheduler.load_ahead(key, self.decode_generation);
             }
         }
         if self.timer_prefetch_promote.is_some_and(|t| now >= t) {
@@ -1750,6 +1787,7 @@ impl LinuxState {
             self.timer_anim_frame,
             self.timer_slideshow,
             self.timer_prefetch_promote,
+            self.timer_hover_load,
             self.timer_filter_rebuild,
         ]
         .into_iter()
@@ -1964,6 +2002,8 @@ impl LinuxState {
     /// Returns to normal viewing, showing `open` if given.
     fn close_overview(&mut self, open: Option<PathBuf>) {
         self.core.compare = None;
+        // Until an image is picked in a grid again.
+        self.core.grid_is_home &= open.is_some();
         if self.overview.take().is_none() {
             return;
         }
@@ -2055,6 +2095,9 @@ impl LinuxState {
         let fx = self.core.handle_library_message(&self.meta_worker, message);
         if !fx.changed_files.is_empty() {
             self.reload_changed_files(&fx.changed_files);
+        }
+        if let Some(message) = fx.toast {
+            self.show_toast(message);
         }
         if fx.items_changed {
             self.last_synced_gallery_index = None;
@@ -2201,6 +2244,7 @@ impl LinuxState {
             {
                 self.last_nav_dir = if next < prev { -1 } else { 1 };
             }
+            self.core.grid_is_home = true;
             self.close_overview(Some(path));
         }
     }
@@ -2268,6 +2312,7 @@ impl LinuxState {
             | Action::ToggleAlwaysOnTop
             | Action::OpenFile
             | Action::OpenSettings
+            | Action::SaveRotations
             | Action::CloseWindow => return false,
             Action::NextImage => CursorMove::Right,
             Action::PrevImage => CursorMove::Left,
@@ -2365,8 +2410,10 @@ impl LinuxState {
                 {
                     ov.ui.clear_selection();
                     self.request_redraw();
-                } else {
+                } else if self.core.escape_closes_grid() {
                     self.close_overview(None);
+                } else if self.fullscreen {
+                    self.handle_action(Action::ToggleFullscreen);
                 }
                 return true;
             }
@@ -2627,6 +2674,11 @@ impl LinuxState {
     /// window hidden, so that everything that depends on its result is updated as well.
     fn request_close(&mut self) -> bool {
         self.should_close = false;
+        if self.core.asks_before_closing() {
+            self.window.set_minimized(false);
+            self.request_redraw();
+            return false;
+        }
         self.save_window_geometry();
         self.core.cancel_background_jobs();
         if !self.is_file_op_active() {
@@ -2843,6 +2895,7 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
             timer_anim_frame: None,
             timer_slideshow: None,
             timer_prefetch_promote: None,
+            timer_hover_load: None,
             timer_filter_rebuild: None,
             occluded: false,
             should_close: false,
@@ -3001,6 +3054,14 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                 if fx.rebuild_filter_now {
                     st.rebuild_gallery_filter_and_search();
                 }
+                if let Some((path, turn)) = fx.turned {
+                    st.renderer.turn_path(&path, turn);
+                    st.request_visible_thumbnails();
+                }
+                if fx.close && st.request_close() {
+                    event_loop.exit();
+                    return;
+                }
                 if fx.redraw {
                     st.request_redraw();
                 }
@@ -3009,6 +3070,9 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                 }
                 if let Some(msg) = fx.toast {
                     st.show_toast(msg);
+                }
+                if let Some(msg) = fx.undo_toast {
+                    st.set_toast(ToastState::with_undo(msg));
                 }
                 if let Some(msg) = fx.warning {
                     st.show_warning(msg);
@@ -3150,6 +3214,7 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                     changed = true;
                 }
                 if st.gallery_state.hovered_index.take().is_some() {
+                    st.hovered_image_changed();
                     changed = true;
                 }
                 if st.gallery_state.scrollbar_hovered {
@@ -3236,7 +3301,8 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                         && (chord.ctrl || chord.alt || chord.key.starts_with('F') && chord.key.len() > 1)
                         && match action {
                             Action::CloseWindow => true,
-                            Action::UndoMetadata | Action::EditTags => st.tag_picker.open,
+                            Action::UndoMetadata => st.tag_picker.open || st.browse.open,
+                            Action::EditTags => st.tag_picker.open,
                             Action::ToggleBrowse => st.browse.open || !st.core.is_popup_open(),
                             Action::ToggleSearch
             | Action::ToggleFilterMenu
@@ -3269,6 +3335,10 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                 }
                 if code == KeyCode::Escape && st.slideshow_active {
                     st.handle_action(Action::ToggleSlideshow);
+                    return;
+                }
+                if code == KeyCode::Escape && st.core.escape_opens_grid() {
+                    st.open_overview();
                     return;
                 }
                 if let Some(chord) = keycode_to_keychord(code, st.modifiers)
@@ -3410,6 +3480,7 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                         ch_dip,
                     );
                     if st.gallery_state.hovered_index != prev_hov {
+                        st.hovered_image_changed();
                         st.request_redraw();
                     }
                     let sb_hov = st

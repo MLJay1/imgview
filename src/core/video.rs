@@ -343,7 +343,7 @@ mod tests {
         assert_eq!(index.step(1, true), Some(p("4.jpg")));
         assert_eq!(index.step(1, true), Some(p("2.jpg")));
         show(&mut index, true);
-        assert_eq!((index.total(), index.items.len()), (5, 5));
+        assert_eq!((index.total(), index.items.len(), index.total_videos()), (5, 5, 3));
         // The image to go on with after deleting one is never a video.
         let gone = [p("2.jpg")].into_iter().collect();
         assert_eq!(index.remove_paths(&gone), Some(p("4.jpg")));

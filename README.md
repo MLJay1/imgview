@@ -28,7 +28,7 @@ A fast, lightweight image viewer and photo library for **Windows** and **Linux**
 - Star ratings (1–5) and accept/reject flags (`XMP:Rating`, `MicrosoftPhoto:Rating`, `digiKam:PickLabel`)
 - Tags (`K`), nested if you like (`Places/Austria`), and color labels, stored in the images in the fields that Windows Explorer, digiKam, Lightroom, and darktable read (`dc:subject`, `lr:hierarchicalSubject`, `digiKam:TagsList`, `MicrosoftPhoto:LastKeywordXMP`, `xmp:Label`). Find them with `#tag` in the search or under *Browse*
 - Folder overview (`Shift+G`): the folder of the current image as a grid of thumbnails, with the same filters, search, and sorting. Select many images to rate, flag, tag, rename, export, move, copy, or delete them together
-- Library (`Ctrl+L`): the same grid for all the folders you add to it and everything below them. *Browse* (`Ctrl+B`) narrows it down to tags, dates, cameras, lenses, ISO, aperture, and focal length
+- Library (`Ctrl+L`): the same grid for all the folders you add to it and everything below them. *Browse* (`Ctrl+B`) narrows it down to tags, dates, cameras, lenses, ISO, aperture, shutter speed, and focal length
 - Albums (`J`) that collect photos from any folder without moving or copying them, and saved searches
 - Light table (`C`): two to four images side by side that zoom and move together, to pick the sharpest one
 - Combine RAW+JPEG pairs into one image (`Ctrl+J`), so that ratings and file operations apply to both files
@@ -54,11 +54,17 @@ A fast, lightweight image viewer and photo library for **Windows** and **Linux**
 
 Both have a button in the toolbar, next to each other: the overview shows the folder of the current image, the library everything you added to it. Clicking the button of the open one returns to the image. If you only need one of them, hide the other under *Settings → General*; its shortcut then opens the one that is left. There you can also choose to start with the overview (of the folder you had open last) or the library instead of an image.
 
-To set up the library, press `Ctrl+L` or start imgview with `--library`, then add your photo folders in the sidebar. The files stay where they are, and ratings, labels, and tags are always stored in the images (or their XMP sidecars), never only in the library. To remove a folder or just one of its subfolders, point at it and click the ✕, or right-click it; its files aren't touched, and *Undo* in the message (or `Ctrl+Z`) brings it back. Whether the ✕ is always shown, only when you point at the folder, or never, is up to you (*Settings → General*). Adding a folder whose parent is in the library already doesn't list it twice: if you had removed it, it comes back in its place, otherwise it is selected. A double-click expands or collapses a folder. If another program has changed a photo since the library last looked at it, moving or deleting it is refused until you have seen the current version.
+To set up the library, press `Ctrl+L` or start imgview with `--library`, then add your photo folders in the sidebar. The files stay where they are, and ratings, labels, and tags are always stored in the images (or their XMP sidecars), never only in the library. To remove a folder or just one of its subfolders, point at it and click the ✕, or right-click it; its files aren't touched, and *Undo* in the message (or `Ctrl+Z`) brings it back. Whether the ✕ is always shown, only when you point at the folder, or never, is up to you (*Settings → General*). Adding a folder whose parent is in the library already doesn't list it twice: if you had removed it, it comes back in its place, otherwise it is selected. A double-click expands or collapses a folder, and *All photos* shows everything again. If another program has changed a photo since the library last looked at it, moving or deleting it is refused until you have seen the current version.
+
+`Esc` goes one step back: from an image to the view you opened it in, or from a view to the image you came from. *Settings → General* has other choices.
+
+If you rename or move a folder inside the library with another program, imgview notices, even if it wasn't running: albums, saved searches, and the subfolders you removed follow it. It recognizes the folder by the names, sizes, and dates of its photos; if it isn't clear where they went, nothing is changed. If one of the folders you added yourself is somewhere else now, or on a drive with another letter, it is shown as *not available*: right-click it and choose *Locate Folder…*.
 
 ### Finding photos
 
-The sidebar says *where* the photos are, everything else is chosen above them. *Browse* in the toolbar lists all tags, dates, and camera data (model, lens, ISO, aperture, and focal length) with the number of photos. Choose as many as you like: several tags add up, and a date or lens narrows them down further. The focal length is the one written on the lens, not the 35 mm equivalent. In a folder overview, *Browse* only has the tags of that folder. The bar above the photos always shows the folder and what they are narrowed down to, including the stars, flags, labels, and file types from the filter menu. Click an entry there to take it back, or *Clear all*.
+The sidebar says *where* the photos are, everything else is chosen above them. *Browse* in the toolbar lists all tags, dates, and camera data (model, lens, ISO, aperture, shutter speed, and focal length) with the number of photos. Choose as many as you like: several tags add up, and a date or lens narrows them down further. The focal length is the one written on the lens, not the 35 mm equivalent. In a folder overview, *Browse* only has the tags of that folder. The bar above the photos always shows the folder and what they are narrowed down to, including the stars, flags, labels, and file types from the filter menu. Click an entry there to take it back, or *Clear all*.
+
+*Edit* next to the tags in *Browse* is for tidying them up: mark one to rename or delete it, or several to merge them into one. Tags below a marked one are included. This changes the photos themselves, in the library all photos that have the tag and not only the ones shown, so imgview first says how many files it will change and which ones it can't. You can keep working while it writes. Saved searches follow a new name. *Undo* in the message or `Ctrl+Z` takes it all back, until you close imgview.
 
 While a grid is sorted by date, there is a heading for every day. *Settings → Thumbnails* changes that to every month or none. Photos without a date taken count by their file date.
 
@@ -76,7 +82,7 @@ Videos are listed in the library, with their length; *Settings → General → V
 
 ### Albums and saved searches
 
-Below the folders, the sidebar has your albums and saved searches. `J` puts the current image or the selection into an album, or takes it out again; type a new name to create one. An album is only a list: the photos stay in their folders, which don't have to be part of the library, and deleting an album keeps them. Renaming or moving photos in imgview keeps them in their albums. Photos that another program has moved, or that are on a drive that isn't connected, are counted as *not found* until they are back or you right-click the album to forget them. Pressing `Del` in an album asks whether to remove the photo from the album or to delete the file. The **+** next to *Saved searches* stores the current folder or album with everything it is narrowed down to; opening it later shows what matches then.
+Below the folders, the sidebar has your albums and saved searches. `J` puts the current image or the selection into an album, or takes it out again; type a new name to create one. An album is only a list: the photos stay in their folders, which don't have to be part of the library, and deleting an album keeps them. Renaming or moving photos in imgview keeps them in their albums. They also follow folders that are renamed or moved inside the library. Other photos that another program has moved, or that are on a drive that isn't connected, are counted as *not found* until they are back or you right-click the album to forget them. Pressing `Del` in an album asks whether to remove the photo from the album or to delete the file. The **+** next to *Saved searches* stores the current folder or album with everything it is narrowed down to; opening it later shows what matches then.
 
 Albums and saved searches can't be created again from the photos. They are in `albums.json` next to the settings, so include that file in your backups.
 
@@ -87,6 +93,7 @@ To open quickly, the library keeps an index and thumbnails of images that are sl
 ## Your files are safe
 
 - **Metadata.** A rating or tag is written to a copy, the copy is checked, and only then does it take the place of the original. Everything else in the file stays as it was. If a file is locked, or its metadata has a structure imgview doesn't know, it is left alone and you are told.
+- **Rotations** are stored without touching the pixels: only the note that says which side is up changes (EXIF orientation), and the result is compared with the original before it is saved.
 - **RAW files and videos** are never written to. Their ratings and tags go into XMP sidecars.
 - **Moving, copying, renaming, importing.** Nothing is ever replaced because of a name clash. RAW, JPEG, and XMP files of a picture stay together. When moving to another drive, the copy is compared with the original before the original is removed.
 - **Deleting** goes to the Recycle Bin or trash, and imgview asks first for more than one image. If a drive has no Recycle Bin, it asks before anything is deleted for good.
@@ -151,16 +158,18 @@ All shortcuts can be changed in Settings (`Ctrl+,`). Right-click for a menu; *Se
 | Sort dropdown / Reverse the order | `O` / `Shift+O` |
 | Fit to window / 100% zoom | `F` / `Z` (or `Ctrl+0`) |
 | Zoom in / out | Mouse wheel, `+` / `-` |
-| Rotate / Flip (view only) | `Q` / `E`, `H` / `V` |
+| Rotate / Flip | `Q` / `E`, `H` / `V` |
+| Save rotated and flipped images | `Ctrl+S` |
 | Rate 1–5 stars / Clear | `1`–`5` / `0` (number row or numpad) |
 | Accept / Reject flag | `A` / `R` |
 | Edit tags and label | `K` |
 | Add to or remove from albums | `J` |
 | Red / Yellow / Green / Blue / Purple label | `6` / `7` / `8` / `9` / `P` |
-| Undo the last rating, label, tag, or rename | `Ctrl+Z` |
+| Undo the last rating, label, tag, change of tags in *Browse*, or rename | `Ctrl+Z` |
 | Toggle RAW direct demosaic | `D` |
 | Toggle gallery strip / search / filter | `G` / `Ctrl+F` / `Ctrl+Shift+F` |
 | Toggle folder overview / library | `Shift+G` / `Ctrl+L` |
+| One step back | `Esc` |
 | Browse tags, dates, and cameras | `Ctrl+B` |
 | Compare side by side (the selection, or this and the next image) | `C` |
 | In the comparison: other image / next frame / close | `Left`, `Right` / `Tab` or click / `Esc` |
@@ -187,7 +196,7 @@ All shortcuts can be changed in Settings (`Ctrl+,`). Right-click for a menu; *Se
 - **Embedded metadata writes are limited to JPEG, PNG, WebP, and JXL.** Rating, flagging, labeling, or tagging RAW, AVIF, HEIC, and other formats requires enabling XMP sidecar files in Settings (disabled by default).
 - **Basic RAW demosaicing.** RAW files open their embedded JPEG preview by default. Direct demosaicing (`D`) uses `rawler` and is intended for quick inspection, not as a replacement for a RAW developer.
 - **8-bit sRGB output only.** Embedded ICC profiles are converted to sRGB. No HDR or wide-gamut display output.
-- **View-only transforms.** Rotation and flipping do not modify the file on disk. There are no image editing tools; only exported copies are turned and resized.
+- **Rotations can only be saved in JPEG, PNG, and WebP files.** Until you press `Ctrl+S`, a rotation only exists on the screen, which the `*` in the title shows; imgview asks before closing (*Settings → Ratings & files*). Other formats turn on the screen only. In a RAW+JPEG pair, only the file that is shown is turned. There are no other editing tools.
 - **RAW export** uses the embedded JPEG preview unless direct demosaicing is on for that image.
 - **Animated AVIF** sequences don't play.
 - **Videos** open in your video player; imgview doesn't play them itself.

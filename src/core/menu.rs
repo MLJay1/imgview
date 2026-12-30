@@ -55,6 +55,7 @@ pub enum MenuItem {
     RotateRight,
     FlipHorizontal,
     FlipVertical,
+    SaveRotations,
 
     Accept,
     Reject,
@@ -106,7 +107,7 @@ pub const MENU_GROUPS: [MenuGroup; 8] = {
             &[Open, SelectAll, Compare, SelectExtraCopies, ShowAll, FindIdentical, FindSimilar],
         ),
         ("View", &[Fit, ActualSize, Fullscreen, InfoHud, Slideshow, RawDemosaic]),
-        ("Rotate and flip", &[RotateLeft, RotateRight, FlipHorizontal, FlipVertical]),
+        ("Rotate and flip", &[RotateLeft, RotateRight, FlipHorizontal, FlipVertical, SaveRotations]),
         ("Rating and tags", &[Accept, Reject, ClearRating, Tags, AddToAlbum, RemoveFromAlbum, Undo]),
         (
             "Browse",
@@ -164,6 +165,7 @@ impl MenuItem {
             Self::RotateRight => "Rotate Right",
             Self::FlipHorizontal => "Flip Horizontal",
             Self::FlipVertical => "Flip Vertical",
+            Self::SaveRotations => "Save Rotations",
             Self::Accept => "Accept",
             Self::Reject => "Reject",
             Self::ClearRating => "Clear Star Rating",
@@ -223,6 +225,7 @@ impl MenuItem {
             Self::RotateRight => Action::RotateCw,
             Self::FlipHorizontal => Action::FlipHorizontal,
             Self::FlipVertical => Action::FlipVertical,
+            Self::SaveRotations => Action::SaveRotations,
             Self::Accept => Action::ToggleAccept,
             Self::Reject => Action::ToggleReject,
             Self::ClearRating => Action::ClearRating,
@@ -309,6 +312,7 @@ impl AppCore {
             ActualSize | RotateLeft | RotateRight | FlipHorizontal | FlipVertical | CopyImage => {
                 (has_image, false)
             }
+            SaveRotations => (self.unsaved_turns() > 0, false),
             Fullscreen => (true, self.fullscreen),
             InfoHud => (has_image, self.info_hud_visible),
             Slideshow => (has_path, self.slideshow_active),
@@ -366,6 +370,7 @@ impl AppCore {
             Bursts => (self.library.is_some(), self.config.stack_bursts),
             Stack => (stack.is_some(), stack.is_some_and(|p| self.folder_index.stacks.is_open(&p))),
             Search | Browse | Filter | Sort | Settings => (true, false),
+            SaveRotations => (self.unsaved_turns() > 0, false),
             Fullscreen => (true, self.fullscreen),
             Toolbar => (true, self.is_toolbar_shown()),
             AlwaysOnTop => (true, self.always_on_top),
@@ -424,6 +429,7 @@ impl AppCore {
         if config.grid_views.has_library() {
             m.push(action("Import from Memory Card…", Action::ImportPhotos));
         }
+        m.push(entry(config, SaveRotations, false, self.unsaved_turns() > 0));
         m.push(MenuEntry::Separator);
         if config.grid_views.has_overview() {
             m.push(entry(config, FolderOverview, grid && self.library.is_none(), true));

@@ -341,7 +341,7 @@ impl FolderIndex {
 impl AppCore {
     /// Starts comparing the visible images. The overview should be open.
     pub fn find_duplicates(&mut self, similar: bool) -> &'static str {
-        let mut paths = self.folder_index.items.clone();
+        let mut paths = self.folder_index.items.to_vec();
         if similar {
             // Many videos start with the same black frame.
             paths.retain(|p| !is_video(p));

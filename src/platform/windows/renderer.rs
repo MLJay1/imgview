@@ -974,6 +974,18 @@ impl D2DRenderer {
         if self.current_key.as_ref().is_some_and(|k| k.path == path) {
             self.current_key = None;
         }
+        self.evict_thumbnails(path);
+    }
+
+    /// The image file has been turned: its pixels stay, its thumbnails are out of date.
+    pub fn turn_path(&mut self, path: &Path, turn: ViewTransform) {
+        for (_, entry) in self.vram_cache.iter_mut().filter(|(key, _)| key.path == path) {
+            entry.meta.base_orientation = entry.meta.base_orientation.then(turn);
+        }
+        self.evict_thumbnails(path);
+    }
+
+    fn evict_thumbnails(&mut self, path: &Path) {
         self.thumb_cache.remove(path);
         if let Some(old) = self.overview_thumbs.remove(path) {
             self.overview_thumb_bytes -= old.bytes;
@@ -3406,7 +3418,7 @@ mod tests {
                         state: &state,
                         grid,
                         bar: OverviewBar::new(cw, ch, selected, total, size),
-                        status: status_text((selected, 0), total, total, 0),
+                        status: status_text((selected, 0), total, (total, 0), 0),
                         empty_text: "",
                         show_names: filenames,
                     }),

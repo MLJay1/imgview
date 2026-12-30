@@ -23,11 +23,17 @@ pub enum PopupOutcome {
     /// Ask for a folder and run this with it.
     PickFolder(FileOp),
     /// Ask for a folder with this title, starting there, and pass it to
-    /// `AppCore::import_folder_chosen`.
+    /// `AppCore::folder_chosen`.
     AskFolder(&'static str, Option<PathBuf>),
     Toast(String),
-    /// Shown with a button for `AppCore::undo_folder_removal`.
+    /// Shown with a button for `AppCore::undo_from_toast`.
     UndoToast(String),
+    /// Run `AppCore::change_tags` and show what it returns.
+    ChangeTags,
+    /// Write the rotations into the files, then close the window.
+    SaveTurnsAndClose,
+    /// Close the window without asking again.
+    Close,
 }
 
 /// Results of background work started by `AppCore`, sent back through the window's event queue.

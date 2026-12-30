@@ -200,6 +200,7 @@ pub enum Action {
     ImportPhotos,
     ToggleBursts,
     ToggleStack,
+    SaveRotations,
 }
 
 impl Action {
@@ -215,10 +216,10 @@ impl Action {
             Self::Zoom100 => "Zoom 100%",
             Self::ZoomIn => "Zoom In",
             Self::ZoomOut => "Zoom Out",
-            Self::RotateCcw => "Rotate Left 90° (View)",
-            Self::RotateCw => "Rotate Right 90° (View)",
-            Self::FlipHorizontal => "Flip Horizontal (View)",
-            Self::FlipVertical => "Flip Vertical (View)",
+            Self::RotateCcw => "Rotate Left 90°",
+            Self::RotateCw => "Rotate Right 90°",
+            Self::FlipHorizontal => "Flip Horizontal",
+            Self::FlipVertical => "Flip Vertical",
             Self::Rate1 => "Rate 1 Star",
             Self::Rate2 => "Rate 2 Stars",
             Self::Rate3 => "Rate 3 Stars",
@@ -271,6 +272,7 @@ impl Action {
             Self::ImportPhotos => "Import from Memory Card",
             Self::ToggleBursts => "Stack Bursts (Library)",
             Self::ToggleStack => "Open / Close Burst Stack",
+            Self::SaveRotations => "Save Rotations into the Files",
         }
     }
 }
@@ -287,7 +289,7 @@ impl Action {
             | ToggleSearch | ToggleBrowse | ToggleFilterMenu | ClearFilters | ToggleSortMenu | ReverseSort
             | TogglePairs | ToggleBursts | ToggleStack | FindIdentical | FindSimilar | SelectExtraCopies => Self::GROUPS[0],
             ZoomFit | Zoom100 | ZoomIn | ZoomOut | RotateCcw | RotateCw | FlipHorizontal
-            | FlipVertical | ToggleRawDemosaic | ToggleCheckerboard | ToggleInfoHud
+            | FlipVertical | SaveRotations | ToggleRawDemosaic | ToggleCheckerboard | ToggleInfoHud
             | ToggleSlideshow | TogglePlayPause => Self::GROUPS[1],
             Rate1 | Rate2 | Rate3 | Rate4 | Rate5 | ClearRating | ToggleAccept | ToggleReject
             | EditTags | AddToAlbum | LabelRed | LabelYellow | LabelGreen | LabelBlue | LabelPurple
@@ -370,6 +372,17 @@ pub enum DoubleClickAction {
     ToggleZoomFit100,
     #[serde(alias = "Disabled", alias = "Off")]
     None,
+}
+
+/// Where Esc leads once there is no menu, selection or fullscreen left to close.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum EscapeKey {
+    /// From an image to the grid it was opened from, and from a grid to the image before it.
+    #[default]
+    StepBack,
+    /// From a grid to the image.
+    ToImage,
+    Off,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -725,6 +738,7 @@ pub struct AppConfig {
     pub preserve_mtime_on_rate: bool,
     pub auto_advance_on_rate: bool,
     pub double_click_action: DoubleClickAction,
+    pub escape_key: EscapeKey,
     pub wheel_behavior: WheelBehavior,
     pub trackpad_pan: bool,
     pub trackpad_zoom_modifier: TrackpadZoomModifier,
@@ -751,6 +765,10 @@ pub struct AppConfig {
     /// Folders inside them that were taken out of the library.
     pub library_hidden_folders: Vec<PathBuf>,
     pub library_remove_button: RemoveButton,
+    /// A click on the chosen folder or album takes the choice back.
+    pub library_click_deselects: bool,
+    /// Before closing with images that are turned on the screen, but not in their files.
+    pub ask_to_save_rotations: bool,
     pub window_x: Option<i32>,
     pub window_y: Option<i32>,
     pub window_width: u32,
@@ -798,6 +816,7 @@ impl Default for AppConfig {
             preserve_mtime_on_rate: true,
             auto_advance_on_rate: false,
             double_click_action: DoubleClickAction::ToggleFullscreen,
+            escape_key: EscapeKey::StepBack,
             wheel_behavior: WheelBehavior::Zoom,
             trackpad_pan: true,
             trackpad_zoom_modifier: TrackpadZoomModifier::Ctrl,
@@ -816,6 +835,8 @@ impl Default for AppConfig {
             library_folders: Vec::new(),
             library_hidden_folders: Vec::new(),
             library_remove_button: RemoveButton::default(),
+            library_click_deselects: false,
+            ask_to_save_rotations: true,
             window_x: None,
             window_y: None,
             window_width: 1280,
@@ -992,6 +1013,7 @@ pub fn default_keybinds() -> BTreeMap<Action, KeyChord> {
     map.insert(Action::ImportPhotos, KeyChord::ctrl("I"));
     map.insert(Action::ToggleBursts, KeyChord::ctrl("U"));
     map.insert(Action::ToggleStack, KeyChord::new("U"));
+    map.insert(Action::SaveRotations, KeyChord::ctrl("S"));
     map.insert(Action::FindIdentical, KeyChord::ctrl("D"));
     map.insert(Action::FindSimilar, KeyChord::ctrl_shift("D"));
     map.insert(Action::SelectExtraCopies, KeyChord::ctrl_shift("A"));

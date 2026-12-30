@@ -4,14 +4,15 @@ use crate::core::dates::{self, Days, Section};
 use crate::core::decode::{is_jpeg_extension, is_raw_extension};
 use crate::core::duplicates::DuplicateView;
 use crate::core::bursts::Stacks;
-use crate::core::pairs::combine_pairs;
+use crate::core::pairs::{combine_pairs, find_pairs};
 use crate::core::metadata::{ImageRatingMeta, PICK_ACCEPTED, PICK_REJECTED};
 use crate::core::tags::{tag_leaf, ColorLabel};
 use crate::core::video::{is_listed, is_video};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// Individual checkable options in the multi-select gallery filter dropdown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -383,13 +384,80 @@ pub fn matches_search_query(filename: &str, query: &str) -> bool {
     matches_tokens(&tokens, &hay, None)
 }
 
+/// Files, and what can be told from their names. That is found out once and forgotten with the
+/// first change to the list.
+#[derive(Debug, Clone, Default)]
+pub struct FileList {
+    files: Vec<PathBuf>,
+    pairs: OnceLock<Arc<[(usize, usize)]>>,
+    videos: OnceLock<usize>,
+}
+
+impl FileList {
+    /// Places of the RAW+JPEG pairs; see `find_pairs`.
+    fn pairs(&self) -> &[(usize, usize)] {
+        self.pairs.get_or_init(|| find_pairs(&self.files).into())
+    }
+
+    pub fn videos(&self) -> usize {
+        *self.videos.get_or_init(|| self.files.iter().filter(|p| is_video(p)).count())
+    }
+}
+
+impl Deref for FileList {
+    type Target = Vec<PathBuf>;
+
+    fn deref(&self) -> &Vec<PathBuf> {
+        &self.files
+    }
+}
+
+impl DerefMut for FileList {
+    fn deref_mut(&mut self) -> &mut Vec<PathBuf> {
+        self.pairs.take();
+        self.videos.take();
+        &mut self.files
+    }
+}
+
+impl From<Vec<PathBuf>> for FileList {
+    fn from(files: Vec<PathBuf>) -> Self {
+        Self { files, ..Default::default() }
+    }
+}
+
+impl FromIterator<PathBuf> for FileList {
+    fn from_iter<I: IntoIterator<Item = PathBuf>>(files: I) -> Self {
+        files.into_iter().collect::<Vec<_>>().into()
+    }
+}
+
+impl<'a> IntoIterator for &'a FileList {
+    type Item = &'a PathBuf;
+    type IntoIter = std::slice::Iter<'a, PathBuf>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.files.iter()
+    }
+}
+
+#[cfg(test)]
+impl<T> PartialEq<T> for FileList
+where
+    Vec<PathBuf>: PartialEq<T>,
+{
+    fn eq(&self, other: &T) -> bool {
+        self.files == *other
+    }
+}
+
 /// Manages the naturally sorted image list for the currently active folder,
 /// with optional composable culling/format filter + live search query over `all_items`.
 #[derive(Debug, Clone, Default)]
 pub struct FolderIndex {
     pub folder: Option<PathBuf>,
-    pub all_items: Vec<PathBuf>,
-    pub items: Vec<PathBuf>,
+    pub all_items: FileList,
+    pub items: FileList,
     pub filter: GalleryFilter,
     pub search_query: String,
     /// Show RAW+JPEG pairs as one image.
@@ -421,8 +489,8 @@ impl FolderIndex {
     #[cfg(test)]
     pub fn set_items(&mut self, folder: PathBuf, items: Vec<PathBuf>, active_path: Option<&Path>) {
         self.folder = Some(folder);
-        self.all_items = items.clone();
-        self.items = items;
+        self.all_items = items.clone().into();
+        self.items = items.into();
         self.filter = GalleryFilter::default();
         self.search_query.clear();
         self.current_index = active_path.and_then(|p| self.find_index(p));
@@ -437,7 +505,7 @@ impl FolderIndex {
         active_path: Option<&Path>,
     ) {
         self.folder = Some(folder);
-        self.all_items = all_items;
+        self.all_items = all_items.into();
         self.days = days;
         self.apply_filter(filter, ratings, active_path);
     }
@@ -505,28 +573,33 @@ impl FolderIndex {
         let tokens = parse_search_tokens(&self.search_query);
         let has_filter = self.filter.is_active();
         let needs_meta = self.needs_metadata();
-        self.pairs = if self.stack_pairs {
-            combine_pairs(&self.all_items, ratings, needs_meta, active_path)
+        let all = &self.all_items;
+        let pairs = if self.stack_pairs {
+            combine_pairs(all, all.pairs(), ratings, needs_meta, active_path)
         } else {
-            HashMap::new()
+            Vec::new()
         };
-        let mut hidden: HashSet<&PathBuf> = self.pairs.values().collect();
-        let paired = hidden.len();
-        if !self.show_videos {
-            hidden.extend(self.all_items.iter().filter(|p| is_video(p)));
+        // By place in the list: hashing the paths of a big library takes longer than all the rest.
+        let mut hidden = vec![false; all.len()];
+        let mut partners: Vec<Option<&PathBuf>> = vec![None; if pairs.is_empty() { 0 } else { all.len() }];
+        for &(shown, behind) in &pairs {
+            hidden[behind] = true;
+            partners[shown] = Some(&all[behind]);
         }
-        self.hidden_videos = hidden.len() - paired;
+        self.hidden_videos = 0;
+        if !self.show_videos && all.videos() > 0 {
+            for (hidden, _) in hidden.iter_mut().zip(all.iter()).filter(|(_, p)| is_video(p)) {
+                *hidden = true;
+            }
+            self.hidden_videos = all.videos();
+        }
+        let visible = all.iter().enumerate().filter(|(i, _)| !hidden[*i]);
         if !has_filter && tokens.is_empty() {
-            self.items = self.all_items.iter().filter(|p| !hidden.contains(p)).cloned().collect();
+            self.items = visible.map(|(_, p)| p.clone()).collect();
         } else {
             let unread = ImageRatingMeta::default();
-            self.items = self
-                .all_items
-                .iter()
-                .filter(|p| {
-                    if hidden.contains(p) {
-                        return false;
-                    }
+            self.items = visible
+                .filter(|(i, p)| {
                     // Never guess "unrated/unassigned" for unread or unreadable files: a locked
                     // 5-star photo could otherwise appear under "Unrated" and get batch-deleted.
                     let meta = match ratings.get(*p) {
@@ -550,11 +623,12 @@ impl FolderIndex {
                         let tags = needs_meta.then(|| meta.tags.join("\n").to_lowercase());
                         matches_tokens(&tokens, &fname, tags.as_deref())
                     };
-                    matches(p) || self.partner(p).is_some_and(matches)
+                    matches(p) || partners.get(*i).copied().flatten().is_some_and(|p| matches(p))
                 })
-                .cloned()
+                .map(|(_, p)| p.clone())
                 .collect();
         }
+        self.pairs = pairs.iter().map(|&(shown, behind)| (all[shown].clone(), all[behind].clone())).collect();
         if let Some(highest_first) = self.by_rating {
             self.items.sort_by_cached_key(|p| {
                 let stars = ratings.get(p).map_or(0, |m| m.rating.min(5));
@@ -639,7 +713,7 @@ impl FolderIndex {
         self.all_items.retain(|p| !is_removed(p));
         self.items.retain(|p| !is_removed(p));
         if self.hidden_videos > 0 {
-            self.hidden_videos = self.all_items.iter().filter(|p| is_video(p)).count();
+            self.hidden_videos = self.all_items.videos();
         }
         self.pairs.retain(|shown, hidden| !is_removed(shown) && !is_removed(hidden));
         self.update_sections();
@@ -1110,7 +1184,7 @@ mod tests {
             ratings.insert(p(name), ImageRatingMeta { rating, ..Default::default() });
         }
         let mut idx = FolderIndex::new(&config(SortKey::Rating, true));
-        idx.all_items = ["a.jpg", "b.jpg", "c.jpg", "d.jpg"].map(p).to_vec();
+        idx.all_items = ["a.jpg", "b.jpg", "c.jpg", "d.jpg"].map(p).to_vec().into();
         idx.rebuild_filtered_items(&ratings, Some(&p("c.jpg")));
         assert_eq!((names(&idx).as_str(), idx.current_index), ("bdca", Some(2)));
         assert!(idx.wants_ratings() && !idx.needs_metadata() && idx.sections.is_empty());
@@ -1163,7 +1237,7 @@ mod tests {
         let mut idx = index_at(4);
         idx.remove_paths(&set(&[0, 2, 5]));
         assert_eq!(idx.items, [img(1), img(3), img(4)]);
-        assert_eq!(idx.all_items, idx.items);
+        assert_eq!(idx.all_items, *idx.items);
         assert_eq!(idx.current_index, Some(2));
 
         // The active image goes: the next kept one takes over, or the last at the end.

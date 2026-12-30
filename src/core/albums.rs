@@ -4,6 +4,7 @@
 
 use crate::core::config::{lock_file, replace_file, AppConfig};
 use crate::core::folder::{natural_cmp_fallback, FilterOption};
+use crate::core::library_folders::FolderMoves;
 use crate::core::shot::ShotRange;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -42,6 +43,9 @@ pub struct SavedSearch {
     pub name: String,
     pub what: SearchFor,
 }
+
+/// Name of a saved search, its tags before, and now.
+pub type SearchTags = (String, Vec<String>, Vec<String>);
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Stored {
@@ -327,6 +331,57 @@ impl AlbumStore {
         })
     }
 
+    /// Whole folders have been moved or renamed by another program. `false` if that concerns no
+    /// album and no search.
+    pub fn follow_folders(&mut self, moves: &FolderMoves) -> Result<bool, String> {
+        let follow = |stored: &mut Stored| {
+            let mut any = false;
+            for album in &mut stored.albums {
+                let before = album.images.clone();
+                album.images.iter_mut().for_each(|image| {
+                    moves.follow(image);
+                });
+                if album.images != before {
+                    any = true;
+                    let mut seen = HashSet::new();
+                    album.images.retain(|p| seen.insert(path_key(p)));
+                }
+            }
+            for folder in stored.searches.iter_mut().filter_map(|s| s.what.folder.as_mut()) {
+                any |= moves.follow(folder);
+            }
+            any
+        };
+        self.reload();
+        if !self.unreadable && !follow(&mut self.stored.clone()) {
+            return Ok(false);
+        }
+        self.change(|stored| Ok(follow(stored)))
+    }
+
+    /// Gives saved searches the tags that `new_tags` returns for them. Returns what has changed: the
+    /// name of the search, its tags before, and now.
+    pub fn change_search_tags(
+        &mut self,
+        new_tags: impl Fn(&SavedSearch) -> Option<Vec<String>>,
+    ) -> Result<Vec<SearchTags>, String> {
+        let change = |stored: &mut Stored| {
+            let mut changed = Vec::new();
+            for search in &mut stored.searches {
+                if let Some(tags) = new_tags(search).filter(|tags| *tags != search.what.tags) {
+                    let before = std::mem::replace(&mut search.what.tags, tags.clone());
+                    changed.push((search.name.clone(), before, tags));
+                }
+            }
+            changed
+        };
+        self.reload();
+        if !self.unreadable && change(&mut self.stored.clone()).is_empty() {
+            return Ok(Vec::new());
+        }
+        self.change(|stored| Ok(change(stored)))
+    }
+
     /// The user has deleted these files.
     pub fn forget(&mut self, deleted: &HashSet<PathBuf>) -> Result<(), String> {
         let gone: HashSet<String> = deleted.iter().map(|p| path_key(p)).collect();
@@ -434,6 +489,26 @@ mod tests {
             assert!(window.follow(&[(photos(&["a.jpg"]).remove(0), "b".into())]).is_err());
             assert_eq!(fs::read_to_string(&file).unwrap(), content);
         }
+    }
+
+    #[test]
+    fn albums_and_searches_follow_folders() {
+        let folder = Folder::new("folders");
+        let mut store = folder.window();
+        let old = [PathBuf::from("/p/old/a.jpg"), "/p/old/sub/b.jpg".into(), "/p/other/a.jpg".into()];
+        store.add("Best", &old).unwrap();
+        let at = |place: &str| std::path::absolute(place).unwrap();
+        let what = SearchFor { folder: Some(at("/p/old/sub")), ..Default::default() };
+        store.save_search("Sub", what).unwrap();
+        let moves = |from, to| FolderMoves::new(&[(at(from), at(to))]);
+        assert_eq!(store.follow_folders(&moves("/p/elsewhere", "/p/new")), Ok(false));
+        assert_eq!(store.follow_folders(&moves("/p/old", "/p/new")), Ok(true));
+        let stored = folder.window();
+        let images = &stored.album("Best").unwrap().images;
+        assert_eq!(*images, ["/p/new/a.jpg", "/p/new/sub/b.jpg", "/p/other/a.jpg"].map(at));
+        assert_eq!(stored.search("Sub").unwrap().what.folder, Some(at("/p/new/sub")));
+        // Another window may have noticed as well.
+        assert_eq!(store.follow_folders(&moves("/p/old", "/p/new")), Ok(false));
     }
 
     #[test]

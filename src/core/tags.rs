@@ -276,12 +276,14 @@ pub fn read_tags(xmp: Option<&str>, extra: Vec<String>) -> TagSet {
 }
 
 pub fn tags_in(rdf: Option<&Rdf>, extra: Vec<String>) -> TagSet {
-    let mut tags = extra;
+    let mut tags = Vec::new();
     if let Some(rdf) = rdf {
         for property in KEYWORD_FIELDS.iter().flat_map(|field| rdf.elements(field.name)) {
             tags.extend(rdf.list_items(property).into_iter().map(|(_, text)| text));
         }
     }
+    // Last, because of two spellings the first one counts, and only those above can be corrected.
+    tags.extend(extra);
     TagSet::new(tags)
 }
 
@@ -306,12 +308,22 @@ impl KeepRule {
 }
 
 /// Rewrites the keyword fields of `xml` so that they hold `tags`. Entries that stay keep their
-/// position and spelling; everything else in the packet is left alone.
+/// position, and their spelling unless exactly that has changed (`owl` to `Owl`); everything else
+/// in the packet is left alone.
 pub fn write_tags(xml: &str, tags: &TagSet) -> Result<String, String> {
-    if read_tags(Some(xml), Vec::new()) == *tags {
+    let before = read_tags(Some(xml), Vec::new());
+    if before == *tags {
         return Ok(xml.to_string());
     }
-    let keep = KeepRule::new(tags);
+    let rule = KeepRule::new(tags);
+    let forms = |tag: &String| [tag.clone(), tag_leaf(tag).to_string()];
+    let spelled: HashSet<String> = tags.iter().flat_map(forms).collect();
+    let new_tags = tags.iter().filter(|t| !before.as_slice().contains(t));
+    let respelled: HashSet<String> = new_tags.flat_map(forms).map(|t| t.to_lowercase()).collect();
+    let keeps = |stored: &str| {
+        let outdated = |t: String| respelled.contains(&t.to_lowercase()) && !spelled.contains(&t);
+        rule.keeps(stored) && !clean_tag(stored).is_some_and(outdated)
+    };
     let rdf = Rdf::scan(xml).ok_or(UNREADABLE_XMP)?;
     let mut edits: Vec<(Range<usize>, String)> = Vec::new();
     let mut new_properties = String::new();
@@ -330,7 +342,7 @@ pub fn write_tags(xml: &str, tags: &TagSet) -> Result<String, String> {
             let stored = properties
                 .iter()
                 .flat_map(|(_, items)| items)
-                .any(|(_, t)| same(t, &text) || same(t, tag));
+                .any(|(_, t)| keeps(t) && (same(t, &text) || same(t, tag)));
             if !stored && !wanted.iter().any(|w| same(w, &text)) {
                 wanted.push(text);
             }
@@ -340,12 +352,12 @@ pub fn write_tags(xml: &str, tags: &TagSet) -> Result<String, String> {
         };
         for (n, (property, items)) in properties.iter().enumerate() {
             let additions = if n == 0 { list(&wanted) } else { String::new() };
-            if additions.is_empty() && !items.iter().any(|(_, text)| keep.keeps(text)) {
+            if additions.is_empty() && !items.iter().any(|(_, text)| keeps(text)) {
                 edits.push((rdf.with_indent(&property.outer), String::new()));
                 continue;
             }
             for (range, text) in items {
-                if !keep.keeps(text) {
+                if !keeps(text) {
                     edits.push((rdf.with_indent(range), String::new()));
                 }
             }
