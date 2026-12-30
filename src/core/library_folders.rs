@@ -254,7 +254,6 @@ mod tests {
         assert_eq!(merged(&["b", "mine"], &["b", "mine"]), folders(&["b", "mine"]));
     }
 
-    #[cfg(windows)]
     #[test]
     fn folders_are_followed_to_their_new_place() {
         let moves = [("/p/2025", "/p/2025 Trips"), ("/p/2025/rome", "/q/rome"), ("/gone", "/p/x")];
@@ -272,6 +271,7 @@ mod tests {
         assert!(!folders.follow(&moves));
     }
 
+    #[cfg(windows)]
     #[test]
     fn upper_and_lower_case_are_the_same_folder() {
         let f = library(&[r"C:\Photos\Alps"], &[]);
