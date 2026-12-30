@@ -28,4 +28,16 @@ jobs:
         run: cargo check --all-targets --locked
 
       - name: Test
-        run: cargo test --locked
+        shell: bash
+        run: cargo test --locked 2>&1 | tee test.log
+
+      # Shown on the page of the run; the full log can only be read when logged in.
+      - name: Name the failed tests
+        if: failure()
+        shell: bash
+        run: |
+          [ -f test.log ] || exit 0
+          text=$(sed -n '/^failures:$/,$p' test.log | head -c 3500)
+          text=${text//'%'/'%25'}
+          text=${text//$'\r'/}
+          echo "::error title=Failed tests::${text//$'\n'/'%0A'}"
