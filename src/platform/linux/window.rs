@@ -1202,8 +1202,8 @@ impl LinuxState {
 
     fn export_config(&mut self) {
         if let Some(p) = export_config_dialog() {
-            match self.config.save_to_path(&p) {
-                Ok(()) => self.show_toast("Settings exported"),
+            match self.core.export_backup_to_path(&p) {
+                Ok(msg) => self.show_toast(msg),
                 Err(e) => self.show_toast(format!("Export failed: {e}")),
             }
         }
@@ -1211,9 +1211,8 @@ impl LinuxState {
 
     fn import_config(&mut self) {
         if let Some(p) = import_config_dialog() {
-            match AppConfig::import_from_path(&p) {
-                Ok(cfg) => {
-                    let rescan = self.core.replace_config(cfg);
+            match self.core.import_backup_from_path(&p) {
+                Ok((rescan, msg)) => {
                     self.rebuild_gallery_filter_and_search();
                     if rescan
                         && let Some(folder) = self.folder_index.folder.clone()
@@ -1230,7 +1229,7 @@ impl LinuxState {
                     self.refit_if_needed();
                     self.sync_gallery_to_active();
                     self.relayout_overview();
-                    self.show_toast("Settings imported");
+                    self.show_toast(msg);
                     self.update_title(true);
                     self.request_redraw();
                 }

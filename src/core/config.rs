@@ -1775,11 +1775,6 @@ impl AppConfig {
             .map_err(|e| format!("Failed to save migrated config: {e}"))?;
         Ok(true)
     }
-
-    pub fn import_from_path(path: &Path) -> Result<Self, String> {
-        let raw = fs::read_to_string(path).map_err(|e| format!("Failed to read config: {e}"))?;
-        Self::parse_resilient(&raw)
-    }
 }
 
 #[cfg(test)]

@@ -5,8 +5,9 @@
 //! the shown one. So whatever a filter or the overview shows is true for both, and a RAW that was
 //! rated differently can't be deleted unseen along with its JPEG.
 
+use crate::core::albums::{AlbumsBackup, BackupMerge};
 use crate::core::app::AppCore;
-use crate::core::config::AppConfig;
+use crate::core::config::{replace_file, AppConfig};
 use crate::core::decode::is_raw_extension;
 use crate::core::folder::FolderIndex;
 use crate::core::metadata::{
@@ -122,6 +123,27 @@ impl FolderIndex {
     }
 }
 
+fn format_import_toast(summary: BackupMerge) -> String {
+    let mut parts = Vec::new();
+    let albums = summary.albums_added + summary.albums_updated;
+    if albums > 0 {
+        parts.push(if albums == 1 { "1 album".to_string() } else { format!("{albums} albums") });
+    }
+    if summary.searches_added > 0 {
+        parts.push(if summary.searches_added == 1 {
+            "1 saved search".to_string()
+        } else {
+            format!("{} saved searches", summary.searches_added)
+        });
+    }
+    match parts.as_slice() {
+        [] => "Imported settings".to_string(),
+        [one] => format!("Imported settings and {one}"),
+        [a, b] => format!("Imported settings, {a} and {b}"),
+        _ => "Imported settings".to_string(),
+    }
+}
+
 impl AppCore {
     /// Uses other settings, e.g. imported ones. The visible list has to be rebuilt afterwards.
     /// Settings from a file that doesn't mention any library folders leave the present ones alone.
@@ -137,6 +159,63 @@ impl AppCore {
         self.folder_index.follow_config(&self.config);
         self.sync_library_folders();
         relist && !self.resort_library()
+    }
+
+    /// Exports settings together with albums and saved searches into a single JSON backup file.
+    pub fn export_backup_to_path(&mut self, path: &std::path::Path) -> Result<String, String> {
+        let mut value = serde_json::to_value(&self.config)
+            .map_err(|e| format!("Failed to serialize settings: {e}"))?;
+        let albums_note = match self.albums.export_backup() {
+            Ok(backup) => {
+                if let Some(obj) = value.as_object_mut() {
+                    obj.insert(
+                        "albums_backup".to_string(),
+                        serde_json::to_value(&backup)
+                            .map_err(|e| format!("Failed to serialize albums: {e}"))?,
+                    );
+                }
+                None
+            }
+            Err(err) => Some(err),
+        };
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let json = serde_json::to_string_pretty(&value)
+            .map_err(|e| format!("Failed to format backup JSON: {e}"))?;
+        replace_file(path, json.as_bytes()).map_err(|e| e.to_string())?;
+        Ok(match albums_note {
+            None => "Exported settings and albums".to_string(),
+            Some(err) => format!("Exported settings, but albums were skipped ({err})"),
+        })
+    }
+
+    /// Imports settings from a JSON backup file and merges any included albums and saved searches
+    /// into the existing ones instead of replacing them.
+    /// Returns `(rescan_folder, toast_message)`.
+    pub fn import_backup_from_path(&mut self, path: &std::path::Path) -> Result<(bool, String), String> {
+        let raw = std::fs::read_to_string(path).map_err(|e| format!("Failed to read config: {e}"))?;
+        let cfg = AppConfig::parse_resilient(&raw)?;
+        let trimmed = raw.trim_start_matches('\u{feff}');
+        let albums_backup = serde_json::from_str::<serde_json::Value>(trimmed)
+            .ok()
+            .and_then(|v| v.get("albums_backup").cloned())
+            .map(serde_json::from_value::<AlbumsBackup>);
+        let rescan = self.replace_config(cfg);
+        let toast = match albums_backup {
+            None => "Imported settings".to_string(),
+            Some(Err(e)) => format!("Imported settings, but albums couldn't be read ({e})"),
+            Some(Ok(backup)) => match self.albums.merge_backup(backup) {
+                Ok(summary) => {
+                    if summary.any() {
+                        self.albums_changed();
+                    }
+                    format_import_toast(summary)
+                }
+                Err(e) => format!("Imported settings, but albums weren't imported ({e})"),
+            },
+        };
+        Ok((rescan, toast))
     }
 
     /// Whether the visible list has to be rebuilt when more ratings have been read.

@@ -5604,8 +5604,8 @@ fn execute_deferred(hwnd: HWND, cell: &Rc<RefCell<WindowState>>, deferred: Defer
                 && is_window_alive(cell)
             {
                 let mut st = cell.borrow_mut();
-                match st.config.save_to_path(&path) {
-                    Ok(()) => st.show_toast("Exported settings successfully"),
+                match st.core.export_backup_to_path(&path) {
+                    Ok(msg) => st.show_toast(msg),
                     Err(e) => st.show_toast(format!("Export failed: {e}")),
                 }
             }
@@ -5616,9 +5616,8 @@ fn execute_deferred(hwnd: HWND, cell: &Rc<RefCell<WindowState>>, deferred: Defer
             {
                 let title = {
                     let mut st = cell.borrow_mut();
-                    match AppConfig::import_from_path(&path) {
-                        Ok(new_cfg) => {
-                            let rescan = st.core.replace_config(new_cfg);
+                    match st.core.import_backup_from_path(&path) {
+                        Ok((rescan, msg)) => {
                             st.rebuild_gallery_filter_and_search();
                             if rescan
                                 && let Some(folder) = st.folder_index.folder.clone()
@@ -5636,7 +5635,7 @@ fn execute_deferred(hwnd: HWND, cell: &Rc<RefCell<WindowState>>, deferred: Defer
                             st.refit_if_needed();
                             st.sync_gallery_to_active();
                             st.relayout_overview();
-                            st.show_toast("Imported settings successfully");
+                            st.show_toast(msg);
                             Some(st.format_current_title())
                         }
                         Err(e) => {

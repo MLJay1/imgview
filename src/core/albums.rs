@@ -85,13 +85,29 @@ pub struct SearchTags {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-struct Stored {
-    version: u32,
+pub struct AlbumsBackup {
+    pub version: u32,
     #[serde(default)]
-    albums: Vec<Album>,
+    pub albums: Vec<Album>,
     #[serde(default)]
-    searches: Vec<SavedSearch>,
+    pub searches: Vec<SavedSearch>,
 }
+
+/// What `AlbumStore::merge_backup` added to the existing albums and saved searches.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct BackupMerge {
+    pub albums_added: usize,
+    pub albums_updated: usize,
+    pub searches_added: usize,
+}
+
+impl BackupMerge {
+    pub fn any(self) -> bool {
+        self.albums_added > 0 || self.albums_updated > 0 || self.searches_added > 0
+    }
+}
+
+type Stored = AlbumsBackup;
 
 /// An album or saved search, by name.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -424,6 +440,90 @@ impl AlbumStore {
         self.change(|stored| Ok(change(stored)))
     }
 
+    /// Snapshot of all albums and saved searches for a settings backup.
+    pub fn export_backup(&mut self) -> Result<AlbumsBackup, String> {
+        self.reload();
+        if self.unreadable {
+            return Err("albums.json can't be read".into());
+        }
+        let version = self
+            .stored
+            .searches
+            .iter()
+            .map(|s| s.what.version())
+            .max()
+            .unwrap_or(1);
+        Ok(AlbumsBackup {
+            version,
+            albums: self.stored.albums.clone(),
+            searches: self.stored.searches.clone(),
+        })
+    }
+
+    /// Adds albums and saved searches from a settings backup without replacing existing ones.
+    /// Existing albums with the same name receive any missing photos; saved searches with the
+    /// same name and different criteria are added under a numbered name.
+    pub fn merge_backup(&mut self, backup: AlbumsBackup) -> Result<BackupMerge, String> {
+        if backup.version > VERSION {
+            return Err("the albums in this backup were written by a newer imgview".into());
+        }
+        if backup.albums.is_empty() && backup.searches.is_empty() {
+            return Ok(BackupMerge::default());
+        }
+        self.change(|stored| {
+            let mut summary = BackupMerge::default();
+            for album in backup.albums {
+                let Ok(name) = checked_name(&album.name) else { continue };
+                let valid_images: Vec<PathBuf> = album
+                    .images
+                    .into_iter()
+                    .filter(|p| p.to_str().is_some())
+                    .collect();
+                if let Some(existing) = stored.albums.iter_mut().find(|a| same_name(&a.name, &name)) {
+                    let mut known: HashSet<String> =
+                        existing.images.iter().map(|p| path_key(p)).collect();
+                    let before = existing.images.len();
+                    existing
+                        .images
+                        .extend(valid_images.into_iter().filter(|p| known.insert(path_key(p))));
+                    if existing.images.len() > before {
+                        summary.albums_updated += 1;
+                    }
+                } else {
+                    let mut known = HashSet::new();
+                    let images: Vec<PathBuf> =
+                        valid_images.into_iter().filter(|p| known.insert(path_key(p))).collect();
+                    stored.albums.push(Album { name, images });
+                    summary.albums_added += 1;
+                }
+            }
+            for search in backup.searches {
+                let Ok(name) = checked_name(&search.name) else { continue };
+                if let Some(existing) = stored.searches.iter().find(|s| same_name(&s.name, &name)) {
+                    if existing.what == search.what {
+                        continue;
+                    }
+                    let unique = (2..10_000)
+                        .map(|n| {
+                            let suffix = format!(" ({n})");
+                            let max_base = MAX_NAME.saturating_sub(suffix.chars().count());
+                            let base: String = name.chars().take(max_base).collect();
+                            format!("{}{suffix}", base.trim_end())
+                        })
+                        .find(|cand| !stored.searches.iter().any(|s| same_name(&s.name, cand)));
+                    if let Some(unique) = unique {
+                        stored.searches.push(SavedSearch { name: unique, what: search.what });
+                        summary.searches_added += 1;
+                    }
+                } else {
+                    stored.searches.push(SavedSearch { name, what: search.what });
+                    summary.searches_added += 1;
+                }
+            }
+            Ok(summary)
+        })
+    }
+
     /// The user has deleted these files.
     pub fn forget(&mut self, deleted: &HashSet<PathBuf>) -> Result<(), String> {
         let gone: HashSet<String> = deleted.iter().map(|p| path_key(p)).collect();
@@ -575,5 +675,60 @@ mod tests {
         assert_eq!(names(&store, "Best"), ["b.jpg", "a.jpg", "new.jpg", "d.jpg"]);
         store.forget(&photos(&["d.jpg", "other.jpg"]).into_iter().collect()).unwrap();
         assert_eq!(names(&store, "Best"), ["b.jpg", "a.jpg", "new.jpg"]);
+    }
+
+    #[test]
+    fn settings_backup_includes_albums_and_import_merges_without_replacing() {
+        use crate::core::app::AppCore;
+        use crate::core::metadata::RecentSelfWrite;
+
+        let dir = Folder::new("backup");
+        let backup_path = dir.0.join("settings-backup.json");
+
+        // Source window has custom settings, two albums, and two saved searches.
+        let mut src_cfg = AppConfig::default();
+        src_cfg.slideshow_interval_ms = 5000;
+        let mut src = AppCore::new(src_cfg, RecentSelfWrite::default(), None, false);
+        src.albums.add("Best", &photos(&["a.jpg", "b.jpg"])).unwrap();
+        src.albums.add("FromBackup", &photos(&["c.jpg"])).unwrap();
+        let search_same = SearchFor { tags: vec!["Owl".into()], ..Default::default() };
+        let search_conflict = SearchFor { tags: vec!["Italy".into()], ..Default::default() };
+        src.albums.save_search("Birds", search_same.clone()).unwrap();
+        src.albums.save_search("Trip", search_conflict.clone()).unwrap();
+
+        let msg = src.export_backup_to_path(&backup_path).unwrap();
+        assert!(msg.contains("albums"), "{msg}");
+
+        // Destination window already has its own albums.json on disk with existing entries.
+        let mut dst = AppCore::new(AppConfig::default(), RecentSelfWrite::default(), None, false);
+        dst.albums = dir.window();
+        dst.albums.add("Best", &photos(&["b.jpg", "local.jpg"])).unwrap();
+        dst.albums.add("LocalOnly", &photos(&["only.jpg"])).unwrap();
+        dst.albums.save_search("Birds", search_same.clone()).unwrap();
+        let local_trip = SearchFor { tags: vec!["Austria".into()], ..Default::default() };
+        dst.albums.save_search("Trip", local_trip.clone()).unwrap();
+
+        let (_, toast) = dst.import_backup_from_path(&backup_path).unwrap();
+        assert_eq!(dst.config.slideshow_interval_ms, 5000);
+        assert!(toast.contains("album") && toast.contains("saved search"), "{toast}");
+
+        // Reload from disk to confirm atomic persistence.
+        let disk = dir.window();
+        assert_eq!(names(&disk, "Best"), ["b.jpg", "local.jpg", "a.jpg"]);
+        assert_eq!(names(&disk, "LocalOnly"), ["only.jpg"]);
+        assert_eq!(names(&disk, "FromBackup"), ["c.jpg"]);
+        assert_eq!(disk.searches().len(), 3, "Birds deduped, Trip kept + Trip (2) added");
+        assert_eq!(disk.search("Birds").unwrap().what, search_same);
+        assert_eq!(disk.search("Trip").unwrap().what, local_trip);
+        assert_eq!(disk.search("Trip (2)").unwrap().what, search_conflict);
+
+        // Importing a legacy backup (settings only, no albums_backup) leaves existing albums alone.
+        let legacy_path = dir.0.join("legacy-settings.json");
+        AppConfig { show_toasts: false, ..AppConfig::default() }.save_to_path(&legacy_path).unwrap();
+        let (_, toast) = dst.import_backup_from_path(&legacy_path).unwrap();
+        assert_eq!(toast, "Imported settings");
+        assert!(!dst.config.show_toasts);
+        assert_eq!(dir.window().albums().len(), 3);
+        assert_eq!(dir.window().searches().len(), 3);
     }
 }
