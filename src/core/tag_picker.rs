@@ -26,13 +26,66 @@ pub(crate) enum RowState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct TagRow {
-    tag: String,
-    state: RowState,
+pub(crate) struct TagRow {
+    pub(crate) tag: String,
+    pub(crate) state: RowState,
     /// Images in this folder that have the tag.
-    count: usize,
+    pub(crate) count: usize,
     /// Offers to create what has been typed.
-    is_new: bool,
+    pub(crate) is_new: bool,
+}
+
+/// Builds ranked tag suggestion rows (known tags + recent tags + optional "create new" row)
+/// shared by both the `K` tag popover and the Properties panel.
+pub(crate) fn build_tag_rows(
+    all_items: &[PathBuf],
+    targets: &[PathBuf],
+    ratings: &HashMap<PathBuf, crate::core::metadata::ImageRatingMeta>,
+    recent_tags: &[String],
+    query: &str,
+) -> Vec<TagRow> {
+    let mut known: HashMap<String, (String, usize)> = HashMap::new();
+    for path in all_items {
+        for tag in ratings.get(path).into_iter().flat_map(|m| m.tags.iter()) {
+            known.entry(tag.to_lowercase()).or_insert_with(|| (tag.clone(), 0)).1 += 1;
+        }
+    }
+    for tag in recent_tags {
+        known.entry(tag.to_lowercase()).or_insert_with(|| (tag.clone(), 0));
+    }
+    let target_tags: Vec<&TagSet> =
+        targets.iter().filter_map(|p| ratings.get(p)).map(|m| &m.tags).collect();
+    let state_of = |tag: &str| match target_tags.iter().filter(|t| t.contains(tag)).count() {
+        0 => RowState::Off,
+        n if n == targets.len() && !targets.is_empty() => RowState::On,
+        _ => RowState::Mixed,
+    };
+    let typed = query.trim().to_lowercase();
+    let recent: HashMap<String, usize> =
+        recent_tags.iter().enumerate().map(|(i, t)| (t.to_lowercase(), i)).collect();
+    let mut rows: Vec<((usize, usize, String), TagRow)> = known
+        .iter()
+        .filter_map(|(key, (tag, count))| {
+            let rank = match_rank(key, &typed)?;
+            let state = state_of(tag);
+            let group = if typed.is_empty() { usize::from(state == RowState::Off) } else { rank };
+            let recency = recent.get(key).copied().unwrap_or(usize::MAX);
+            let row = TagRow { tag: tag.clone(), state, count: *count, is_new: false };
+            Some(((group, recency, key.clone()), row))
+        })
+        .collect();
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut rows: Vec<TagRow> = rows.into_iter().map(|(_, row)| row).collect();
+    let new_tags = parse_tag_input(query);
+    if new_tags.iter().any(|t| !known.contains_key(&t.to_lowercase())) {
+        rows.push(TagRow {
+            tag: new_tags.join(", "),
+            state: RowState::Off,
+            count: 0,
+            is_new: true,
+        });
+    }
+    rows
 }
 
 #[derive(Debug, Clone, Default)]
@@ -153,50 +206,14 @@ impl AppCore {
         if !self.tag_picker.open {
             return;
         }
-        // Lower-case path -> (tag, number of images).
-        let mut known: HashMap<String, (String, usize)> = HashMap::new();
-        for path in &self.folder_index.all_items {
-            for tag in self.rating_cache.get(path).into_iter().flat_map(|m| m.tags.iter()) {
-                known.entry(tag.to_lowercase()).or_insert_with(|| (tag.clone(), 0)).1 += 1;
-            }
-        }
-        for tag in &self.config.recent_tags {
-            known.entry(tag.to_lowercase()).or_insert_with(|| (tag.clone(), 0));
-        }
         let targets = self.tag_targets();
-        let target_tags: Vec<&TagSet> =
-            targets.iter().filter_map(|p| self.rating_cache.get(p)).map(|m| &m.tags).collect();
-        let state_of = |tag: &str| match target_tags.iter().filter(|t| t.contains(tag)).count() {
-            0 => RowState::Off,
-            n if n == targets.len() => RowState::On,
-            _ => RowState::Mixed,
-        };
-        let typed = self.tag_picker.input.query.trim().to_lowercase();
-        let recent: HashMap<String, usize> =
-            self.config.recent_tags.iter().enumerate().map(|(i, t)| (t.to_lowercase(), i)).collect();
-        // Best matches first; without any text what the images have, then the last used tags.
-        let mut rows: Vec<((usize, usize, String), TagRow)> = known
-            .iter()
-            .filter_map(|(key, (tag, count))| {
-                let rank = match_rank(key, &typed)?;
-                let state = state_of(tag);
-                let group = if typed.is_empty() { usize::from(state == RowState::Off) } else { rank };
-                let recency = recent.get(key).copied().unwrap_or(usize::MAX);
-                let row = TagRow { tag: tag.clone(), state, count: *count, is_new: false };
-                Some(((group, recency, key.clone()), row))
-            })
-            .collect();
-        rows.sort_by(|a, b| a.0.cmp(&b.0));
-        let mut rows: Vec<TagRow> = rows.into_iter().map(|(_, row)| row).collect();
-        let new_tags = parse_tag_input(&self.tag_picker.input.query);
-        if new_tags.iter().any(|t| !known.contains_key(&t.to_lowercase())) {
-            rows.push(TagRow {
-                tag: new_tags.join(", "),
-                state: RowState::Off,
-                count: 0,
-                is_new: true,
-            });
-        }
+        let rows = build_tag_rows(
+            &self.folder_index.all_items,
+            &targets,
+            &self.rating_cache,
+            &self.config.recent_tags,
+            &self.tag_picker.input.query,
+        );
         let targets = targets.len();
         let picker = &mut self.tag_picker;
         picker.rows = rows;
@@ -319,7 +336,7 @@ impl AppCore {
         p.shapes.push(Shape::Input {
             rect: DipRect::new(i.left + 9.0, i.top, i.width() - 18.0, i.height()),
             text: picker.input.query.clone(),
-            placeholder: "Find or add a tag, e.g. Places/Austria",
+            placeholder: "Find or add a tag, e.g. Places/Austria".to_string(),
             cursor: picker.input.cursor,
             select_all: picker.input.select_all,
             focused: true,

@@ -8,13 +8,17 @@ use crate::core::config::{PanelId, PanelSide};
 use crate::core::dates::file_date;
 use crate::core::decode::{read_capture_info, read_image_dimensions};
 use crate::core::fit::{fit, text_width};
-use crate::core::metadata::{ImageRatingMeta, PICK_ACCEPTED, PICK_REJECTED};
+use crate::core::metadata::{
+    supports_embedded_metadata, ImageRatingMeta, PICK_ACCEPTED, PICK_REJECTED,
+};
+use crate::core::overview::RatingEdit;
 use crate::core::paint::{Ink, Panel, Shape, TextStyle};
 use crate::core::panels::{UiFocus, PANEL_TITLE_H};
-use crate::core::popup::TaskMessage;
+use crate::core::popup::{PopupOutcome, TaskMessage};
 use crate::core::shot::Shot;
-use crate::core::tags::ColorLabel;
-use crate::core::ui::{DipRect, TextKey, TooltipState};
+use crate::core::tag_picker::{build_tag_rows, RowState, TagRow};
+use crate::core::tags::{parse_tag_input, ColorLabel};
+use crate::core::ui::{DipRect, SearchBarState, TextKey, TooltipState};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,6 +29,9 @@ const PAD_X: f32 = 12.0;
 const SECTION_GAP: f32 = 10.0;
 const TAG_ROW_H: f32 = 24.0;
 const DETAIL_ROW_H: f32 = 20.0;
+const INPUT_H: f32 = 28.0;
+const SUGGESTION_ROW_H: f32 = 24.0;
+const MAX_SUGGESTIONS: usize = 6;
 const OVERVIEW_SETTLE_MS: u64 = 120;
 const OVERVIEW_CHUNK: usize = 16;
 
@@ -268,6 +275,8 @@ pub struct RatingSummary {
     pub tags: Vec<TagEntry>,
     /// `Some((read, total))` while ratings for the selection are still being read from disk.
     pub reading: Option<(usize, usize)>,
+    /// Selected images whose format can't store embedded tags while XMP sidecars are disabled.
+    pub untaggable_count: usize,
 }
 
 fn summarize_ratings(
@@ -276,11 +285,17 @@ fn summarize_ratings(
     ratings: &HashMap<PathBuf, ImageRatingMeta>,
     unreadable: &HashSet<PathBuf>,
     ratings_pending: bool,
+    sidecars_enabled: bool,
 ) -> RatingSummary {
     let target_count = targets.len();
     if target_count == 0 {
         return RatingSummary::default();
     }
+    let untaggable_count = if sidecars_enabled || !is_selection {
+        0
+    } else {
+        targets.iter().filter(|p| !supports_embedded_metadata(p)).count()
+    };
     let single_name = (target_count == 1).then(|| {
         targets[0]
             .file_name()
@@ -363,6 +378,7 @@ fn summarize_ratings(
         colors,
         tags,
         reading,
+        untaggable_count,
     }
 }
 
@@ -379,8 +395,16 @@ fn split_tag(tag: &str) -> (String, String) {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PropertiesHit {
+    Star(u8),
+    Flag(u8),
+    Color(ColorLabel),
     TagCount { tag: String, count: usize, total: usize },
+    RemoveTag(String),
+    AddPartialTag { full: String, truncated: bool },
     TagRow { full: String, truncated: bool },
+    TagInput,
+    Suggestion(usize),
+    EnableSidecars,
     FolderRow { path: PathBuf, truncated: bool },
 }
 
@@ -393,8 +417,13 @@ pub struct PropertiesState {
     scroll: f32,
     content_h: f32,
     hovered: Option<PropertiesHit>,
-    /// Cache key `(selection_gen, rating_gen, is_library, items_len)` to avoid redundant rebuilds.
-    cache_key: Option<(u64, u64, bool, usize)>,
+    /// Inline tag input below the tags list (active only when images are selected).
+    pub tag_input: SearchBarState,
+    pub tag_input_focused: bool,
+    suggestions: Vec<TagRow>,
+    suggestion_idx: usize,
+    /// Cache key `(selection_gen, rating_gen, is_library, items_len, sidecars)` to avoid redundant rebuilds.
+    cache_key: Option<(u64, u64, bool, usize, bool)>,
     /// Latest Library `CatalogWorker::summarize` query ID (older replies are discarded).
     library_query_id: u64,
     /// In-memory header cache for Folder Overview, cleared when the folder changes/closes.
@@ -411,10 +440,19 @@ impl PropertiesState {
         self.overview_folder = None;
         self.cache_key = None;
         self.loading_details = false;
+        self.blur_tag_input();
     }
 
     pub fn invalidate(&mut self) {
         self.cache_key = None;
+    }
+
+    pub fn blur_tag_input(&mut self) {
+        self.tag_input_focused = false;
+        self.tag_input.focused = false;
+        self.tag_input.select_all = false;
+        self.suggestions.clear();
+        self.suggestion_idx = 0;
     }
 
     fn cancel_overview_worker(&mut self) {
@@ -605,7 +643,14 @@ impl AppCore {
             return;
         };
         let is_library = self.library.is_some();
-        let key = (ov.ui.change_gen(), self.rating_gen, is_library, self.folder_index.items.len());
+        let sidecars = self.config.enable_xmp_sidecars;
+        let key = (
+            ov.ui.change_gen(),
+            self.rating_gen,
+            is_library,
+            self.folder_index.items.len(),
+            sidecars,
+        );
         if self.properties.cache_key == Some(key) {
             return;
         }
@@ -628,7 +673,14 @@ impl AppCore {
             &self.rating_cache,
             &self.unreadable_ratings,
             ratings_pending,
+            sidecars,
         );
+        if !is_selection || targets.is_empty() {
+            self.properties.blur_tag_input();
+        } else if self.properties.tag_input_focused {
+            self.properties.targets = targets.clone();
+            self.refresh_properties_suggestions();
+        }
 
         if !selection_changed && (!self.properties.loading_details || targets.is_empty()) {
             return;
@@ -637,6 +689,9 @@ impl AppCore {
         if selection_changed {
             self.properties.scroll = 0.0;
             self.properties.hovered = None;
+            if self.properties.tag_input_focused {
+                self.refresh_properties_suggestions();
+            }
         }
 
         if targets.is_empty() {
@@ -786,7 +841,111 @@ impl AppCore {
         std::mem::replace(&mut self.properties.hovered, next.clone()) != next
     }
 
-    /// Handles clicking inside the Properties panel body. Returns `true` if handled.
+    /// Whether the inline tag input in Properties currently owns keyboard text input.
+    pub fn has_properties_text_focus(&self) -> bool {
+        self.properties.tag_input_focused
+            && self.is_panel_visible(PanelId::Properties)
+            && self.properties.ratings.is_selection
+            && self.properties.ratings.target_count > 0
+            && !self.is_popup_open()
+            && !self.settings.open
+            && self.compare.is_none()
+    }
+
+    fn can_edit_in_properties(&self) -> bool {
+        self.properties.ratings.is_selection && self.properties.ratings.target_count > 0
+    }
+
+    fn refresh_properties_suggestions(&mut self) {
+        if !self.properties.tag_input_focused || !self.can_edit_in_properties() {
+            self.properties.suggestions.clear();
+            self.properties.suggestion_idx = 0;
+            return;
+        }
+        let query = self.properties.tag_input.query.clone();
+        let typed_empty = query.trim().is_empty();
+        let mut rows = build_tag_rows(
+            &self.folder_index.all_items,
+            &self.properties.targets,
+            &self.rating_cache,
+            &self.config.recent_tags,
+            &query,
+        );
+        // Prefer tags not yet on every selected image; when typing, show exact/new matches too.
+        rows.retain(|r| r.is_new || r.state != RowState::On || !typed_empty);
+        rows.truncate(MAX_SUGGESTIONS);
+        self.properties.suggestions = rows;
+        if self.properties.suggestions.is_empty() {
+            self.properties.suggestion_idx = 0;
+        } else {
+            self.properties.suggestion_idx =
+                self.properties.suggestion_idx.min(self.properties.suggestions.len() - 1);
+        }
+    }
+
+    fn commit_properties_tag_suggestion(&mut self, index: Option<usize>) -> PopupOutcome {
+        if !self.can_edit_in_properties() {
+            self.properties.blur_tag_input();
+            return PopupOutcome::Redraw;
+        }
+        let tags = if let Some(row) = index.and_then(|i| self.properties.suggestions.get(i)) {
+            parse_tag_input(&row.tag)
+        } else {
+            parse_tag_input(&self.properties.tag_input.query)
+        };
+        if tags.is_empty() {
+            return PopupOutcome::Redraw;
+        }
+        self.properties.tag_input.query.clear();
+        self.properties.tag_input.cursor = 0;
+        self.properties.tag_input.select_all = false;
+        self.properties.suggestion_idx = 0;
+        self.refresh_properties_suggestions();
+        PopupOutcome::Edit(RatingEdit::AddTags(tags))
+    }
+
+    /// Handles keys while the Properties inline tag input has focus.
+    pub fn properties_text_key(&mut self, key: &TextKey) -> PopupOutcome {
+        if !self.has_properties_text_focus() {
+            self.properties.blur_tag_input();
+            return PopupOutcome::Redraw;
+        }
+        match key {
+            TextKey::Escape => {
+                self.properties.blur_tag_input();
+                self.panels.focus = UiFocus::Grid;
+                PopupOutcome::Redraw
+            }
+            TextKey::Up => {
+                if !self.properties.suggestions.is_empty() {
+                    self.properties.suggestion_idx =
+                        self.properties.suggestion_idx.saturating_sub(1);
+                }
+                PopupOutcome::Redraw
+            }
+            TextKey::Down => {
+                if !self.properties.suggestions.is_empty() {
+                    let last = self.properties.suggestions.len() - 1;
+                    self.properties.suggestion_idx = (self.properties.suggestion_idx + 1).min(last);
+                }
+                PopupOutcome::Redraw
+            }
+            TextKey::Enter => {
+                let idx = (!self.properties.suggestions.is_empty())
+                    .then_some(self.properties.suggestion_idx);
+                self.commit_properties_tag_suggestion(idx)
+            }
+            _ => {
+                if self.properties.tag_input.edit(key) {
+                    self.properties.suggestion_idx = 0;
+                    self.refresh_properties_suggestions();
+                }
+                PopupOutcome::Redraw
+            }
+        }
+    }
+
+    /// Handles clicking inside the Properties panel body. Returns `Some(outcome)` if inside panel.
     pub fn properties_click(
         &mut self,
         client_w_dip: f32,
@@ -794,23 +953,71 @@ impl AppCore {
         x: f32,
         y: f32,
         exclude: bool,
-    ) -> bool {
-        let Some(layout) = self.properties_layout(client_w_dip, client_h_dip) else {
-            return false;
-        };
+    ) -> Option<PopupOutcome> {
+        let layout = self.properties_layout(client_w_dip, client_h_dip)?;
         if !layout.rect.contains(x, y) {
-            return false;
+            self.properties.blur_tag_input();
+            return None;
         }
         self.panels.focus = UiFocus::Panel(PanelId::Properties);
         if !layout.body.contains(x, y) {
-            return true;
+            self.properties.blur_tag_input();
+            return Some(PopupOutcome::Redraw);
         }
         let built = self.build_properties_content(&layout);
         let hit = built.hits.into_iter().find(|(r, _)| r.contains(x, y)).map(|(_, h)| h);
-        if let Some(PropertiesHit::TagCount { tag, .. }) = hit {
-            self.narrow_selection_by_tag(&tag, exclude);
+        let can_edit = self.can_edit_in_properties();
+
+        match hit {
+            Some(PropertiesHit::TagInput) if can_edit => {
+                self.search_bar.focused = false;
+                self.properties.tag_input_focused = true;
+                self.properties.tag_input.focused = true;
+                self.properties.tag_input.cursor = self.properties.tag_input.query.chars().count();
+                self.properties.tag_input.select_all = false;
+                self.refresh_properties_suggestions();
+                Some(PopupOutcome::Redraw)
+            }
+            Some(PropertiesHit::Suggestion(idx)) if can_edit => {
+                Some(self.commit_properties_tag_suggestion(Some(idx)))
+            }
+            Some(PropertiesHit::Star(n)) if can_edit => {
+                self.properties.blur_tag_input();
+                Some(PopupOutcome::Edit(RatingEdit::Stars(n)))
+            }
+            Some(PropertiesHit::Flag(flag)) if can_edit => {
+                self.properties.blur_tag_input();
+                Some(PopupOutcome::Edit(RatingEdit::Flag(flag)))
+            }
+            Some(PropertiesHit::Color(label)) if can_edit => {
+                self.properties.blur_tag_input();
+                Some(PopupOutcome::Edit(RatingEdit::Color(label)))
+            }
+            Some(PropertiesHit::RemoveTag(tag)) if can_edit => {
+                self.properties.blur_tag_input();
+                Some(PopupOutcome::Edit(RatingEdit::RemoveTag(tag)))
+            }
+            Some(PropertiesHit::AddPartialTag { full, .. }) if can_edit => {
+                self.properties.blur_tag_input();
+                Some(PopupOutcome::Edit(RatingEdit::AddTags(vec![full])))
+            }
+            Some(PropertiesHit::TagCount { tag, .. }) => {
+                self.properties.blur_tag_input();
+                self.narrow_selection_by_tag(&tag, exclude);
+                Some(PopupOutcome::Redraw)
+            }
+            Some(PropertiesHit::EnableSidecars) => {
+                self.config.enable_xmp_sidecars = true;
+                self.save_config();
+                self.properties.invalidate();
+                self.sync_properties();
+                Some(PopupOutcome::Toast("XMP sidecar files enabled".to_string()))
+            }
+            _ => {
+                self.properties.blur_tag_input();
+                Some(PopupOutcome::Redraw)
+            }
         }
-        true
     }
 
     /// Narrows the current grid selection to images with `tag` (or without `tag` when `exclude`).
@@ -891,6 +1098,10 @@ impl AppCore {
             PropertiesHit::TagCount { tag, count, total } => {
                 let without = total.saturating_sub(count);
                 format!("Click: select {count} with {tag}  •  Alt+click: {without} without")
+            }
+            PropertiesHit::RemoveTag(tag) => format!("Remove tag {tag}"),
+            PropertiesHit::AddPartialTag { full, .. } => {
+                format!("Click to add {full} to all {} selected", self.properties.ratings.target_count)
             }
             PropertiesHit::TagRow { full, truncated } if full.contains('/') || truncated => full,
             PropertiesHit::FolderRow { path, .. } => path.to_string_lossy().into_owned(),
@@ -976,6 +1187,7 @@ impl AppCore {
         let to_rect = |rx: f32, top: f32, rw: f32, rh: f32| DipRect::new(rx, body_top + top - scroll, rw, rh);
 
         let ratings = &self.properties.ratings;
+        let can_edit = ratings.is_selection && ratings.target_count > 0;
         if ratings.target_count == 0 {
             if visible(y, 24.0) {
                 shapes.push(Shape::Text {
@@ -985,7 +1197,26 @@ impl AppCore {
                     ink: Ink::Muted,
                 });
             }
-            return BuiltContent { shapes, hits, total_h: y + 32.0 };
+            y += 28.0;
+            // Show disabled tag input so the user knows to select images first.
+            if visible(y, INPUT_H) {
+                let ir = to_rect(x, y, w, INPUT_H);
+                shapes.push(Shape::Box {
+                    rect: ir,
+                    radius: 6.0,
+                    fill: Some(Ink::Pill),
+                    stroke: Some((Ink::Border, 0.8)),
+                });
+                shapes.push(Shape::Input {
+                    rect: DipRect::new(ir.left + 8.0, ir.top, (ir.width() - 16.0).max(20.0), ir.height()),
+                    text: String::new(),
+                    placeholder: "Select images to change their tags".to_string(),
+                    cursor: 0,
+                    select_all: false,
+                    focused: false,
+                });
+            }
+            return BuiltContent { shapes, hits, total_h: y + INPUT_H + 16.0 };
         }
 
         // 1. Name / selection count.
@@ -1014,88 +1245,190 @@ impl AppCore {
             y += 18.0;
         }
 
-        // 2. Stars.
-        let (stars_text, stars_ink) = match ratings.stars {
-            StarsSum::None => ("☆☆☆☆☆".to_string(), Ink::Dim),
-            StarsSum::Single(n) => {
-                let filled = usize::from(n.min(5));
-                (format!("{}{}", "★".repeat(filled), "☆".repeat(5 - filled)), Ink::Gold)
-            }
-            StarsSum::Range { min, max } => (format!("{min}–{max} ★"), Ink::Gold),
+        // 2. Stars (clickable when images are selected).
+        let hovered_star = match self.properties.hovered {
+            Some(PropertiesHit::Star(n)) if can_edit => Some(n),
+            _ => None,
         };
-        if visible(y, 20.0) {
-            shapes.push(Shape::Text {
-                rect: to_rect(x, y, w, 20.0),
-                text: stars_text,
-                style: TextStyle::Body,
-                ink: stars_ink,
-            });
-        }
-        y += 22.0;
-
-        // 3. Flag & colour label.
-        let mut flag_parts: Vec<(&str, String, Ink)> = Vec::new();
-        if ratings.target_count == 1 {
-            if ratings.accepted > 0 {
-                flag_parts.push(("flag", "Accepted".to_string(), Ink::Green));
-            } else if ratings.rejected > 0 {
-                flag_parts.push(("flag", "Rejected".to_string(), Ink::Red));
-            }
-        } else {
-            if ratings.accepted > 0 {
-                flag_parts.push(("acc", format!("{} accepted", ratings.accepted), Ink::Green));
-            }
-            if ratings.rejected > 0 {
-                flag_parts.push(("rej", format!("{} rejected", ratings.rejected), Ink::Red));
-            }
-        }
-        if !flag_parts.is_empty() {
-            let mut fx = x;
-            if visible(y, 18.0) {
-                for (_, text, ink) in &flag_parts {
-                    let tw = text_width(text, TextStyle::Small) + 10.0;
+        if can_edit {
+            let star_w = 18.0;
+            if visible(y, 22.0) {
+                let single = match ratings.stars {
+                    StarsSum::Single(n) => Some(n),
+                    _ => None,
+                };
+                for n in 1..=5u8 {
+                    let sr = to_rect(x + f32::from(n - 1) * star_w, y, star_w, 22.0);
+                    let filled = hovered_star.map_or_else(
+                        || single.is_some_and(|s| n <= s),
+                        |h| n <= h,
+                    );
+                    let ink = if filled { Ink::Gold } else { Ink::Dim };
                     shapes.push(Shape::Text {
-                        rect: to_rect(fx, y, tw.min((x + w - fx).max(0.0)), 18.0),
+                        rect: sr,
+                        text: if filled { "★".to_string() } else { "☆".to_string() },
+                        style: TextStyle::BodyCenter,
+                        ink,
+                    });
+                    hits.push((sr, PropertiesHit::Star(n)));
+                }
+                if let StarsSum::Range { min, max } = ratings.stars {
+                    let rx = x + 5.0 * star_w + 6.0;
+                    let rw = (x + w - rx).max(0.0);
+                    if rw > 24.0 {
+                        shapes.push(Shape::Text {
+                            rect: to_rect(rx, y, rw, 22.0),
+                            text: format!("{min}–{max}"),
+                            style: TextStyle::Small,
+                            ink: Ink::Muted,
+                        });
+                    }
+                }
+            }
+            y += 24.0;
+        } else {
+            let (stars_text, stars_ink) = match ratings.stars {
+                StarsSum::None => ("☆☆☆☆☆".to_string(), Ink::Dim),
+                StarsSum::Single(n) => {
+                    let filled = usize::from(n.min(5));
+                    (format!("{}{}", "★".repeat(filled), "☆".repeat(5 - filled)), Ink::Gold)
+                }
+                StarsSum::Range { min, max } => (format!("{min}–{max} ★"), Ink::Gold),
+            };
+            if visible(y, 20.0) {
+                shapes.push(Shape::Text {
+                    rect: to_rect(x, y, w, 20.0),
+                    text: stars_text,
+                    style: TextStyle::Body,
+                    ink: stars_ink,
+                });
+            }
+            y += 22.0;
+        }
+
+        // 3. Flag buttons (clickable when images are selected; summary only otherwise).
+        if can_edit {
+            if visible(y, 22.0) {
+                let all_acc = ratings.accepted == ratings.target_count;
+                let all_rej = ratings.rejected == ratings.target_count;
+                let acc_label = if ratings.target_count > 1 && ratings.accepted > 0 && !all_acc {
+                    format!("Accept ({})", ratings.accepted)
+                } else {
+                    "Accept".to_string()
+                };
+                let rej_label = if ratings.target_count > 1 && ratings.rejected > 0 && !all_rej {
+                    format!("Reject ({})", ratings.rejected)
+                } else {
+                    "Reject".to_string()
+                };
+                let mut bx = x;
+                for (flag, label, active, ink) in [
+                    (PICK_ACCEPTED, acc_label, all_acc, Ink::Green),
+                    (PICK_REJECTED, rej_label, all_rej, Ink::Red),
+                ] {
+                    let bw = (text_width(&label, TextStyle::SmallCenter) + 14.0).min((w - 6.0) * 0.5);
+                    let br = to_rect(bx, y, bw, 22.0);
+                    let hit = PropertiesHit::Flag(flag);
+                    let hovered = self.properties.hovered.as_ref() == Some(&hit);
+                    let fill = if active || hovered { Ink::Hover } else { Ink::Pill };
+                    let stroke = if active {
+                        Some((ink, 1.1))
+                    } else if hovered {
+                        Some((Ink::AccentBorder, 1.0))
+                    } else {
+                        None
+                    };
+                    shapes.push(Shape::Box { rect: br, radius: 4.0, fill: Some(fill), stroke });
+                    shapes.push(Shape::Text {
+                        rect: br,
+                        text: label,
+                        style: TextStyle::SmallCenter,
+                        ink: if active { ink } else if hovered { Ink::Text } else { Ink::Muted },
+                    });
+                    hits.push((br, hit));
+                    bx += bw + 6.0;
+                }
+            }
+            y += 26.0;
+        } else {
+            let mut flag_parts: Vec<(String, Ink)> = Vec::new();
+            if ratings.accepted > 0 {
+                flag_parts.push(("Accepted".to_string(), Ink::Green));
+            } else if ratings.rejected > 0 {
+                flag_parts.push(("Rejected".to_string(), Ink::Red));
+            }
+            if !flag_parts.is_empty() {
+                if visible(y, 18.0) {
+                    let (text, ink) = &flag_parts[0];
+                    shapes.push(Shape::Text {
+                        rect: to_rect(x, y, w, 18.0),
                         text: text.clone(),
                         style: TextStyle::Small,
                         ink: *ink,
                     });
-                    fx += tw;
                 }
+                y += 20.0;
             }
-            y += 20.0;
         }
 
-        if !ratings.colors.is_empty() {
-            if visible(y, 18.0) {
+        // 4. Colour labels (5 clickable swatches when images are selected).
+        if can_edit {
+            if visible(y, 22.0) {
                 let mut cx = x;
-                for (label, count) in ratings.colors.iter().take(3) {
-                    let text = if ratings.target_count == 1 {
-                        label.name().to_string()
-                    } else {
-                        format!("{count} {}", label.name())
-                    };
-                    let dot_r = 4.0;
-                    let cy = body_top + y - scroll + 9.0;
+                for label in &ColorLabel::ASSIGNABLE {
+                    let sr = to_rect(cx, y, 22.0, 22.0);
+                    let hit = PropertiesHit::Color(label.clone());
+                    let hovered = self.properties.hovered.as_ref() == Some(&hit);
+                    let all_on = ratings
+                        .colors
+                        .iter()
+                        .any(|(c, n)| c == label && *n == ratings.target_count);
+                    let some_on = ratings.colors.iter().any(|(c, _)| c == label);
+                    let (mx, my) = ((sr.left + sr.right) * 0.5, (sr.top + sr.bottom) * 0.5);
+                    if all_on || hovered {
+                        let ring_ink = if all_on { Ink::Text } else { Ink::Muted };
+                        shapes.push(Shape::Box {
+                            rect: DipRect::new(mx - 8.5, my - 8.5, 17.0, 17.0),
+                            radius: 8.5,
+                            fill: None,
+                            stroke: Some((ring_ink, 1.2)),
+                        });
+                    } else if some_on {
+                        shapes.push(Shape::Box {
+                            rect: DipRect::new(mx - 8.5, my - 8.5, 17.0, 17.0),
+                            radius: 8.5,
+                            fill: None,
+                            stroke: Some((Ink::Dim, 1.0)),
+                        });
+                    }
                     shapes.push(Shape::Box {
-                        rect: DipRect::new(cx, cy - dot_r, dot_r * 2.0, dot_r * 2.0),
-                        radius: dot_r,
+                        rect: DipRect::new(mx - 5.5, my - 5.5, 11.0, 11.0),
+                        radius: 5.5,
                         fill: label.rgb().map(Ink::Rgb),
                         stroke: None,
                     });
-                    cx += 12.0;
-                    let tw = text_width(&text, TextStyle::Small) + 10.0;
-                    let avail = (x + w - cx).max(0.0);
-                    if avail > 12.0 {
-                        shapes.push(Shape::Text {
-                            rect: to_rect(cx, y, tw.min(avail), 18.0),
-                            text,
-                            style: TextStyle::Small,
-                            ink: Ink::Text,
-                        });
-                    }
-                    cx += tw;
+                    hits.push((sr, hit));
+                    cx += 24.0;
                 }
+            }
+            y += 24.0;
+        } else if !ratings.colors.is_empty() {
+            if visible(y, 18.0) {
+                let (label, _) = &ratings.colors[0];
+                let dot_r = 4.0;
+                let cy = body_top + y - scroll + 9.0;
+                shapes.push(Shape::Box {
+                    rect: DipRect::new(x, cy - dot_r, dot_r * 2.0, dot_r * 2.0),
+                    radius: dot_r,
+                    fill: label.rgb().map(Ink::Rgb),
+                    stroke: None,
+                });
+                shapes.push(Shape::Text {
+                    rect: to_rect(x + 12.0, y, (w - 12.0).max(0.0), 18.0),
+                    text: label.name().to_string(),
+                    style: TextStyle::Small,
+                    ink: Ink::Text,
+                });
             }
             y += 20.0;
         }
@@ -1112,7 +1445,7 @@ impl AppCore {
         }
         y += SECTION_GAP;
 
-        // 4. Tags (above camera data).
+        // 5. Tags (above camera data).
         if visible(y, 16.0) {
             shapes.push(Shape::Text {
                 rect: to_rect(x, y, w, 16.0),
@@ -1148,18 +1481,38 @@ impl AppCore {
                 let partial = entry.count < entry.total;
                 let row_h = TAG_ROW_H;
                 if visible(y, row_h) {
+                    let remove_w = if can_edit { 20.0 } else { 0.0 };
                     let count_text = partial.then(|| format!("{}/{}", entry.count, entry.total));
                     let pill_w = count_text
                         .as_deref()
                         .map_or(0.0, |t| (text_width(t, TextStyle::SmallCenter) + 12.0).max(34.0));
-                    let text_w = (w - pill_w - if pill_w > 0.0 { 6.0 } else { 0.0 }).max(30.0);
+                    let right_controls = remove_w
+                        + pill_w
+                        + if remove_w > 0.0 && pill_w > 0.0 { 4.0 } else { 0.0 }
+                        + if remove_w > 0.0 || pill_w > 0.0 { 4.0 } else { 0.0 };
+                    let text_w = (w - right_controls).max(30.0);
 
-                    let leaf_ink = if partial { Ink::Muted } else { Ink::Text };
+                    let row_rect = to_rect(x, y, text_w, row_h);
+                    let row_hovered = partial
+                        && can_edit
+                        && matches!(
+                            &self.properties.hovered,
+                            Some(PropertiesHit::AddPartialTag { full, .. }) if full == &entry.full
+                        );
+                    if row_hovered {
+                        shapes.push(Shape::Box {
+                            rect: row_rect,
+                            radius: 4.0,
+                            fill: Some(Ink::Hover),
+                            stroke: None,
+                        });
+                    }
+
+                    let leaf_ink = if row_hovered || !partial { Ink::Text } else { Ink::Muted };
                     let leaf_fit = fit(&entry.leaf, TextStyle::Small, text_w, self.config.long_names);
                     let leaf_truncated = leaf_fit != entry.leaf;
                     let leaf_w = text_width(&leaf_fit, TextStyle::Small);
 
-                    let row_rect = to_rect(x, y, text_w, row_h);
                     shapes.push(Shape::Text {
                         rect: DipRect::new(row_rect.left, row_rect.top, (leaf_w + 4.0).min(text_w), row_h),
                         text: leaf_fit,
@@ -1187,13 +1540,42 @@ impl AppCore {
                         }
                     }
 
-                    hits.push((
-                        row_rect,
-                        PropertiesHit::TagRow { full: entry.full.clone(), truncated },
-                    ));
+                    let row_hit = if partial && can_edit {
+                        PropertiesHit::AddPartialTag { full: entry.full.clone(), truncated }
+                    } else {
+                        PropertiesHit::TagRow { full: entry.full.clone(), truncated }
+                    };
+                    hits.push((row_rect, row_hit));
+
+                    let mut right_x = x + w;
+                    if can_edit {
+                        right_x -= remove_w;
+                        let rem_rect = to_rect(right_x, y + 3.0, 18.0, row_h - 6.0);
+                        let rem_hit = PropertiesHit::RemoveTag(entry.full.clone());
+                        let rem_hov = self.properties.hovered.as_ref() == Some(&rem_hit);
+                        if rem_hov {
+                            shapes.push(Shape::Box {
+                                rect: rem_rect,
+                                radius: 4.0,
+                                fill: Some(Ink::Hover),
+                                stroke: None,
+                            });
+                        }
+                        shapes.push(Shape::Text {
+                            rect: rem_rect,
+                            text: "✕".to_string(),
+                            style: TextStyle::SmallCenter,
+                            ink: if rem_hov { Ink::Red } else { Ink::Dim },
+                        });
+                        hits.push((rem_rect, rem_hit));
+                        if pill_w > 0.0 {
+                            right_x -= 4.0;
+                        }
+                    }
 
                     if let Some(count_str) = count_text {
-                        let pill_rect = to_rect(x + w - pill_w, y + 2.0, pill_w, row_h - 4.0);
+                        right_x -= pill_w;
+                        let pill_rect = to_rect(right_x, y + 2.0, pill_w, row_h - 4.0);
                         let hit = PropertiesHit::TagCount {
                             tag: entry.full.clone(),
                             count: entry.count,
@@ -1214,6 +1596,136 @@ impl AppCore {
                 }
                 y += row_h;
             }
+        }
+
+        // Sidecar warning for RAW / HEIC / AVIF when sidecars are disabled.
+        if can_edit && !self.config.enable_xmp_sidecars && ratings.untaggable_count > 0 {
+            y += 6.0;
+            let warn_text = if ratings.target_count == 1 {
+                "Can't be tagged without sidecar files".to_string()
+            } else {
+                format!(
+                    "{} of {} can't be tagged without sidecar files",
+                    ratings.untaggable_count, ratings.target_count
+                )
+            };
+            let box_h = 54.0;
+            if visible(y, box_h) {
+                let wr = to_rect(x, y, w, box_h);
+                shapes.push(Shape::Box {
+                    rect: wr,
+                    radius: 6.0,
+                    fill: Some(Ink::Pill),
+                    stroke: Some((Ink::Border, 0.8)),
+                });
+                shapes.push(Shape::Text {
+                    rect: DipRect::new(wr.left + 8.0, wr.top + 4.0, (w - 16.0).max(20.0), 18.0),
+                    text: fit(&warn_text, TextStyle::Small, (w - 16.0).max(20.0), self.config.long_names),
+                    style: TextStyle::Small,
+                    ink: Ink::Muted,
+                });
+                let btn_label = "Enable sidecar files";
+                let btn_w = (text_width(btn_label, TextStyle::SmallCenter) + 16.0).min(w - 16.0);
+                let btn = DipRect::new(wr.left + 8.0, wr.top + 25.0, btn_w, 22.0);
+                let hovered = self.properties.hovered == Some(PropertiesHit::EnableSidecars);
+                shapes.push(Shape::Box {
+                    rect: btn,
+                    radius: 4.0,
+                    fill: Some(if hovered { Ink::Hover } else { Ink::Accent }),
+                    stroke: Some((Ink::AccentBorder, 1.0)),
+                });
+                shapes.push(Shape::Text {
+                    rect: btn,
+                    text: btn_label.to_string(),
+                    style: TextStyle::SmallCenter,
+                    ink: Ink::Text,
+                });
+                hits.push((btn, PropertiesHit::EnableSidecars));
+            }
+            y += box_h + 4.0;
+        }
+
+        // Inline tag text field below the tags list.
+        y += 6.0;
+        let focused = self.has_properties_text_focus();
+        let placeholder = if !can_edit {
+            "Select images to change their tags".to_string()
+        } else if ratings.target_count == 1 {
+            "Add a tag to 1 image".to_string()
+        } else {
+            format!("Add a tag to {} images", ratings.target_count)
+        };
+        if visible(y, INPUT_H) {
+            let ir = to_rect(x, y, w, INPUT_H);
+            let border = if focused {
+                (Ink::AccentBorder, 1.2)
+            } else if can_edit && self.properties.hovered == Some(PropertiesHit::TagInput) {
+                (Ink::Muted, 1.0)
+            } else {
+                (Ink::Border, 0.8)
+            };
+            shapes.push(Shape::Box {
+                rect: ir,
+                radius: 6.0,
+                fill: Some(Ink::Pill),
+                stroke: Some(border),
+            });
+            shapes.push(Shape::Input {
+                rect: DipRect::new(ir.left + 8.0, ir.top, (ir.width() - 16.0).max(20.0), ir.height()),
+                text: if can_edit { self.properties.tag_input.query.clone() } else { String::new() },
+                placeholder,
+                cursor: self.properties.tag_input.cursor,
+                select_all: self.properties.tag_input.select_all,
+                focused,
+            });
+            if can_edit {
+                hits.push((ir, PropertiesHit::TagInput));
+            }
+        }
+        y += INPUT_H + 4.0;
+
+        // Suggestions below the input while focused.
+        if focused && !self.properties.suggestions.is_empty() {
+            for (idx, row) in self.properties.suggestions.iter().enumerate() {
+                if visible(y, SUGGESTION_ROW_H) {
+                    let sr = to_rect(x, y, w, SUGGESTION_ROW_H);
+                    let hit = PropertiesHit::Suggestion(idx);
+                    let highlighted = idx == self.properties.suggestion_idx
+                        || self.properties.hovered.as_ref() == Some(&hit);
+                    if highlighted {
+                        shapes.push(Shape::Box {
+                            rect: sr,
+                            radius: 4.0,
+                            fill: Some(Ink::Hover),
+                            stroke: None,
+                        });
+                    }
+                    let label = if row.is_new {
+                        format!("Add “{}”", row.tag)
+                    } else {
+                        row.tag.replace('/', " › ")
+                    };
+                    let count_w = if row.count > 0 { 32.0 } else { 0.0 };
+                    let text_w = (w - 14.0 - count_w).max(20.0);
+                    shapes.push(Shape::Text {
+                        rect: DipRect::new(sr.left + 8.0, sr.top, text_w, SUGGESTION_ROW_H),
+                        text: fit(&label, TextStyle::Small, text_w, self.config.long_names),
+                        style: TextStyle::Small,
+                        ink: if highlighted || row.is_new { Ink::Text } else { Ink::Muted },
+                    });
+                    if row.count > 0 {
+                        shapes.push(Shape::Text {
+                            rect: DipRect::new(sr.right - count_w - 4.0, sr.top, count_w, SUGGESTION_ROW_H),
+                            text: row.count.to_string(),
+                            style: TextStyle::SmallCenter,
+                            ink: Ink::Dim,
+                        });
+                    }
+                    hits.push((sr, hit));
+                }
+                y += SUGGESTION_ROW_H;
+            }
+            y += 2.0;
         }
 
         // Divider before Details.
@@ -1312,7 +1824,7 @@ mod tests {
         ratings.insert(paths[1].clone(), meta(5, PICK_ACCEPTED, ColorLabel::Red, &["Places/Europe/Berlin"]));
         ratings.insert(paths[2].clone(), meta(2, PICK_REJECTED, ColorLabel::Blue, &["Travel"]));
 
-        let sum = summarize_ratings(&paths, true, &ratings, &HashSet::new(), false);
+        let sum = summarize_ratings(&paths, true, &ratings, &HashSet::new(), false, true);
         assert_eq!(sum.target_count, 3);
         assert_eq!(sum.stars, StarsSum::Range { min: 2, max: 5 });
         assert_eq!((sum.accepted, sum.rejected), (2, 1));
@@ -1363,9 +1875,9 @@ mod tests {
         let paths: Vec<PathBuf> = ["a.jpg", "b.jpg", "c.jpg"].iter().map(PathBuf::from).collect();
         let mut ratings = HashMap::new();
         ratings.insert(paths[0].clone(), meta(3, 0, ColorLabel::None, &["Sun"]));
-        let sum = summarize_ratings(&paths, true, &ratings, &HashSet::new(), true);
+        let sum = summarize_ratings(&paths, true, &ratings, &HashSet::new(), true, true);
         assert_eq!(sum.reading, Some((1, 3)));
-        let done = summarize_ratings(&paths, true, &ratings, &HashSet::new(), false);
+        let done = summarize_ratings(&paths, true, &ratings, &HashSet::new(), false, true);
         assert_eq!(done.reading, None);
     }
 
@@ -1436,5 +1948,138 @@ mod tests {
             summary: FileDetailsSummary { count: 1, ..Default::default() },
         }));
         assert_eq!(core.properties.details.count, 1);
+    }
+
+    #[test]
+    fn step3_editing_respects_selection_sidecars_and_suggestions() {
+        let mut core = AppCore::new(AppConfig::default(), RecentSelfWrite::default(), None, false);
+        let files: Vec<PathBuf> = ["a.jpg", "b.cr3", "c.jpg"].iter().map(PathBuf::from).collect();
+        core.folder_index.set_items(PathBuf::from("dir"), files.clone(), None);
+        core.rating_cache.insert(files[0].clone(), meta(0, 0, ColorLabel::None, &["Places/Berlin"]));
+        core.rating_cache.insert(files[1].clone(), meta(0, 0, ColorLabel::None, &[]));
+        core.rating_cache.insert(files[2].clone(), meta(0, 0, ColorLabel::None, &["Family"]));
+        core.overview = Some(Box::new(crate::core::app::OverviewCore {
+            ui: OverviewState::default(),
+            thumbs: ThumbnailScheduler::new(128, || {}),
+            thumb_dim: 128,
+            undo: Vec::new(),
+            ratings_left: 0,
+            rebuild_due: false,
+        }));
+
+        // 1. Cursor preview only (no selection): field disabled and clicks do not emit edits.
+        core.overview.as_mut().unwrap().ui.select_only(&files, 0);
+        core.overview.as_mut().unwrap().ui.clear_selection();
+        core.sync_properties();
+        let panel = format!("{:?}", core.properties_panel(1200.0, 800.0).unwrap());
+        assert!(panel.contains("Select images to change their tags"));
+        assert!(!core.has_properties_text_focus());
+
+        // 2. Select a.jpg and b.cr3 (sidecars off -> 1 of 2 untaggable warning).
+        core.overview
+            .as_mut()
+            .unwrap()
+            .ui
+            .select([files[0].clone(), files[1].clone()].into_iter().collect());
+        core.sync_properties();
+        assert_eq!(core.properties.ratings.untaggable_count, 1);
+        let layout = core.properties_layout(1200.0, 800.0).unwrap();
+        let built = core.build_properties_content(&layout);
+        let find_hit = |pred: &dyn Fn(&PropertiesHit) -> bool| {
+            built.hits.iter().find(|(_, h)| pred(h)).map(|(r, _)| *r).unwrap()
+        };
+
+        // Enable sidecars button turns them on and clears the warning.
+        let btn = find_hit(&|h| matches!(h, PropertiesHit::EnableSidecars));
+        let out = core.properties_click(1200.0, 800.0, btn.left + 4.0, btn.top + 4.0, false);
+        assert!(matches!(out, Some(PopupOutcome::Toast(_))));
+        assert!(core.config.enable_xmp_sidecars);
+        assert_eq!(core.properties.ratings.untaggable_count, 0);
+
+        // Clicking a star, flag, color, partial tag, and remove tag emits the right RatingEdits.
+        let built = core.build_properties_content(&layout);
+        let center_of = |pred: &dyn Fn(&PropertiesHit) -> bool| {
+            let r = built.hits.iter().find(|(_, h)| pred(h)).unwrap().0;
+            ((r.left + r.right) * 0.5, (r.top + r.bottom) * 0.5)
+        };
+        let (x, y) = center_of(&|h| matches!(h, PropertiesHit::Star(4)));
+        assert_eq!(
+            core.properties_click(1200.0, 800.0, x, y, false),
+            Some(PopupOutcome::Edit(RatingEdit::Stars(4)))
+        );
+        let (x, y) = center_of(&|h| matches!(h, PropertiesHit::Flag(PICK_ACCEPTED)));
+        assert_eq!(
+            core.properties_click(1200.0, 800.0, x, y, false),
+            Some(PopupOutcome::Edit(RatingEdit::Flag(PICK_ACCEPTED)))
+        );
+        let (x, y) = center_of(&|h| matches!(h, PropertiesHit::Color(ColorLabel::Green)));
+        assert_eq!(
+            core.properties_click(1200.0, 800.0, x, y, false),
+            Some(PopupOutcome::Edit(RatingEdit::Color(ColorLabel::Green)))
+        );
+        let (x, y) = center_of(&|h| matches!(h, PropertiesHit::AddPartialTag { full, .. } if full == "Places/Berlin"));
+        assert_eq!(
+            core.properties_click(1200.0, 800.0, x, y, false),
+            Some(PopupOutcome::Edit(RatingEdit::AddTags(vec!["Places/Berlin".into()])))
+        );
+        let (x, y) = center_of(&|h| matches!(h, PropertiesHit::RemoveTag(t) if t == "Places/Berlin"));
+        assert_eq!(
+            core.properties_click(1200.0, 800.0, x, y, false),
+            Some(PopupOutcome::Edit(RatingEdit::RemoveTag("Places/Berlin".into())))
+        );
+
+        // Focus tag input, type "fam", press Enter -> adds existing suggestion "Family".
+        let (x, y) = center_of(&|h| matches!(h, PropertiesHit::TagInput));
+        core.properties_click(1200.0, 800.0, x, y, false);
+        assert!(core.has_properties_text_focus());
+        for ch in "fam".chars() {
+            core.properties_text_key(&TextKey::Insert(ch.to_string()));
+        }
+        assert_eq!(core.properties.suggestions[0].tag, "Family");
+        assert_eq!(
+            core.properties_text_key(&TextKey::Enter),
+            PopupOutcome::Edit(RatingEdit::AddTags(vec!["Family".into()]))
+        );
+
+        // Esc unfocuses text field and returns focus to Grid.
+        core.properties_text_key(&TextKey::Escape);
+        assert!(!core.has_properties_text_focus());
+        assert_eq!(core.panels.focus, UiFocus::Grid);
+
+        // Adding a tag while Untagged filter is active drops the image from selection, while
+        // Ctrl+Z (undo_overview_rating) still reaches it.
+        let dir = std::env::temp_dir().join(format!("imgview_props_untagged_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let img = dir.join("solo.jpg");
+        image::RgbImage::new(4, 4).save(&img).unwrap();
+        let recent = RecentSelfWrite::default();
+        let worker = crate::core::metadata::MetadataWorker::new(recent.clone(), |_| {});
+        let mut c2 = AppCore::new(AppConfig::default(), recent, None, false);
+        c2.folder_index.set_items(dir.clone(), vec![img.clone()], None);
+        c2.rating_cache.insert(img.clone(), ImageRatingMeta::default());
+        c2.folder_index.filter.tags.push(String::new()); // Untagged
+        c2.overview = Some(Box::new(crate::core::app::OverviewCore {
+            ui: OverviewState::default(),
+            thumbs: ThumbnailScheduler::new(128, || {}),
+            thumb_dim: 128,
+            undo: Vec::new(),
+            ratings_left: 0,
+            rebuild_due: false,
+        }));
+        c2.grid_opening();
+        c2.overview.as_mut().unwrap().ui.select_only(&[img.clone()], 0);
+        let outcome = c2.rate_overview_selection(&worker, RatingEdit::AddTags(vec!["Trip".into()]), false);
+        assert!(matches!(outcome, crate::core::app::OverviewRatingOutcome::Applied { rebuild_filter: true, .. }));
+        c2.resort_shown();
+        c2.sync_overview_items(1200.0, 800.0);
+        assert!(c2.folder_index.items.is_empty());
+        assert_eq!(c2.overview.as_ref().unwrap().ui.selected_count(), 0);
+        // Ctrl+Z still reaches and undoes the image that dropped out of the filter.
+        let undone = c2.undo_overview_rating(&worker, false);
+        assert!(matches!(undone, crate::core::app::OverviewUndoOutcome::Undone { rebuild_filter: true, .. }));
+        c2.resort_shown();
+        assert_eq!(c2.folder_index.items, vec![img]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

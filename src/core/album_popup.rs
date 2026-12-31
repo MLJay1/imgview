@@ -819,7 +819,7 @@ impl AppCore {
             p.shapes.push(Shape::Input {
                 rect: DipRect::new(i.left + 9.0, i.top, i.width() - 18.0, i.height()),
                 text: popup.input.query.clone(),
-                placeholder,
+                placeholder: placeholder.to_string(),
                 cursor: popup.input.cursor,
                 select_all: popup.input.select_all,
                 focused: true,

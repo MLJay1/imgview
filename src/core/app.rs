@@ -682,6 +682,7 @@ impl AppCore {
         self.sort_menu.close();
         self.search_bar.focused = false;
         self.search_bar.select_all = false;
+        self.properties.blur_tag_input();
     }
 
     pub fn filter_menu_layout(&self, client_w_dip: f32, client_h_dip: f32) -> FilterMenuLayout {

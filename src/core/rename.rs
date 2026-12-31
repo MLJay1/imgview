@@ -735,7 +735,7 @@ impl AppCore {
         p.shapes.push(Shape::Input {
             rect: DipRect::new(i.left + 9.0, i.top, i.width() - 18.0, i.height()),
             text: rename.input.query.clone(),
-            placeholder: DEFAULT_RENAME_PATTERN,
+            placeholder: DEFAULT_RENAME_PATTERN.to_string(),
             cursor: rename.input.cursor,
             select_all: rename.input.select_all,
             focused: true,

@@ -1522,13 +1522,18 @@ impl WindowState {
     }
 
     fn has_text_focus(&self) -> bool {
-        self.core.is_popup_open() || (self.search_bar.open && self.search_bar.focused)
+        self.core.is_popup_open()
+            || (self.search_bar.open && self.search_bar.focused)
+            || self.core.has_properties_text_focus()
     }
 
     fn type_text(&mut self, text: String) -> DeferredOp {
         let key = TextKey::Insert(text);
         if self.core.is_popup_open() {
             let outcome = self.core.popup_key(&key);
+            self.apply_popup_outcome(outcome)
+        } else if self.core.has_properties_text_focus() {
+            let outcome = self.core.properties_text_key(&key);
             self.apply_popup_outcome(outcome)
         } else if self.has_text_focus() {
             self.handle_search_key(&key, 0)
@@ -2980,10 +2985,9 @@ impl WindowState {
             return op;
         }
         let alt = unsafe { GetKeyState(VK_MENU.0 as i32) < 0 };
-        if self.core.properties_click(client_w_dip, client_h_dip, x_dip, y_dip, alt) {
+        if let Some(outcome) = self.core.properties_click(client_w_dip, client_h_dip, x_dip, y_dip, alt) {
             self.ignore_alt_release |= alt;
-            self.invalidate();
-            return DeferredOp::None;
+            return self.apply_popup_outcome(outcome);
         }
         let hit = self.overview_hit(x_dip, y_dip);
         let grid = self.overview_grid();
@@ -5336,10 +5340,16 @@ unsafe extern "system" fn wnd_proc(
                 state.filter_menu.hovered_hit = None;
                 state.invalidate();
                 (Some(LRESULT(0)), DeferredOp::None)
-            } else if state.core.is_popup_open() || (state.search_bar.open && state.search_bar.focused) {
+            } else if state.core.is_popup_open()
+                || (state.search_bar.open && state.search_bar.focused)
+                || state.core.has_properties_text_focus()
+            {
                 if let Some(key) = text_key(vk, hwnd) {
                     let op = if state.core.is_popup_open() {
                         let outcome = state.core.popup_key(&key);
+                        state.apply_popup_outcome(outcome)
+                    } else if state.core.has_properties_text_focus() {
+                        let outcome = state.core.properties_text_key(&key);
                         state.apply_popup_outcome(outcome)
                     } else {
                         state.handle_search_key(&key, vk)
@@ -5350,11 +5360,16 @@ unsafe extern "system" fn wnd_proc(
                     && (chord.ctrl || chord.alt || vk >= 0x70)
                     && match action {
                         Action::CloseWindow => true,
-                        Action::UndoMetadata => state.tag_picker.open || state.browse.open,
+                        Action::UndoMetadata => {
+                            state.tag_picker.open
+                                || state.browse.open
+                                || state.core.has_properties_text_focus()
+                        }
                         Action::EditTags => state.tag_picker.open,
+                        Action::TogglePropertiesPanel => state.core.has_properties_text_focus(),
                         Action::ToggleBrowse => state.browse.open || !state.core.is_popup_open(),
                         Action::ToggleSearch
-            | Action::ToggleFilterMenu
+                        | Action::ToggleFilterMenu
                         | Action::ToggleSortMenu
                         | Action::ClearFilters => !state.core.is_popup_open(),
                         _ => false,

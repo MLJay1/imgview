@@ -54,7 +54,7 @@ pub enum Shape {
     Input {
         rect: DipRect,
         text: String,
-        placeholder: &'static str,
+        placeholder: String,
         cursor: usize,
         select_all: bool,
         focused: bool,

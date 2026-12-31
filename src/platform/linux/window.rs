@@ -1061,10 +1061,15 @@ impl LinuxState {
         }
     }
 
-    /// Key press while the tag popover is open or the search bar has the focus.
+    /// Key press while a popup, the Properties tag input, or the search bar has the focus.
     fn handle_text_key(&mut self, key: &TextKey, code: KeyCode) {
         if self.core.is_popup_open() {
             let outcome = self.core.popup_key(key);
+            self.apply_popup_outcome(outcome);
+            return;
+        }
+        if self.core.has_properties_text_focus() {
+            let outcome = self.core.properties_text_key(key);
             self.apply_popup_outcome(outcome);
             return;
         }
@@ -2282,8 +2287,8 @@ impl LinuxState {
             return true;
         }
         let alt = self.modifiers.alt_key();
-        if self.core.properties_click(cw_dip, ch_dip, x_dip, y_dip, alt) {
-            self.request_redraw();
+        if let Some(outcome) = self.core.properties_click(cw_dip, ch_dip, x_dip, y_dip, alt) {
+            self.apply_popup_outcome(outcome);
             return true;
         }
         false
@@ -3551,7 +3556,10 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                     st.request_redraw();
                     return;
                 }
-                if st.core.is_popup_open() || (st.search_bar.open && st.search_bar.focused) {
+                if st.core.is_popup_open()
+                    || (st.search_bar.open && st.search_bar.focused)
+                    || st.core.has_properties_text_focus()
+                {
                     if let Some(key) = st.text_key(code) {
                         st.handle_text_key(&key, code);
                     } else if let Some(chord) = keycode_to_keychord(code, st.modifiers)
@@ -3559,11 +3567,16 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                         && (chord.ctrl || chord.alt || chord.key.starts_with('F') && chord.key.len() > 1)
                         && match action {
                             Action::CloseWindow => true,
-                            Action::UndoMetadata => st.tag_picker.open || st.browse.open,
+                            Action::UndoMetadata => {
+                                st.tag_picker.open
+                                    || st.browse.open
+                                    || st.core.has_properties_text_focus()
+                            }
                             Action::EditTags => st.tag_picker.open,
+                            Action::TogglePropertiesPanel => st.core.has_properties_text_focus(),
                             Action::ToggleBrowse => st.browse.open || !st.core.is_popup_open(),
                             Action::ToggleSearch
-            | Action::ToggleFilterMenu
+                            | Action::ToggleFilterMenu
                             | Action::ToggleSortMenu
                             | Action::ClearFilters => !st.core.is_popup_open(),
                             _ => false,

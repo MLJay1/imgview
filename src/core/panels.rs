@@ -418,8 +418,12 @@ impl AppCore {
         // Clicking anywhere inside a panel focuses it; clicking outside returns focus to the grid.
         if let Some(p) = layout.panels.iter().find(|p| p.rect.contains(x, y)) {
             self.panels.focus = UiFocus::Panel(p.id);
+            if p.id != PanelId::Properties {
+                self.properties.blur_tag_input();
+            }
         } else if y >= layout.center.top && y < layout.center.bottom {
             self.panels.focus = UiFocus::Grid;
+            self.properties.blur_tag_input();
         }
 
         PanelMouseOutcome::Outside

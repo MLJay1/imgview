@@ -1333,7 +1333,7 @@ impl AppCore {
         p.shapes.push(Shape::Input {
             rect: DipRect::new(i.left + 9.0, i.top, i.width() - 44.0, i.height()),
             text: state.input.query.clone(),
-            placeholder: "All photos directly in the folder",
+            placeholder: "All photos directly in the folder".to_string(),
             cursor: state.input.cursor,
             select_all: state.input.select_all,
             focused: true,

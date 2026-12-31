@@ -2413,7 +2413,7 @@ impl WgpuRenderer {
                         push_input!(
                             *rect,
                             text.as_str(),
-                            *placeholder,
+                            placeholder.as_str(),
                             *cursor,
                             *select_all,
                             *focused
