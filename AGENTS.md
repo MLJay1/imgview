@@ -38,6 +38,13 @@ Plans, and reasons behind finished work: `PLAN.local.md`, if present. Read the p
   which reaches their file manager even from there.
 - Say what wasn't tested. Linux is only compiled here, never run.
 
+## Plan and workspace
+- Keep `PLAN.local.md` current when work finishes: remove completed plans, update the order,
+  add non-obvious reasons to the reference, and list what wasn't tried in the running app.
+  Stale plans cause duplicate or conflicting work across sessions.
+- Keep the workspace tidy: delete temporary scripts, test outputs, and stray notes before
+  finishing, and never commit `*.local.md`.
+
 ## Commits
 - Commit finished work to `main` without asking, one topic per commit. No branches: one person
   works here. Other sessions may be working too, so leave out changes you didn't make.
