@@ -107,3 +107,15 @@ codegen-units = 1
 strip = "symbols"
 # Not "abort": decoder panics on malformed files are caught (see `contain_decoder_panic`).
 panic = "unwind"
+
+# For `scripts/install.ps1`: rebuilds take seconds instead of minutes, and photos open 0-3% slower.
+# Published versions use `release`.
+[profile.local]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true
+
+# Decoders are only compiled once, so they keep the full optimization.
+[profile.local.package."*"]
+codegen-units = 1

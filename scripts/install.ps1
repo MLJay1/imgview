@@ -1,14 +1,17 @@
+# -Release: as fast as the published version, but every build takes minutes.
 param(
     [switch]$NoBuild,
-    [switch]$ForceBuild
+    [switch]$ForceBuild,
+    [switch]$Release
 )
 
 $ErrorActionPreference = 'Stop'
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
-$srcExe = Join-Path $repoRoot "target\release\imgview.exe"
+$buildProfile = if ($Release) { "release" } else { "local" }
+$srcExe = Join-Path $repoRoot "target\$buildProfile\imgview.exe"
 
-# Automatically build the latest release binary if missing, forced, or older than source files.
+# Automatically build the latest binary if missing, forced, or older than source files.
 $needsBuild = $ForceBuild -or (-not (Test-Path $srcExe))
 if (-not $needsBuild -and -not $NoBuild) {
     $exeTime = (Get-Item $srcExe).LastWriteTimeUtc
@@ -29,15 +32,15 @@ if (-not $needsBuild -and -not $NoBuild) {
 
 if ($needsBuild) {
     if ($NoBuild) {
-        Write-Host "Release binary not found at $srcExe. Run 'cargo build --release' first (or omit -NoBuild)." -ForegroundColor Red
+        Write-Host "Binary not found at $srcExe. Run 'cargo build --profile $buildProfile' first (or omit -NoBuild)." -ForegroundColor Red
         exit 1
     }
-    Write-Host "Building latest release binary (cargo build --release)..." -ForegroundColor Cyan
+    Write-Host "Building the latest version (cargo build --profile $buildProfile)..." -ForegroundColor Cyan
     Push-Location $repoRoot
     try {
-        & cargo build --release
+        & cargo build --profile $buildProfile
         if ($LASTEXITCODE -ne 0) {
-            Write-Host "cargo build --release failed with exit code $LASTEXITCODE." -ForegroundColor Red
+            Write-Host "cargo build failed with exit code $LASTEXITCODE." -ForegroundColor Red
             exit $LASTEXITCODE
         }
     } finally {
@@ -46,7 +49,7 @@ if ($needsBuild) {
 }
 
 if (-not (Test-Path $srcExe)) {
-    Write-Host "Release binary not found at $srcExe." -ForegroundColor Red
+    Write-Host "Binary not found at $srcExe." -ForegroundColor Red
     exit 1
 }
 

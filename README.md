@@ -145,7 +145,7 @@ cargo build --release
 cargo build --release --features avif-asm
 ```
 
-On Windows, run `.\scripts\install.ps1` to install to `%LOCALAPPDATA%\imgview\imgview.exe` and register associations. On Linux, run `./scripts/install.sh` to install to `~/.local/bin/imgview` and register the `.desktop` entry.
+On Windows, run `.\scripts\install.ps1` to build and install to `%LOCALAPPDATA%\imgview\imgview.exe` and register associations. It uses a build setting that opens photos 0–3% slower but rebuilds in seconds after a change instead of minutes; add `-Release` for the full optimization of the published version. On Linux, run `./scripts/install.sh` after `cargo build --release` to install to `~/.local/bin/imgview` and register the `.desktop` entry.
 
 ## Basic Controls
 
