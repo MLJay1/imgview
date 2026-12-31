@@ -320,7 +320,7 @@ impl AppCore {
             Accept => (has_path, meta.pick_label == PICK_ACCEPTED),
             Reject => (has_path, meta.pick_label == PICK_REJECTED),
             ClearRating => (has_path && meta.rating > 0, false),
-            Undo => (self.can_undo_current_meta() || self.can_undo_rename(), false),
+            Undo => (self.can_undo_current_meta() || self.can_undo_file_op(), false),
             FolderOverview => (has_path && self.config.grid_views.has_overview(), false),
             Library => (self.config.grid_views.has_library(), false),
             Search | Browse | Filter | Sort => (has_path, false),
@@ -358,7 +358,7 @@ impl AppCore {
             Accept => (any, selection.pick == Some(PICK_ACCEPTED)),
             Reject => (any, selection.pick == Some(PICK_REJECTED)),
             ClearRating => (any && selection.any_rated, false),
-            Undo => (undo || self.can_undo_rename(), false),
+            Undo => (undo || self.can_undo_file_op(), false),
             // Only from one grid to the other.
             FolderOverview => {
                 (one && self.library.is_some() && self.config.grid_views.has_overview(), false)

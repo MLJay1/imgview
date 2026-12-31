@@ -95,7 +95,7 @@ To open quickly, the library keeps an index and thumbnails of images that are sl
 - **Metadata.** A rating or tag is written to a copy, the copy is checked, and only then does it take the place of the original. Everything else in the file stays as it was. If a file is locked, or its metadata has a structure imgview doesn't know, it is left alone and you are told.
 - **Rotations** are stored without touching the pixels: only the note that says which side is up changes (EXIF orientation), and the result is compared with the original before it is saved.
 - **RAW files and videos** are never written to. Their ratings and tags go into XMP sidecars.
-- **Moving, copying, renaming, importing.** Nothing is ever replaced because of a name clash. RAW, JPEG, and XMP files of a picture stay together. When moving to another drive, the copy is compared with the original before the original is removed.
+- **Moving, copying, renaming, importing.** Nothing is ever replaced because of a name clash. RAW, JPEG, and XMP files of a picture stay together. When moving to another drive, the copy is compared with the original before the original is removed. *Undo* in the message after a move, or `Ctrl+Z` while nothing else has been edited, puts everything back where it was.
 - **Deleting** goes to the Recycle Bin or trash, and imgview asks first for more than one image. If a drive has no Recycle Bin, it asks before anything is deleted for good.
 - **Other programs.** The library refuses to move or delete a photo that has changed since you last saw it.
 
@@ -165,7 +165,7 @@ All shortcuts can be changed in Settings (`Ctrl+,`). Right-click for a menu; *Se
 | Edit tags and label | `K` |
 | Add to or remove from albums | `J` |
 | Red / Yellow / Green / Blue / Purple label | `6` / `7` / `8` / `9` / `P` |
-| Undo the last rating, label, tag, change of tags in *Browse*, or rename | `Ctrl+Z` |
+| Undo the last rating, label, tag, change of tags in *Browse*, rename, or move | `Ctrl+Z` |
 | Toggle RAW direct demosaic | `D` |
 | Toggle gallery strip / search / filter | `G` / `Ctrl+F` / `Ctrl+Shift+F` |
 | Toggle folder overview / library | `Shift+G` / `Ctrl+L` |

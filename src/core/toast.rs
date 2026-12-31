@@ -17,18 +17,24 @@ pub struct ToastState {
     message: String,
     expires_at: Instant,
     has_undo: bool,
+    /// The button moves files back.
+    is_move: bool,
     undo_hovered: bool,
 }
 
 impl ToastState {
     pub fn show(message: impl Into<String>) -> Self {
         let expires_at = Instant::now() + SHOWN_FOR;
-        Self { message: message.into(), expires_at, has_undo: false, undo_hovered: false }
+        Self { message: message.into(), expires_at, has_undo: false, is_move: false, undo_hovered: false }
     }
 
     pub fn with_undo(message: impl Into<String>) -> Self {
         let expires_at = Instant::now() + UNDO_SHOWN_FOR;
         Self { expires_at, has_undo: true, ..Self::show(message) }
+    }
+
+    pub fn for_move(message: impl Into<String>) -> Self {
+        Self { is_move: true, ..Self::with_undo(message) }
     }
 
     pub fn is_active(&self) -> bool {
@@ -79,6 +85,9 @@ impl AppCore {
 
     /// Takes back what the message says, if it has a button for that.
     pub fn undo_from_toast(&mut self) -> Option<PopupOutcome> {
+        if self.active_toast().is_some_and(|t| t.is_move) {
+            return Some(self.undo_move_from_toast());
+        }
         if let Some(undone) = self.undo_folder_removal() {
             return Some(undone);
         }

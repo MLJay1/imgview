@@ -554,7 +554,6 @@ fn has_arrived(file: &Path, expected: (u64, u64)) -> io::Result<bool> {
 }
 
 /// Call after `copy` has been synced.
-#[cfg(any(not(windows), test))]
 pub(crate) fn is_identical_on_disk(original: &Path, copy: &Path) -> io::Result<bool> {
     has_arrived(copy, hash_file(original)?)
 }

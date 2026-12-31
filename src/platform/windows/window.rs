@@ -1701,7 +1701,7 @@ impl WindowState {
             return self.apply_popup_outcome(outcome);
         }
         if action == Action::UndoMetadata
-            && let Some(op) = self.core.undo_rename()
+            && let Some(op) = self.core.undo_file_op()
         {
             return self.start_file_op(op);
         }
@@ -3048,7 +3048,11 @@ impl WindowState {
             (_, Err(e)) => self.show_warning(e),
             (FileOpKind::Copy(_), Ok(true)) => self.show_toast(op.describe(op.paths.len())),
             (FileOpKind::Copy(_), Ok(false)) => self.show_warning("Not all files were copied"),
-            (_, Ok(_)) if !removed.is_empty() => self.show_toast(op.describe(removed.len())),
+            (_, Ok(_)) if !removed.is_empty() => {
+                if self.config.show_toasts {
+                    self.set_toast(self.core.file_op_toast(op, removed.len()));
+                }
+            }
             // Cancelled before anything happened.
             (_, Ok(_)) => {}
         }

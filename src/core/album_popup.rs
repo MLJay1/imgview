@@ -518,6 +518,11 @@ impl AppCore {
         gone: &HashSet<PathBuf>,
         moved: &[(PathBuf, PathBuf)],
     ) -> Option<String> {
+        if !moved.is_empty() {
+            self.remember_move(moved);
+        } else if matches!(kind, FileOpKind::Copy(_)) || !gone.is_empty() {
+            self.last_move = None;
+        }
         if *kind == FileOpKind::Recycle {
             self.tag_edits.files_deleted(gone);
         }

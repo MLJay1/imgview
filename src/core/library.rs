@@ -2423,7 +2423,38 @@ mod tests {
             assert!(dest.join(file).exists(), "{file}");
         }
         assert_eq!(std::fs::read(dest.join("a.jpg")).unwrap(), b"one/trip/a.jpg");
-        assert_eq!(std::fs::read_dir(w.dir.join("one")).unwrap().count(), 2, "b.jpg and trip");
+        let one = w.dir.join("one");
+        assert_eq!(std::fs::read_dir(&one).unwrap().count(), 2, "b.jpg and trip");
+
+        // The message takes it back, with the names and the sidecars of before and new ones.
+        let removed = op.removed_paths();
+        assert!(w.core.albums_after_file_op(&op.kind, &removed, &moved).is_none());
+        w.core.apply_file_op_removals(&removed);
+        assert!(w.core.can_undo_file_op());
+        w.core.toast = Some(w.core.file_op_toast(&op, removed.len()));
+        w.core.last_edit_id += 1;
+        std::fs::remove_file(dest.join("a (1).arw.xmp")).unwrap();
+        std::fs::write(dest.join("a (1).jpg.xmp"), "new").unwrap();
+        std::fs::write(one.join("a.arw"), "other").unwrap();
+        let undo = |w: &mut Window| {
+            let Some(PopupOutcome::FileOp(op)) = w.core.undo_from_toast() else { panic!() };
+            let FileOpStart::Run(op) = w.core.begin_file_op(op, false, false) else { panic!() };
+            let result = op.job().unwrap()();
+            let FileOpKind::Rename(job) = &op.kind else { panic!() };
+            (result, w.core.finish_rename(job).1)
+        };
+        let (result, message) = undo(&mut w);
+        assert!(result.unwrap_err().contains("another file in its old place") && message.is_none());
+        assert_eq!(std::fs::read(one.join("a.arw")).unwrap(), b"other");
+        assert!(dest.join("a (1).arw").exists() && dest.join("a (1).jpg").exists());
+        std::fs::remove_file(one.join("a.arw")).unwrap();
+        assert_eq!(undo(&mut w), (Ok(()), Some("Moved a.arw back to one".into())));
+        for file in ["a.jpg", "a.arw", "a.xmp", "a.jpg.xmp"] {
+            assert!(one.join(file).exists(), "{file}");
+        }
+        assert_eq!(std::fs::read_dir(dest).unwrap().count(), 2, "a.jpg and inner, as before");
+        assert!(w.core.albums.album("Best").unwrap().images.contains(&one.join("a.jpg")));
+        assert!(matches!(w.core.undo_from_toast(), Some(PopupOutcome::Toast(_))), "only once");
     }
 
     #[test]

@@ -969,16 +969,18 @@ pub(crate) fn fold_name(name: &std::ffi::OsStr) -> String {
     if cfg!(windows) { name.to_lowercase() } else { name.into_owned() }
 }
 
+/// The same for all files of one picture: RAW, JPEG, sidecars.
+pub(crate) fn picture_key(file: &Path) -> (&Path, String) {
+    let mut base = fold_name(file.file_name().unwrap_or_default());
+    base.truncate(base_len(Path::new(&base)));
+    (file.parent().unwrap_or(Path::new("")), base)
+}
+
 /// Puts the files of one picture (RAW, JPEG, sidecars) together.
 fn transfer_groups(files: &[PathBuf]) -> Vec<Vec<&PathBuf>> {
     let mut groups: std::collections::BTreeMap<(&Path, String), Vec<&PathBuf>> = Default::default();
-    for f in files {
-        let Some(name) = f.file_name() else {
-            continue;
-        };
-        let mut base = fold_name(name);
-        base.truncate(base_len(Path::new(&base)));
-        groups.entry((f.parent().unwrap_or(Path::new("")), base)).or_default().push(f);
+    for f in files.iter().filter(|f| f.file_name().is_some()) {
+        groups.entry(picture_key(f)).or_default().push(f);
     }
     groups.into_values().collect()
 }
@@ -1028,39 +1030,19 @@ pub fn plan_transfer(
 /// number appended. Returns one message per file that failed, and adds the others to `moved`.
 #[cfg(any(not(windows), test))]
 pub fn transfer_files(files: &[PathBuf], dest: &Path, copy: bool, moved: &mut Moves) -> Vec<String> {
-    use std::fs::OpenOptions;
-    use std::io::ErrorKind;
-
     let mut errors = Vec::new();
     'groups: for members in &transfer_groups(files) {
-        // Claim every name of the group by creating it empty: that fails if it already exists,
-        // so nothing can be overwritten even if another program writes there at the same time.
         let mut claimed: Vec<PathBuf> = Vec::new();
         for n in 0u32.. {
-            let mut clash = false;
-            for file in members {
-                let name = file.file_name().unwrap_or_default();
-                let target = dest.join(numbered_name(file, n));
-                match OpenOptions::new().write(true).create_new(true).open(&target) {
-                    Ok(_) => claimed.push(target),
-                    Err(e) if e.kind() == ErrorKind::AlreadyExists && n < 10_000 => {
-                        clash = true;
-                        break;
-                    }
-                    Err(e) => {
-                        errors.push(format!("{}: {e}", name.to_string_lossy()));
-                        for c in &claimed {
-                            let _ = std::fs::remove_file(c);
-                        }
-                        continue 'groups;
-                    }
+            claimed = members.iter().map(|file| dest.join(numbered_name(file, n))).collect();
+            match claim_names(&claimed) {
+                Ok(()) => break,
+                Err((_, e)) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 10_000 => {}
+                Err((i, e)) => {
+                    let name = members[i].file_name().unwrap_or_default();
+                    errors.push(format!("{}: {e}", name.to_string_lossy()));
+                    continue 'groups;
                 }
-            }
-            if !clash {
-                break;
-            }
-            for c in claimed.drain(..) {
-                let _ = std::fs::remove_file(c);
             }
         }
         let pairs = || members.iter().map(|f| f.as_path()).zip(claimed.iter().map(PathBuf::as_path));
@@ -1073,9 +1055,22 @@ pub fn transfer_files(files: &[PathBuf], dest: &Path, copy: bool, moved: &mut Mo
     errors
 }
 
+/// Claims all names by creating them empty, or none: that fails if one already exists, so nothing
+/// can be overwritten even if another program writes there at the same time. The error says which.
+pub(crate) fn claim_names(names: &[PathBuf]) -> Result<(), (usize, std::io::Error)> {
+    for (i, name) in names.iter().enumerate() {
+        if let Err(e) = std::fs::OpenOptions::new().write(true).create_new(true).open(name) {
+            for claimed in &names[..i] {
+                let _ = std::fs::remove_file(claimed);
+            }
+            return Err((i, e));
+        }
+    }
+    Ok(())
+}
+
 /// Moves or copies all files of a picture onto their (empty) targets, or none of them.
-#[cfg(any(not(windows), test))]
-fn transfer_picture(files: &[(&Path, &Path)], copy: bool) -> Result<(), String> {
+pub(crate) fn transfer_picture(files: &[(&Path, &Path)], copy: bool) -> Result<(), String> {
     use std::fs;
     let failed = |file: &Path, e: std::io::Error| {
         format!("{}: {e}", file.file_name().unwrap_or_default().to_string_lossy())
@@ -1111,7 +1106,6 @@ fn transfer_picture(files: &[(&Path, &Path)], copy: bool) -> Result<(), String> 
     })
 }
 
-#[cfg(any(not(windows), test))]
 pub(crate) fn copy_onto(src: &Path, target: &Path, verify: bool) -> std::io::Result<()> {
     use std::fs::{self, FileTimes, OpenOptions};
     let meta = fs::metadata(src)?;

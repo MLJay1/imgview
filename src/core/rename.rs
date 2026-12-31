@@ -8,9 +8,12 @@ use crate::core::app::AppCore;
 use crate::core::catalog::short_hash;
 use crate::core::dates::{is_date, month_name};
 use crate::core::decode::{contain_decoder_panic, read_capture_info};
-use crate::core::overview::{base_len, fold_name, FileOp, FileOpKind};
+use crate::core::overview::{
+    base_len, claim_names, fold_name, picture_key, transfer_picture, FileOp, FileOpKind,
+};
 use crate::core::paint::{Ink, Panel, Shape, TextStyle};
 use crate::core::popup::{PopupOutcome, TaskMessage};
+use crate::core::toast::ToastState;
 use crate::core::ui::{truncate_middle, DipRect, SearchBarState, TextKey, TOOLBAR_HEIGHT_DIP};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
@@ -26,6 +29,16 @@ const ROW_H: f32 = 22.0;
 const VISIBLE_ROWS: usize = 10;
 
 type Renames = Vec<(PathBuf, PathBuf)>;
+
+/// The pictures that were moved last.
+#[derive(Debug)]
+pub(crate) struct LastMove {
+    /// `last_edit_id` at that time; `None` if another folder has been opened since. Then only the
+    /// button in the message takes it back.
+    pub(crate) edit_id: Option<u64>,
+    /// Where the files are now and where they were.
+    back: Vec<Renames>,
+}
 
 /// The files of one picture: images first, then sidecars.
 #[derive(Debug, Clone, Default)]
@@ -410,6 +423,92 @@ fn rename_all(plan: &[Renames]) -> (Vec<Renames>, Vec<String>) {
     (done, errors)
 }
 
+/// Moves pictures back to where they were, each with all of its files or not at all. Like
+/// `rename_all`, it says what was moved and what went wrong.
+fn move_back(plan: &[Renames]) -> (Vec<Renames>, Vec<String>) {
+    let mut plan = plan.to_vec();
+    update_sidecars(&mut plan);
+    let (mut done, mut errors) = (Vec::new(), Vec::new());
+    for mut files in plan {
+        let Some((from, to)) = files.first().cloned() else { continue };
+        let folder = to.parent().unwrap_or(Path::new(""));
+        let explain = |e: Error| match e.kind() {
+            ErrorKind::AlreadyExists => "there is another file in its old place".into(),
+            _ => explain(&e),
+        };
+        let result = if folder.is_dir() {
+            match rename_picture(&files) {
+                Err(e) if e.kind() == ErrorKind::CrossesDevices => {
+                    let targets: Vec<PathBuf> = files.iter().map(|(_, to)| to.clone()).collect();
+                    let pairs: Vec<_> = files.iter().map(|(a, b)| (a.as_path(), b.as_path())).collect();
+                    claim_names(&targets).map_err(|(_, e)| explain(e)).and_then(|()| {
+                        transfer_picture(&pairs, false)
+                    })
+                }
+                result => result.map_err(explain),
+            }
+        } else {
+            Err(format!("the folder {} no longer exists", file_label(folder)))
+        };
+        if let Err(e) = result {
+            errors.push(format!("{}: {e}", file_label(&from)));
+            // On another drive, some originals may be gone and others not.
+            files.retain(|(from, to)| matches!(from.try_exists(), Ok(false)) && to.exists());
+        }
+        if !files.is_empty() {
+            done.push(files);
+        }
+    }
+    (done, errors)
+}
+
+/// Sidecars can have appeared or disappeared since the pictures were moved.
+fn update_sidecars(plan: &mut [Renames]) {
+    let is_xmp = |p: &Path| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("xmp"));
+    let pictures: HashMap<(PathBuf, String), usize> = plan
+        .iter()
+        .enumerate()
+        .filter_map(|(i, files)| {
+            let (folder, base) = picture_key(&files.first()?.0);
+            Some(((folder.to_path_buf(), base), i))
+        })
+        .collect();
+    let label = |p: &Path| fold_name(p.file_name().unwrap_or_default());
+    let place = |p: &Path| (p.parent().map(Path::to_path_buf), label(p));
+    let known: HashSet<_> = plan.iter().flatten().map(|(from, _)| place(from)).collect();
+    let folders: HashSet<&PathBuf> = known.iter().filter_map(|(folder, _)| folder.as_ref()).collect();
+    let mut added = Vec::new();
+    // Pictures that share their name with an image that was there before.
+    let mut shared = HashSet::new();
+    for entry in folders.iter().flat_map(std::fs::read_dir).flatten().flatten() {
+        let path = entry.path();
+        let (folder, base) = picture_key(&path);
+        let Some(&i) = pictures.get(&(folder.to_path_buf(), base)) else { continue };
+        if known.contains(&place(&path)) {
+            continue;
+        }
+        if is_xmp(&path) {
+            added.push((i, path));
+        } else {
+            shared.insert(i);
+        }
+    }
+    for files in plan.iter_mut() {
+        files.retain(|(from, _)| !is_xmp(from) || !matches!(from.try_exists(), Ok(false)));
+    }
+    for (i, path) in added {
+        let is_its_own = plan[i].iter().any(|(from, _)| label(from) + ".xmp" == label(&path));
+        if shared.contains(&i) && !is_its_own {
+            continue;
+        }
+        let Some((_, to)) = plan[i].first() else { continue };
+        let (old, now) = (file_label(to), file_label(&path));
+        let name = format!("{}{}", &old[..base_len(Path::new(&old))], &now[base_len(Path::new(&now))..]);
+        let to = to.with_file_name(name);
+        plan[i].push((path, to));
+    }
+}
+
 pub(crate) fn explain(e: &Error) -> String {
     match e.kind() {
         ErrorKind::AlreadyExists => "the new name is already in use".into(),
@@ -431,11 +530,18 @@ fn step_aside(files: &Renames) -> Renames {
         .collect()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum RenameKind {
+    Rename,
+    UndoRename,
+    UndoMove,
+}
+
 /// A rename for the file operation thread, and afterwards what came of it.
 #[derive(Debug)]
 pub struct RenameJob {
     plan: Vec<Renames>,
-    is_undo: bool,
+    kind: RenameKind,
     done: Mutex<Vec<Renames>>,
 }
 
@@ -447,19 +553,22 @@ impl PartialEq for RenameJob {
 impl Eq for RenameJob {}
 
 impl RenameJob {
-    fn new(plan: Vec<Renames>, is_undo: bool) -> Arc<Self> {
-        Arc::new(Self { plan, is_undo, done: Mutex::default() })
+    fn new(plan: Vec<Renames>, kind: RenameKind) -> Arc<Self> {
+        Arc::new(Self { plan, kind, done: Mutex::default() })
     }
 
     pub fn run(&self) -> Result<(), String> {
-        let (done, errors) = rename_all(&self.plan);
+        let ((done, errors), verb) = match self.kind {
+            RenameKind::UndoMove => (move_back(&self.plan), "moved back"),
+            RenameKind::Rename | RenameKind::UndoRename => (rename_all(&self.plan), "renamed"),
+        };
         let renamed = done.len();
         *self.done.lock().unwrap_or_else(|e| e.into_inner()) = done;
         match errors.as_slice() {
             [] => Ok(()),
-            [one] => Err(format!("Not renamed: {one}")),
+            [one] => Err(format!("Not {verb}: {one}")),
             [first, rest @ ..] => Err(format!(
-                "{renamed} renamed, {} not: {first} (and {} more)",
+                "{renamed} {verb}, {} not: {first} (and {} more)",
                 errors.len(),
                 rest.len()
             )),
@@ -597,7 +706,7 @@ impl AppCore {
         if plan.iter().flatten().all(|(from, to)| from == to) {
             return PopupOutcome::Toast("The files already have these names".into());
         }
-        PopupOutcome::FileOp(FileOp { kind: FileOpKind::Rename(RenameJob::new(plan, false)), paths, pairs })
+        PopupOutcome::FileOp(FileOp { kind: FileOpKind::Rename(RenameJob::new(plan, RenameKind::Rename)), paths, pairs })
     }
 
     pub(crate) fn rename_click(&mut self, client_w_dip: f32, x: f32, y: f32) -> PopupOutcome {
@@ -673,22 +782,65 @@ impl AppCore {
         Some(p)
     }
 
-    pub fn can_undo_rename(&self) -> bool {
+    /// Whether the last thing that was done is a rename or a move.
+    pub fn can_undo_file_op(&self) -> bool {
         self.last_rename.as_ref().is_some_and(|(edit, _)| *edit == self.last_edit_id)
+            || self.last_move.as_ref().is_some_and(|last| last.edit_id == Some(self.last_edit_id))
     }
 
-    /// Takes back the last rename, unless something else has been edited since.
-    pub fn undo_rename(&mut self) -> Option<FileOp> {
-        if self.compare.is_some() || !self.can_undo_rename() {
+    /// Takes back the last rename or move, unless something else has been edited since.
+    pub fn undo_file_op(&mut self) -> Option<FileOp> {
+        if self.compare.is_some() || !self.can_undo_file_op() {
             return None;
         }
-        let (_, done) = self.last_rename.take()?;
-        let back: Vec<Renames> = done
-            .into_iter()
-            .map(|files| reversed(&files))
-            .collect();
+        let Some((_, done)) = self.last_rename.take() else { return self.plan_move_back() };
+        let back: Vec<Renames> = done.iter().map(reversed).collect();
         let paths = back.iter().map(|files| files[0].0.clone()).collect();
-        Some(FileOp { kind: FileOpKind::Rename(RenameJob::new(back, true)), paths, pairs: 0 })
+        let job = RenameJob::new(back, RenameKind::UndoRename);
+        Some(FileOp { kind: FileOpKind::Rename(job), paths, pairs: 0 })
+    }
+
+    /// It can be tried again until it has worked.
+    fn plan_move_back(&self) -> Option<FileOp> {
+        let back = self.last_move.as_ref()?.back.clone();
+        let paths = back.iter().map(|files| files[0].0.clone()).collect();
+        let job = RenameJob::new(back, RenameKind::UndoMove);
+        Some(FileOp { kind: FileOpKind::Rename(job), paths, pairs: 0 })
+    }
+
+    /// For the button in the message about the move.
+    pub(crate) fn undo_move_from_toast(&mut self) -> PopupOutcome {
+        if self.compare.is_some() {
+            return PopupOutcome::Toast("Close the comparison first".into());
+        }
+        match self.plan_move_back() {
+            Some(op) => PopupOutcome::FileOp(op),
+            None => PopupOutcome::Toast("The move can't be undone any more".into()),
+        }
+    }
+
+    /// `moved` says where the files were and where they are now.
+    pub(crate) fn remember_move(&mut self, moved: &[(PathBuf, PathBuf)]) {
+        let mut index = HashMap::new();
+        let mut back: Vec<Renames> = Vec::new();
+        for (from, to) in moved {
+            let i = *index.entry(picture_key(from)).or_insert_with(|| {
+                back.push(Vec::new());
+                back.len() - 1
+            });
+            back[i].push((to.clone(), from.clone()));
+        }
+        self.last_move = Some(LastMove { edit_id: Some(self.last_edit_id), back });
+    }
+
+    /// The message about a finished move or deletion; `done` counts images.
+    pub fn file_op_toast(&self, op: &FileOp, done: usize) -> ToastState {
+        let message = op.describe(done);
+        if matches!(op.kind, FileOpKind::Move(_)) && self.last_move.is_some() {
+            ToastState::for_move(message)
+        } else {
+            ToastState::show(message)
+        }
     }
 
     /// Call when `job` has run: carries over everything we know about the files to their new
@@ -698,16 +850,28 @@ impl AppCore {
         if done.is_empty() {
             return (Vec::new(), None);
         }
-        let mut message = match (job.is_undo, done.len()) {
-            (true, _) => "Undone: the files have their old names again".to_string(),
-            (false, 1) => format!("Renamed to {}", file_label(&done[0][0].1)),
-            (false, n) => format!("Renamed {n} images"),
+        let (first, count) = (&done[0][0].1, done.len());
+        let mut message = match (job.kind, count) {
+            (RenameKind::UndoRename, _) => "Undone: the files have their old names again".to_string(),
+            (RenameKind::UndoMove, 1) => {
+                let folder = first.parent().unwrap_or(Path::new(""));
+                format!("Moved {} back to {}", file_label(first), file_label(folder))
+            }
+            (RenameKind::UndoMove, n) => format!("Moved {n} images back"),
+            (RenameKind::Rename, 1) => format!("Renamed to {}", file_label(first)),
+            (RenameKind::Rename, n) => format!("Renamed {n} images"),
         };
         let map: HashMap<PathBuf, PathBuf> =
             done.iter().flatten().filter(|(from, to)| from != to).cloned().collect();
         let gone: HashSet<PathBuf> =
             map.keys().filter(|from| matches!(from.try_exists(), Ok(false))).cloned().collect();
-        self.last_rename = (!job.is_undo).then_some((self.last_edit_id, done));
+        // What couldn't be moved back can be tried again.
+        self.last_move = self.last_move.take().filter(|_| job.kind == RenameKind::UndoMove);
+        if let Some(last) = &mut self.last_move {
+            last.back.retain(|files| !files.iter().any(|(from, _)| map.contains_key(from)));
+        }
+        self.last_move = self.last_move.take().filter(|last| !last.back.is_empty());
+        self.last_rename = (job.kind == RenameKind::Rename).then_some((self.last_edit_id, done));
         let touched = self.files_have_new_names(&map);
         let moved: Vec<(PathBuf, PathBuf)> = map.into_iter().collect();
         if let Some(error) = self.albums_follow(&moved) {
@@ -908,6 +1072,37 @@ mod tests {
         assert_eq!(state(&dir2), before);
         fs::remove_dir_all(&dir).unwrap();
         fs::remove_dir_all(&dir2).unwrap();
+    }
+
+    #[test]
+    fn pictures_go_back_to_another_drive() {
+        let dir = temp_dir("drives");
+        let mut old = dir.join("old");
+        fs::create_dir_all(&old).unwrap();
+        if cfg!(windows) {
+            // The network path of the same folder counts as another drive, if there is one.
+            let share = dir.to_string_lossy().replacen(':', "$", 1);
+            let share = PathBuf::from(format!(r"\\localhost\{share}"));
+            if share.is_dir() {
+                old = share.join("old");
+            }
+        }
+        let now = create(&dir, &["a (1).cr3", "a (1).xmp", "b.jpg"]);
+        let plan = vec![
+            vec![(now[0].clone(), old.join("a.cr3")), (now[1].clone(), old.join("a.xmp"))],
+            vec![(now[2].clone(), old.join("b.jpg"))],
+        ];
+        // Only one of the two names is taken.
+        create(&old, &["a.xmp"]);
+        let (done, errors) = move_back(&plan);
+        assert_eq!((done.len(), errors.len()), (1, 1), "{errors:?}");
+        assert_eq!(state(&old), ["a.xmp=a.xmp", "b.jpg=b.jpg"]);
+        assert!(now[0].exists() && now[1].exists() && !now[2].exists());
+        fs::remove_file(old.join("a.xmp")).unwrap();
+        assert_eq!(move_back(&plan[..1]).1, [""; 0]);
+        assert_eq!(state(&old), ["a.cr3=a (1).cr3", "a.xmp=a (1).xmp", "b.jpg=b.jpg"]);
+        assert!(!now[0].exists() && !now[1].exists());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

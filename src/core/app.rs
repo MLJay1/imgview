@@ -280,6 +280,7 @@ pub struct AppCore {
     pub(crate) delete_confirmed: bool,
     /// The renamed files, and `last_edit_id` at that time.
     pub(crate) last_rename: Option<(u64, Vec<Vec<(PathBuf, PathBuf)>>)>,
+    pub(crate) last_move: Option<crate::core::rename::LastMove>,
     pub duplicate_search: Option<DuplicateSearch>,
     pub export: Option<Box<ExportState>>,
     pub import: Option<Box<ImportPopup>>,
@@ -383,6 +384,7 @@ impl AppCore {
             album_popup: None,
             delete_confirmed: false,
             last_rename: None,
+            last_move: None,
             renaming: false,
             duplicate_search: None,
             export: None,
@@ -1124,6 +1126,9 @@ impl AppCore {
         self.close_menus();
         self.close_popups();
         self.last_rename = None;
+        if let Some(last) = &mut self.last_move {
+            last.edit_id = None;
+        }
         self.gallery_state.scroll_x_dip = 0.0;
         self.gallery_state.hovered_index = None;
         self.last_synced_gallery_index = None;

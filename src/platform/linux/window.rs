@@ -1271,7 +1271,7 @@ impl LinuxState {
             return;
         }
         if action == Action::UndoMetadata
-            && let Some(op) = self.core.undo_rename()
+            && let Some(op) = self.core.undo_file_op()
         {
             self.start_file_op(op);
             return;
@@ -2771,7 +2771,11 @@ impl LinuxState {
         match (&op.kind, result) {
             (_, Err(e)) => self.show_warning(e),
             (FileOpKind::Copy(_), Ok(())) => self.show_toast(op.describe(op.paths.len())),
-            (_, Ok(())) => self.show_toast(op.describe(removed.len())),
+            (_, Ok(())) => {
+                if self.config.show_toasts {
+                    self.set_toast(self.core.file_op_toast(op, removed.len()));
+                }
+            }
         }
         if let Some(warning) = album_warning {
             self.show_warning(warning);

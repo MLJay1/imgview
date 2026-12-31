@@ -220,6 +220,7 @@ impl AppCore {
         let map: HashMap<PathBuf, PathBuf> =
             images.filter_map(|p| places.new_place(&p).map(|to| (p, to))).collect();
         self.last_rename = None;
+        self.last_move = None;
         *touched = self.files_have_new_names(&map);
         let own_folders = [
             &mut self.last_transfer_dir,
