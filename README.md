@@ -174,7 +174,7 @@ All shortcuts can be changed in Settings (`Ctrl+,`). Right-click for a menu; *Se
 | Toggle RAW direct demosaic | `D` |
 | Toggle gallery strip / search / filter | `G` / `Ctrl+F` / `Ctrl+Shift+F` |
 | Toggle folder overview / library | `Shift+G` / `Ctrl+L` |
-| Toggle folders panel / hide or show panels | `Ctrl+Shift+L` / `Tab` |
+| Toggle folders / properties panel / hide or show panels | `Ctrl+Shift+L` / `Ctrl+P` / `Tab` |
 | One step back | `Esc` |
 | Browse tags, dates, and cameras | `Ctrl+B` |
 | Exclude a tag, date, filter, or folder | `Alt`+click |

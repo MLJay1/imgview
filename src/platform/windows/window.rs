@@ -1795,6 +1795,11 @@ impl WindowState {
                 self.relayout_overview();
                 DeferredOp::None
             }
+            Action::TogglePropertiesPanel => {
+                self.core.toggle_panel(PanelId::Properties);
+                self.relayout_overview();
+                DeferredOp::None
+            }
             Action::ToggleAllPanels => {
                 if self.core.toggle_all_panels() {
                     self.relayout_overview();
@@ -2698,6 +2703,7 @@ impl WindowState {
                 &c.folder_index.search_query,
                 ov.ratings_left > 0,
             );
+            c.sync_properties();
             self.invalidate();
         }
     }
@@ -2708,6 +2714,7 @@ impl WindowState {
         if let Some(ov) = c.overview.as_mut() {
             ov.ui.move_cursor(&c.folder_index.items, &grid, step, ctrl, shift);
         }
+        c.sync_properties();
         self.request_visible_thumbnails();
         self.invalidate();
     }
@@ -2723,36 +2730,10 @@ impl WindowState {
         if let Some(edit) = RatingEdit::from_action(action) {
             return Some(self.rate_overview_selection(edit));
         }
+        if action.runs_directly_in_overview() {
+            return None;
+        }
         let step = match action {
-            Action::ToggleOverview
-            | Action::ToggleLibrary
-            | Action::Compare
-            | Action::MoveToFolder
-            | Action::EditTags
-            | Action::AddToAlbum
-            | Action::TogglePairs
-            | Action::ToggleBursts
-            | Action::ToggleStack
-            | Action::ToggleShowRejected
-            | Action::RenameFiles
-            | Action::Export
-            | Action::ImportPhotos
-            | Action::FindIdentical
-            | Action::FindSimilar
-            | Action::SelectExtraCopies
-            | Action::ToggleToolbar
-            | Action::ToggleSearch
-            | Action::ToggleBrowse
-            | Action::ToggleFilterMenu
-            | Action::ClearFilters
-            | Action::ToggleSortMenu
-            | Action::ReverseSort
-            | Action::ToggleFullscreen
-            | Action::ToggleAlwaysOnTop
-            | Action::OpenFile
-            | Action::OpenSettings
-            | Action::SaveRotations
-            | Action::CloseWindow => return None,
             Action::NextImage => CursorMove::Right,
             Action::PrevImage => CursorMove::Left,
             Action::FirstImage => CursorMove::First,
@@ -2891,6 +2872,23 @@ impl WindowState {
                 return Some(op);
             }
         }
+        if self.core.panels.focus == UiFocus::Panel(PanelId::Properties) {
+            let key = match vk {
+                0x26 => Some(TextKey::Up),
+                0x28 => Some(TextKey::Down),
+                0x23 => Some(TextKey::End),
+                0x24 => Some(TextKey::Home),
+                0x1B => Some(TextKey::Escape),
+                _ => None,
+            };
+            if let Some(key) = key {
+                let (cw, ch) = self.renderer.client_size_dip();
+                if self.core.properties_key(&key, cw, ch) {
+                    self.invalidate();
+                }
+                return Some(DeferredOp::None);
+            }
+        }
         let step = match vk {
             0x25 => CursorMove::Left,
             0x26 => CursorMove::Up,
@@ -2907,6 +2905,7 @@ impl WindowState {
                     && let Some(cursor) = ov.ui.cursor()
                 {
                     ov.ui.toggle(&c.folder_index.items, cursor);
+                    c.sync_properties();
                     self.invalidate();
                 }
                 return Some(DeferredOp::None);
@@ -2920,6 +2919,7 @@ impl WindowState {
                     && ov.ui.selected_count() > 0
                 {
                     ov.ui.clear_selection();
+                    self.core.sync_properties();
                     self.invalidate();
                     return Some(DeferredOp::None);
                 }
@@ -2979,6 +2979,12 @@ impl WindowState {
         if handled {
             return op;
         }
+        let alt = unsafe { GetKeyState(VK_MENU.0 as i32) < 0 };
+        if self.core.properties_click(client_w_dip, client_h_dip, x_dip, y_dip, alt) {
+            self.ignore_alt_release |= alt;
+            self.invalidate();
+            return DeferredOp::None;
+        }
         let hit = self.overview_hit(x_dip, y_dip);
         let grid = self.overview_grid();
         let c = &mut self.core;
@@ -2993,6 +2999,7 @@ impl WindowState {
             }
             Some(OverviewHit::Card { index, on_check }) => {
                 c.press_image(index, on_check, ctrl, shift, (x_dip, y_dip));
+                c.sync_properties();
                 self.invalidate();
                 return if self.core.drag.is_some() { DeferredOp::CaptureMouse } else { DeferredOp::None };
             }
@@ -3005,7 +3012,10 @@ impl WindowState {
                 return DeferredOp::CaptureMouse;
             }
             Some(OverviewHit::Button(button)) => return self.press_overview_button(button),
-            None if y_dip < grid.area.bottom && !ctrl && !shift => ov.ui.clear_selection(),
+            None if y_dip < grid.area.bottom && !ctrl && !shift => {
+                ov.ui.clear_selection();
+                c.sync_properties();
+            }
             None => {}
         }
         self.invalidate();
@@ -5075,6 +5085,9 @@ unsafe extern "system" fn wnd_proc(
                     // Scrolling must not change what is behind the open menu.
                 } else if state.core.is_over_sidebar(client_w_dip, client_h_dip, x_dip, y_dip) {
                     state.core.sidebar_scroll(client_w_dip, client_h_dip, -(delta as f32) * 3.0);
+                    state.invalidate();
+                } else if state.core.is_over_properties(client_w_dip, client_h_dip, x_dip, y_dip) {
+                    state.core.properties_scroll(client_w_dip, client_h_dip, -(delta as f32) * 3.0);
                     state.invalidate();
                 } else if state.overview.is_some() {
                     if (wparam.0 & 0x0008) != 0 {

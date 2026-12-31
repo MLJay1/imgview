@@ -29,6 +29,7 @@ pub mod paint;
 pub mod pairs;
 pub mod panels;
 pub mod popup;
+pub mod properties;
 pub mod psd;
 pub mod rejected_hide;
 pub mod rename;

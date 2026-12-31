@@ -288,6 +288,7 @@ pub enum Action {
     ToggleShowRejected,
     ToggleFoldersPanel,
     ToggleAllPanels,
+    TogglePropertiesPanel,
 }
 
 impl Action {
@@ -363,6 +364,7 @@ impl Action {
             Self::ToggleShowRejected => "Show Rejected",
             Self::ToggleFoldersPanel => "Folders Panel",
             Self::ToggleAllPanels => "Hide/Show Panels",
+            Self::TogglePropertiesPanel => "Properties Panel",
         }
     }
 }
@@ -388,9 +390,50 @@ impl Action {
             CopyImage | CopyPath | DeleteToRecycleBin | FileProperties | RevealInExplorer
             | OpenFile | MoveToFolder | RenameFiles | Export | ImportPhotos => Self::GROUPS[3],
             ToggleGallery | ToggleToolbar | ToggleOverview | ToggleLibrary | ToggleFoldersPanel
-            | ToggleAllPanels | Compare | ToggleFullscreen | ToggleAlwaysOnTop | OpenSettings
-            | CloseWindow => Self::GROUPS[4],
+            | TogglePropertiesPanel | ToggleAllPanels | Compare | ToggleFullscreen
+            | ToggleAlwaysOnTop | OpenSettings | CloseWindow => Self::GROUPS[4],
         }
+    }
+
+    /// Whether this action behaves the same when a grid (Overview / Library) is open as it does
+    /// in the top-level action handler, rather than being handled or ignored as a single-image action.
+    pub fn runs_directly_in_overview(self) -> bool {
+        use Action::*;
+        matches!(
+            self,
+            ToggleOverview
+                | ToggleLibrary
+                | ToggleFoldersPanel
+                | TogglePropertiesPanel
+                | ToggleAllPanels
+                | Compare
+                | MoveToFolder
+                | EditTags
+                | AddToAlbum
+                | TogglePairs
+                | ToggleBursts
+                | ToggleStack
+                | ToggleShowRejected
+                | RenameFiles
+                | Export
+                | ImportPhotos
+                | FindIdentical
+                | FindSimilar
+                | SelectExtraCopies
+                | ToggleToolbar
+                | ToggleSearch
+                | ToggleBrowse
+                | ToggleFilterMenu
+                | ClearFilters
+                | ToggleSortMenu
+                | ReverseSort
+                | ToggleFullscreen
+                | ToggleAlwaysOnTop
+                | OpenFile
+                | OpenSettings
+                | SaveRotations
+                | CloseWindow
+        )
     }
 }
 
@@ -1146,6 +1189,7 @@ pub fn default_keybinds() -> BTreeMap<Action, KeyChord> {
     map.insert(Action::ToggleSearch, KeyChord::ctrl("F"));
     map.insert(Action::ToggleLibrary, KeyChord::ctrl("L"));
     map.insert(Action::ToggleFoldersPanel, KeyChord::ctrl_shift("L"));
+    map.insert(Action::TogglePropertiesPanel, KeyChord::ctrl("P"));
     map.insert(Action::ToggleAllPanels, KeyChord::new("Tab"));
     map.insert(Action::ToggleBrowse, KeyChord::ctrl("B"));
     map.insert(Action::ToggleFilterMenu, KeyChord::ctrl_shift("F"));

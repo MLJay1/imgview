@@ -236,11 +236,10 @@ pub fn apply_panel_drop(slots: &mut Vec<PanelSlot>, id: PanelId, target: PanelDr
 
 impl AppCore {
     /// Whether `id` can be shown in the current view.
-    /// In Step 1 only `Folders` is active; `Properties` stays unavailable until Step 2.
     pub fn is_panel_available(&self, id: PanelId) -> bool {
         match id {
             PanelId::Folders => self.overview.is_some() && self.library.is_some(),
-            PanelId::Properties => false,
+            PanelId::Properties => self.overview.is_some(),
         }
     }
 
@@ -318,6 +317,10 @@ impl AppCore {
             self.panels.focus = UiFocus::Grid;
         }
         self.save_config();
+        if id == PanelId::Properties && shown {
+            self.properties.invalidate();
+            self.sync_properties();
+        }
     }
 
     pub fn toggle_panel(&mut self, id: PanelId) {
@@ -341,6 +344,8 @@ impl AppCore {
                     slot.shown = true;
                 }
             }
+            self.properties.invalidate();
+            self.sync_properties();
             return true;
         }
         let open: Vec<PanelId> = self
@@ -709,21 +714,37 @@ mod tests {
 
     #[test]
     fn tab_hides_and_restores_only_open_panels_and_explicit_toggle_clears_snapshot() {
+        use crate::core::config::Action;
+        assert!(Action::ToggleFoldersPanel.runs_directly_in_overview());
+        assert!(Action::TogglePropertiesPanel.runs_directly_in_overview());
+        assert!(Action::ToggleAllPanels.runs_directly_in_overview());
+
         let mut core = library_core();
         assert!(core.is_panel_visible(PanelId::Folders));
+        assert!(core.is_panel_visible(PanelId::Properties));
         assert!(core.toggle_all_panels());
         assert!(!core.is_panel_visible(PanelId::Folders));
+        assert!(!core.is_panel_visible(PanelId::Properties));
         assert!(core.config.panels.iter().find(|s| s.id == PanelId::Folders).unwrap().shown, "Tab does not edit config");
 
         assert!(core.toggle_all_panels());
         assert!(core.is_panel_visible(PanelId::Folders));
+        assert!(core.is_panel_visible(PanelId::Properties));
 
-        // Explicit toggle while Tab-hidden clears snapshot and shows the toggled panel.
+        // Explicit toggle while Tab-hidden clears snapshot and shows only the toggled panel.
         assert!(core.toggle_all_panels());
         assert!(core.panels_hidden_by_tab());
         core.toggle_panel(PanelId::Folders);
         assert!(!core.panels_hidden_by_tab());
         assert!(core.is_panel_visible(PanelId::Folders));
+        assert!(!core.is_panel_visible(PanelId::Properties));
+
+        // Tab with only Folders open restores only Folders (Properties stays closed).
+        assert!(core.toggle_all_panels());
+        assert!(!core.is_panel_visible(PanelId::Folders));
+        assert!(core.toggle_all_panels());
+        assert!(core.is_panel_visible(PanelId::Folders));
+        assert!(!core.is_panel_visible(PanelId::Properties));
 
         // Tab with no open available panels does nothing.
         core.set_panel_shown(PanelId::Folders, false);

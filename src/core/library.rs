@@ -231,6 +231,10 @@ pub(crate) fn visible_nodes<'a>(
 }
 
 impl LibraryCore {
+    pub fn is_scanning(&self) -> bool {
+        self.progress.is_some()
+    }
+
     fn rows<'a>(&'a self, has_folders: bool, albums: &'a AlbumStore) -> Vec<Row<'a>> {
         let folders = self.nodes.iter().filter(|n| section_of(&n.facet) == 0);
         let mut rows = vec![Row::All];
@@ -510,6 +514,11 @@ impl AppCore {
                 let (from, to) = (quoted_name(&from), quoted_name(&to));
                 fx.toast = Some(format!("Nothing was changed: {to} doesn't have the photos of {from}"));
             }
+            CatalogEvent::Details(reply) => {
+                if self.apply_library_details(*reply) {
+                    fx.redraw = true;
+                }
+            }
             CatalogEvent::Moved(_) => {}
         }
         fx
@@ -677,7 +686,10 @@ impl AppCore {
         let active = self.current_path.clone();
         self.sync_rejected_hide_to_index();
         self.folder_index.rebuild_filtered_items(&self.rating_cache, active.as_deref());
+        self.bump_rating_gen();
         self.refresh_tag_lists();
+        self.properties.invalidate();
+        self.sync_properties();
     }
 
     /// Shows the library in the current sort order. `false` if it isn't open.
@@ -1566,6 +1578,9 @@ impl AppCore {
     pub fn shortened_tip(&self, client_w_dip: f32, client_h_dip: f32, x: f32, y: f32) -> Option<TooltipState> {
         if self.is_over_popup(client_w_dip, client_h_dip, x, y) {
             return None;
+        }
+        if let Some(tip) = self.properties_tip(client_w_dip, client_h_dip, x, y) {
+            return Some(tip);
         }
         let (folders, rect) = if self.is_over_sidebar(client_w_dip, client_h_dip, x, y) {
             self.shortened_entry(client_w_dip, client_h_dip, x, y)?

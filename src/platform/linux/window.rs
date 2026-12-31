@@ -1339,6 +1339,10 @@ impl LinuxState {
                 self.core.toggle_panel(PanelId::Folders);
                 self.relayout_overview();
             }
+            Action::TogglePropertiesPanel => {
+                self.core.toggle_panel(PanelId::Properties);
+                self.relayout_overview();
+            }
             Action::ToggleAllPanels => {
                 if self.core.toggle_all_panels() {
                     self.relayout_overview();
@@ -2274,7 +2278,15 @@ impl LinuxState {
             PanelMouseOutcome::Outside => {}
         }
         let outcome = self.core.sidebar_click(cw_dip, ch_dip, x_dip, y_dip, double);
-        self.apply_sidebar_outcome(outcome)
+        if self.apply_sidebar_outcome(outcome) {
+            return true;
+        }
+        let alt = self.modifiers.alt_key();
+        if self.core.properties_click(cw_dip, ch_dip, x_dip, y_dip, alt) {
+            self.request_redraw();
+            return true;
+        }
+        false
     }
 
     /// Call after the list of shown images changed.
@@ -2393,6 +2405,7 @@ impl LinuxState {
                 &c.folder_index.search_query,
                 ov.ratings_left > 0,
             );
+            c.sync_properties();
             self.request_redraw();
         }
     }
@@ -2403,6 +2416,7 @@ impl LinuxState {
         if let Some(ov) = c.overview.as_mut() {
             ov.ui.move_cursor(&c.folder_index.items, &grid, step, ctrl, shift);
         }
+        c.sync_properties();
         self.request_visible_thumbnails();
         self.request_redraw();
     }
@@ -2420,36 +2434,10 @@ impl LinuxState {
             self.rate_overview_selection(edit);
             return true;
         }
+        if action.runs_directly_in_overview() {
+            return false;
+        }
         let step = match action {
-            Action::ToggleOverview
-            | Action::ToggleLibrary
-            | Action::Compare
-            | Action::MoveToFolder
-            | Action::EditTags
-            | Action::AddToAlbum
-            | Action::TogglePairs
-            | Action::ToggleBursts
-            | Action::ToggleStack
-            | Action::ToggleShowRejected
-            | Action::RenameFiles
-            | Action::Export
-            | Action::ImportPhotos
-            | Action::FindIdentical
-            | Action::FindSimilar
-            | Action::SelectExtraCopies
-            | Action::ToggleToolbar
-            | Action::ToggleSearch
-            | Action::ToggleBrowse
-            | Action::ToggleFilterMenu
-            | Action::ClearFilters
-            | Action::ToggleSortMenu
-            | Action::ReverseSort
-            | Action::ToggleFullscreen
-            | Action::ToggleAlwaysOnTop
-            | Action::OpenFile
-            | Action::OpenSettings
-            | Action::SaveRotations
-            | Action::CloseWindow => return false,
             Action::NextImage => CursorMove::Right,
             Action::PrevImage => CursorMove::Left,
             Action::FirstImage => CursorMove::First,
@@ -2532,6 +2520,23 @@ impl LinuxState {
                 return true;
             }
         }
+        if self.core.panels.focus == UiFocus::Panel(PanelId::Properties) {
+            let key = match code {
+                KeyCode::ArrowUp => Some(TextKey::Up),
+                KeyCode::ArrowDown => Some(TextKey::Down),
+                KeyCode::End => Some(TextKey::End),
+                KeyCode::Home => Some(TextKey::Home),
+                KeyCode::Escape => Some(TextKey::Escape),
+                _ => None,
+            };
+            if let Some(key) = key {
+                let (cw, ch) = self.renderer.client_size_dip();
+                if self.core.properties_key(&key, cw, ch) {
+                    self.request_redraw();
+                }
+                return true;
+            }
+        }
         let step = match code {
             KeyCode::ArrowLeft => CursorMove::Left,
             KeyCode::ArrowUp => CursorMove::Up,
@@ -2551,6 +2556,7 @@ impl LinuxState {
                     && let Some(cursor) = ov.ui.cursor()
                 {
                     ov.ui.toggle(&c.folder_index.items, cursor);
+                    c.sync_properties();
                     self.request_redraw();
                 }
                 return true;
@@ -2564,6 +2570,7 @@ impl LinuxState {
                     && ov.ui.selected_count() > 0
                 {
                     ov.ui.clear_selection();
+                    self.core.sync_properties();
                     self.request_redraw();
                 } else if self.core.escape_closes_grid() {
                     self.close_overview(None);
@@ -2611,6 +2618,7 @@ impl LinuxState {
             }
             Some(OverviewHit::Card { index, on_check }) => {
                 c.press_image(index, on_check, ctrl, shift, (x_dip, y_dip));
+                c.sync_properties();
                 if !on_check && !ctrl && !shift {
                     self.last_left_click = Some((Instant::now(), self.last_mouse_px));
                 }
@@ -2621,7 +2629,10 @@ impl LinuxState {
                 self.request_visible_thumbnails();
             }
             Some(OverviewHit::Button(button)) => self.press_overview_button(button),
-            None if y_dip < grid.area.bottom && !ctrl && !shift => ov.ui.clear_selection(),
+            None if y_dip < grid.area.bottom && !ctrl && !shift => {
+                ov.ui.clear_selection();
+                c.sync_properties();
+            }
             None => {}
         }
         self.request_redraw();
@@ -4069,6 +4080,11 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                 }
                 if st.core.is_over_sidebar(cw_dip, ch_dip, x_dip, y_dip) {
                     st.core.sidebar_scroll(cw_dip, ch_dip, -dy_lines * 3.0);
+                    st.request_redraw();
+                    return;
+                }
+                if st.core.is_over_properties(cw_dip, ch_dip, x_dip, y_dip) {
+                    st.core.properties_scroll(cw_dip, ch_dip, -dy_lines * 3.0);
                     st.request_redraw();
                     return;
                 }

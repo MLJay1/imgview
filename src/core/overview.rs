@@ -440,6 +440,8 @@ pub struct OverviewState {
     laid_out: Option<OverviewGrid>,
     /// Opened while the images were still being looked for.
     awaits_items: bool,
+    /// Monotonic counter bumped whenever selection or cursor changes.
+    change_gen: u64,
 }
 
 impl OverviewState {
@@ -463,8 +465,17 @@ impl OverviewState {
             if self.cursor.is_none() && self.scroll_y_dip <= 0.0 {
                 let opened = Self::open_at(items, current, grid);
                 (self.cursor, self.scroll_y_dip) = (opened.cursor, opened.scroll_y_dip);
+                self.bump_gen();
             }
         }
+    }
+
+    pub fn change_gen(&self) -> u64 {
+        self.change_gen
+    }
+
+    fn bump_gen(&mut self) {
+        self.change_gen = self.change_gen.wrapping_add(1);
     }
 
     pub fn is_selected(&self, path: &Path) -> bool {
@@ -486,11 +497,13 @@ impl OverviewState {
 
     fn set_cursor(&mut self, items: &[PathBuf], index: usize) {
         self.cursor = items.get(index).map(|p| (index, p.clone()));
+        self.bump_gen();
     }
 
     pub fn select(&mut self, paths: HashSet<PathBuf>) {
         self.selected = paths;
         self.select_all_for = None;
+        self.bump_gen();
     }
 
     /// Files got other names.
@@ -498,11 +511,13 @@ impl OverviewState {
         self.selected = self.selected.iter().map(&renamed).collect();
         self.anchor = self.anchor.as_ref().map(&renamed);
         self.cursor = self.cursor.as_ref().map(|(i, p)| (*i, renamed(p)));
+        self.bump_gen();
     }
 
     pub fn clear_selection(&mut self) {
         self.selected.clear();
         self.select_all_for = None;
+        self.bump_gen();
     }
 
     /// `ratings_pending`: the filter needs ratings that are still being read from disk.
@@ -515,6 +530,7 @@ impl OverviewState {
     ) {
         self.selected = items.iter().cloned().collect();
         self.select_all_for = ratings_pending.then(|| (filter.clone(), search.to_string()));
+        self.bump_gen();
     }
 
     pub fn select_only(&mut self, items: &[PathBuf], index: usize) {
@@ -655,6 +671,7 @@ impl OverviewState {
         }
         // Hover indices refer to the old list.
         self.hovered = None;
+        self.bump_gen();
     }
 
     /// Call after the window or card size changed: keeps the first visible row in view.

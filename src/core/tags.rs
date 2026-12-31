@@ -20,7 +20,7 @@ const MAX_TAG_CHARS: usize = 200;
 /// Bookkeeping entries digiKam keeps in its tag tree; never shown, never removed.
 const DIGIKAM_INTERNAL: &str = "_digikam_internal_tags_";
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub enum ColorLabel {
     #[default]
     None,

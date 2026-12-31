@@ -6,10 +6,11 @@ use crate::core::albums::{path_key, AlbumImages};
 use crate::core::bursts::{find_bursts, read_look, to_look_at, Frame, Look};
 use crate::core::config::{replace_file_with, SortKey, SortOrder};
 use crate::core::dates::{date_label, day_number, file_date, is_date, Days};
-use crate::core::decode::{contain_decoder_panic, read_capture_info};
+use crate::core::decode::{contain_decoder_panic, read_capture_info, read_image_dimensions};
 use crate::core::folder::natural_cmp_fallback;
 use crate::core::library_folders::LibraryFolders;
 use crate::core::metadata::{read_metadata_and_exif, ImageRatingMeta};
+use crate::core::properties::{DetailsAccumulator, DetailsReply};
 use crate::core::shot::{Setting, Shot, ShotRange};
 use crate::core::tags::{tag_leaf, ColorLabel, TagSet, UNTAGGED};
 use crate::core::video::is_listed;
@@ -89,6 +90,10 @@ struct Photo {
     /// Only read for photos that may be part of a burst, and only if those are shown as one.
     #[serde(rename = "l", default, skip_serializing_if = "Option::is_none")]
     look: Option<Look>,
+    /// Pixel dimensions `(width, height)` after EXIF orientation. `None` in old indexes until
+    /// backfilled in the background; `Some((0, 0))` when unknown (e.g. videos).
+    #[serde(rename = "w", default, skip_serializing_if = "Option::is_none")]
+    dims: Option<(u32, u32)>,
 }
 
 fn frames(photos: &[Photo]) -> Vec<Frame<'_>> {
@@ -414,15 +419,16 @@ pub(crate) fn is_skipped_dir(name: &str) -> bool {
 /// Reads what the index keeps of one image. Blocking.
 fn read_photo(dir: &Path, item: &DirItem, stamps: [Stamp; 3]) -> Photo {
     let path = dir.join(&item.name);
-    let (meta, taken, shot) = if item.online_only {
-        (None, None, Shot::default())
+    let (meta, taken, shot, dims) = if item.online_only {
+        (None, None, Shot::default(), None)
     } else {
-        contain_decoder_panic((None, None, Shot::default()), || match read_metadata_and_exif(&path) {
+        contain_decoder_panic((None, None, Shot::default(), None), || match read_metadata_and_exif(&path) {
             Ok((meta, exif)) => {
                 let (taken, shot) = read_capture_info(&path, exif.as_deref());
-                (Some(meta), taken, shot)
+                let dims = Some(read_image_dimensions(&path, exif.as_deref()).unwrap_or((0, 0)));
+                (Some(meta), taken, shot, dims)
             }
-            Err(_) => (None, None, Shot::default()),
+            Err(_) => (None, None, Shot::default(), None),
         })
     };
     let modified = || file_date(u128::try_from(item.stamp.1).unwrap_or(0));
@@ -433,6 +439,7 @@ fn read_photo(dir: &Path, item: &DirItem, stamps: [Stamp; 3]) -> Photo {
         shot,
         meta,
         look: None,
+        dims,
     }
 }
 
@@ -685,6 +692,8 @@ pub enum CatalogEvent {
     Tagged(Box<TaggedPhotos>),
     /// The answer to `CatalogWorker::locate`: these are other photos.
     NotLocated { from: PathBuf, to: PathBuf },
+    /// The answer to `CatalogWorker::summarize` for the Properties panel.
+    Details(Box<DetailsReply>),
 }
 
 /// All photos of the library that have certain tags, whatever is chosen at the moment.
@@ -721,6 +730,8 @@ enum Command {
     Locate { from: PathBuf, to: PathBuf },
     /// We have moved a folder ourselves; these are the ones of the library now.
     FolderMoved { from: PathBuf, to: PathBuf, folders: LibraryFolders },
+    /// Summarizes camera/file details for the Properties panel selection.
+    Summarize { id: u64, paths: Vec<PathBuf> },
 }
 
 /// What the window wants to see.
@@ -757,6 +768,12 @@ impl CatalogWorker {
         let (pause, stopped) = (Arc::clone(&pause_until), Arc::clone(&stop));
         let _ = std::thread::Builder::new().name("imgview-library".into()).spawn(move || {
             let index = index_file.as_deref().map(Index::load).unwrap_or_default();
+            let to_backfill_dims: BTreeSet<PathBuf> = index
+                .folders
+                .iter()
+                .filter(|(_, photos)| photos.iter().any(|p| p.dims.is_none() && p.meta.is_some()))
+                .map(|(dir, _)| dir.clone())
+                .collect();
             Worker {
                 index,
                 index_file,
@@ -774,6 +791,7 @@ impl CatalogWorker {
                 own_writes: HashSet::new(),
                 bursts: false,
                 to_look_through: BTreeSet::new(),
+                to_backfill_dims,
                 pass_again: false,
                 asked: Vec::new(),
                 tags_asked: None,
@@ -838,6 +856,11 @@ impl CatalogWorker {
         let _ = self.commands.send(Command::FindTagged { id, tags });
     }
 
+    /// Asks for aggregated camera/file details of `paths` for the Properties panel.
+    pub fn summarize(&self, id: u64, paths: Vec<PathBuf>) {
+        let _ = self.commands.send(Command::Summarize { id, paths });
+    }
+
     /// Leaves the disk to the viewer for a moment.
     pub fn pause_briefly(&self) {
         self.pause_until.store(clock_ms() + 600, Atomic::Relaxed);
@@ -873,6 +896,8 @@ struct Worker {
     bursts: bool,
     /// Folders in which there may be bursts that haven't been found yet.
     to_look_through: BTreeSet<PathBuf>,
+    /// Folders from older indexes whose photos don't have dimensions yet.
+    to_backfill_dims: BTreeSet<PathBuf>,
     pass_again: bool,
     /// Waiting for the end of this pass.
     asked: Vec<Sender<Vec<KnownPhoto>>>,
@@ -912,6 +937,10 @@ impl Worker {
                 && !self.look_through(&dir)
             {
                 self.to_look_through.remove(&dir);
+            } else if let Some(dir) = self.to_backfill_dims.first().cloned()
+                && !self.backfill_dims(&dir)
+            {
+                self.to_backfill_dims.remove(&dir);
             }
             self.answer_tags();
             let idle = self.is_idle();
@@ -936,7 +965,10 @@ impl Worker {
     }
 
     fn is_idle(&self) -> bool {
-        self.queue.is_empty() && self.refresh.is_empty() && self.to_look_through.is_empty()
+        self.queue.is_empty()
+            && self.refresh.is_empty()
+            && self.to_look_through.is_empty()
+            && self.to_backfill_dims.is_empty()
     }
 
     /// Handles what the window asked for. `false` to end. Between two folders it sleeps if there is
@@ -1050,8 +1082,47 @@ impl Worker {
                     index.empty.retain(|dir| !dir.starts_with(&to) || own.contains(dir));
                     self.send_view();
                 }
+                Command::Summarize { id, paths } => {
+                    self.summarize(id, &paths);
+                }
             }
         }
+    }
+
+    fn summarize(&self, id: u64, paths: &[PathBuf]) {
+        let mut by_dir: HashMap<&Path, Vec<&OsStr>> = HashMap::new();
+        for p in paths {
+            if let (Some(dir), Some(name)) = (p.parent(), p.file_name()) {
+                by_dir.entry(dir).or_default().push(name);
+            }
+        }
+        let mut acc = DetailsAccumulator::default();
+        for (dir, names) in by_dir {
+            let Some(photos) = self.index.folders.get(dir) else {
+                // Still record the folder for paths not yet indexed.
+                for name in names {
+                    acc.push(&dir.join(name), "", &Shot::default(), None, None);
+                }
+                continue;
+            };
+            let lookup: HashMap<&str, &Photo> =
+                photos.iter().map(|p| (p.name.as_str(), p)).collect();
+            for name in names {
+                let path = dir.join(name);
+                let key = name.to_string_lossy();
+                if let Some(photo) = lookup.get(key.as_ref()) {
+                    let dims = photo.dims.filter(|&(w, h)| w > 0 && h > 0);
+                    let size = (photo.stamps[0].0 > 0).then_some(photo.stamps[0].0);
+                    acc.push(&path, &photo.taken, &photo.shot, dims, size);
+                } else {
+                    acc.push(&path, "", &Shot::default(), None, None);
+                }
+            }
+        }
+        (self.on_event)(CatalogEvent::Details(Box::new(DetailsReply {
+            id,
+            summary: acc.finish(),
+        })));
     }
 
     /// Checks whether the photos known from `from` are in `to`, and takes over what is known of them.
@@ -1387,6 +1458,42 @@ impl Worker {
             photos[i].look = Some(look);
         }
         all_read && to_read.len() > READ_CHUNK
+    }
+
+    /// Reads missing pixel dimensions for an older index, a few photos at a time.
+    /// Returns `true` if more photos remain in `dir`.
+    fn backfill_dims(&mut self, dir: &Path) -> bool {
+        let Some(photos) = self.index.folders.get_mut(dir) else { return false };
+        let missing: Vec<usize> = photos
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.dims.is_none() && p.meta.is_some())
+            .map(|(i, _)| i)
+            .collect();
+        let chunk = &missing[..missing.len().min(READ_CHUNK)];
+        if chunk.is_empty() {
+            return false;
+        }
+        let paths: Vec<(usize, PathBuf)> =
+            chunk.iter().map(|&i| (i, dir.join(&photos[i].name))).collect();
+        let results: Vec<(usize, (u32, u32))> = std::thread::scope(|scope| {
+            let jobs: Vec<_> = paths
+                .chunks(paths.len().div_ceil(READ_THREADS))
+                .map(|part| {
+                    scope.spawn(move || {
+                        part.iter()
+                            .map(|(i, path)| (*i, read_image_dimensions(path, None).unwrap_or((0, 0))))
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            jobs.into_iter().flat_map(|job| job.join().unwrap_or_default()).collect()
+        });
+        for (i, dims) in results {
+            photos[i].dims = Some(dims);
+        }
+        self.unsaved = true;
+        missing.len() > READ_CHUNK
     }
 
     fn store(&mut self, dir: &Path, mut photos: Vec<Photo>) {
@@ -2307,6 +2414,7 @@ mod tests {
             shot: Shot::default(),
             meta: None,
             look: None,
+            dims: None,
         };
         let (a, b) = (photos.join("a"), photos.join("b"));
         let disappear = |index: &mut Index| {
@@ -2395,6 +2503,7 @@ mod tests {
             },
             meta: Some(ImageRatingMeta::default()),
             look: None,
+            dims: None,
         };
         let root = PathBuf::from("root");
         let folders = LibraryFolders { shown: vec![root.clone()], ..Default::default() };
@@ -2486,6 +2595,7 @@ mod tests {
                 ..Default::default()
             }),
             look: None,
+            dims: None,
         };
         let root = PathBuf::from("root");
         let folders = LibraryFolders { shown: vec![root.clone()], ..Default::default() };
@@ -2566,5 +2676,46 @@ mod tests {
         let nodes = view(&choose(&["Berlin"])).nodes;
         assert_eq!(nodes.iter().find(|n| matches!(n.facet, Facet::Tag(_))).unwrap().label, "Untagged");
         assert!(view(&choose(&[])).all_tags.iter().all(|n| n.label != "Untagged"));
+    }
+
+    #[test]
+    fn old_index_backfills_dimensions_and_summarizes() {
+        let mut lib = Lib::new("dims_backfill");
+        let (view, _) = lib.show(&Selection::default(), SortKey::Name);
+        assert_eq!(view.items.len(), 4);
+        // Save and strip `"w"` to simulate a pre-Step-2 index (same INDEX_VERSION).
+        lib.worker.stop.store(true, Atomic::Release);
+        lib.worker.rescan();
+        std::thread::sleep(Duration::from_millis(80));
+        let index_path = lib.dir.join("cache/index.json");
+        let mut idx = Index::load(&index_path);
+        for photos in idx.folders.values_mut() {
+            for p in photos {
+                assert_eq!(p.dims, Some((8, 8)));
+                p.dims = None;
+            }
+        }
+        idx.save(&index_path).unwrap();
+
+        // Reopen: existing photos remain usable and dims backfill in the background.
+        let (worker, events) = Lib::open(&lib.dir);
+        let dir = lib.dir.join("photos/2026");
+        let paths = vec![dir.join("a9.jpg"), dir.join("a10.jpg")];
+        let start = Instant::now();
+        let mut got_dims = false;
+        while start.elapsed() < Duration::from_secs(10) {
+            worker.summarize(99, paths.clone());
+            if let Ok(CatalogEvent::Details(reply)) = events.recv_timeout(Duration::from_millis(200))
+                && reply.id == 99
+                && reply.summary.dims == Some(crate::core::properties::DimsSum::Single(8, 8))
+            {
+                assert_eq!(reply.summary.count, 2);
+                got_dims = true;
+                break;
+            }
+        }
+        assert!(got_dims, "background dimension backfill should populate summarize reply");
+        worker.stop.store(true, Atomic::Release);
+        worker.rescan();
     }
 }

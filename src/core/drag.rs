@@ -176,6 +176,7 @@ impl AppCore {
             {
                 ov.ui.click(items, index, ctrl, false);
             }
+            self.sync_properties();
             return PopupOutcome::Redraw;
         };
         match target {

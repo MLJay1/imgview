@@ -36,6 +36,7 @@ use crate::core::overview::{
 use crate::core::paint::{filter_menu_panel, sort_menu_panel, Panel};
 use crate::core::panels::{PanelsState, UiFocus};
 use crate::core::popup::TaskSender;
+use crate::core::properties::PropertiesState;
 use crate::core::rejected_hide::RejectedHideState;
 use crate::core::rename::RenameState;
 use crate::core::settings::SettingsState;
@@ -329,6 +330,9 @@ pub struct AppCore {
     /// Replaces the folder as the source of images while it is open.
     pub library: Option<Box<LibraryCore>>,
     pub panels: PanelsState,
+    pub properties: PropertiesState,
+    /// Monotonic counter bumped whenever `rating_cache` or `unreadable_ratings` changes.
+    pub rating_gen: u64,
     pub(crate) drag: Option<PhotoDrag>,
     /// Waits until changed ratings are saved before starting a batch file operation.
     pub pending_file_op: Option<Box<FileOp>>,
@@ -426,6 +430,8 @@ impl AppCore {
             grid_is_home,
             library: None,
             panels: PanelsState::default(),
+            properties: PropertiesState::default(),
+            rating_gen: 0,
             pending_file_op: None,
             failed_writes: HashSet::new(),
             drag: None,
@@ -747,6 +753,10 @@ impl AppCore {
         self.save_config();
     }
 
+    pub(crate) fn bump_rating_gen(&mut self) {
+        self.rating_gen = self.rating_gen.wrapping_add(1);
+    }
+
     /// Brings the visible list up to date after a setting has changed, or before a grid opens:
     /// ratings changed in the meantime don't move an image while it is viewed.
     pub fn resort_shown(&mut self) {
@@ -760,6 +770,8 @@ impl AppCore {
         self.rejected_hide.reset_for_view_change();
         self.folder_index.show_videos = true;
         self.resort_shown();
+        self.properties.invalidate();
+        self.sync_properties();
     }
 
     /// Whether Esc closes the open grid. Otherwise it leaves fullscreen.
@@ -783,6 +795,7 @@ impl AppCore {
     /// Call as soon as a grid is closed.
     pub fn grid_closed(&mut self) {
         self.rejected_hide.reset_for_view_change();
+        self.properties.clear_overview_cache();
         self.folder_index.show_videos = false;
         self.resort_shown();
     }
@@ -795,10 +808,12 @@ impl AppCore {
     /// The open popups, described for the renderer.
     pub fn panels(&self, client_w_dip: f32, client_h_dip: f32) -> Vec<Panel> {
         let mut panels = self.context_panels(client_w_dip, client_h_dip);
-        panels.extend(
-            self.compare_panel(client_w_dip, client_h_dip)
-                .or_else(|| self.sidebar_panel(client_w_dip, client_h_dip)),
-        );
+        if let Some(compare) = self.compare_panel(client_w_dip, client_h_dip) {
+            panels.push(compare);
+        } else {
+            panels.extend(self.sidebar_panel(client_w_dip, client_h_dip));
+            panels.extend(self.properties_panel(client_w_dip, client_h_dip));
+        }
         if self.filter_menu.open {
             panels.push(filter_menu_panel(
                 &self.filter_menu_layout(client_w_dip, client_h_dip),
@@ -858,6 +873,7 @@ impl AppCore {
     pub fn hover_popups(&mut self, client_w_dip: f32, client_h_dip: f32, x: f32, y: f32) -> bool {
         let mut changed = self.toast_hover(client_w_dip, client_h_dip, x, y);
         changed |= self.empty_show_rejected_hover(client_w_dip, client_h_dip, x, y);
+        changed |= self.properties_hover(client_w_dip, client_h_dip, x, y);
         if self.sort_menu.open {
             let hit = hit_test_sort_menu(&self.sort_menu_layout(client_w_dip, client_h_dip), x, y);
             changed |= std::mem::replace(&mut self.sort_menu.hovered_hit, hit) != hit;
@@ -974,6 +990,7 @@ impl AppCore {
             ov.ui.sync_items(&index.items, &index.filter, &index.search_query, ratings_left > 0);
             ov.ui.go_to_awaited(&index.items, index.current_index, &grid);
         }
+        self.sync_properties();
     }
 
     pub fn overview_bar(&self, client_w_dip: f32, client_h_dip: f32, selected: usize) -> OverviewBar {
@@ -1192,6 +1209,8 @@ impl AppCore {
         self.raw_demosaic_toggled.clear();
         self.recent_histograms.clear();
         self.ram_cache.clear_folder_history();
+        self.properties.clear_overview_cache();
+        self.bump_rating_gen();
         self.clear_filters();
         self.rejected_hide.reset_for_view_change();
         self.close_menus();
@@ -1290,6 +1309,7 @@ impl AppCore {
         next: ImageRatingMeta,
     ) {
         self.rating_cache.insert(path.to_path_buf(), next);
+        self.bump_rating_gen();
         if let Some(fname) = path.file_name().map(|n| n.to_string_lossy().into_owned()) {
             record_self_write(&self.recent_self_write, &fname);
         }
@@ -1571,10 +1591,21 @@ impl AppCore {
                 let inserted = !self.rating_cache.contains_key(&path);
                 let shown = meta != ImageRatingMeta::default();
                 self.rating_cache.entry(path.clone()).or_insert(meta);
+                if inserted {
+                    self.bump_rating_gen();
+                }
                 if (self.tag_picker.open || self.browse.open)
                     && meta_worker.pending_read_count() % 64 == 0
                 {
                     self.refresh_tag_lists();
+                    fx.redraw = true;
+                }
+                if inserted
+                    && self.is_panel_visible(crate::core::config::PanelId::Properties)
+                    && (meta_worker.pending_read_count() == 0
+                        || meta_worker.pending_read_count() % 32 == 0)
+                {
+                    self.sync_properties();
                     fx.redraw = true;
                 }
                 if let Some(ov) = self.overview.as_mut()
@@ -1601,6 +1632,14 @@ impl AppCore {
             }
             MetadataEvent::ReadFailed { path } => {
                 if self.unreadable_ratings.insert(path) {
+                    self.bump_rating_gen();
+                    if self.is_panel_visible(crate::core::config::PanelId::Properties)
+                        && (meta_worker.pending_read_count() == 0
+                            || meta_worker.pending_read_count() % 32 == 0)
+                    {
+                        self.sync_properties();
+                        fx.redraw = true;
+                    }
                     if let Some(ov) = self.overview.as_mut() {
                         if !std::mem::replace(&mut ov.rebuild_due, true) {
                             fx.schedule_overview_rebuild = true;

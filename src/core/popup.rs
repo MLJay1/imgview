@@ -5,6 +5,7 @@ use crate::core::app::AppCore;
 use crate::core::decode::DecodedImage;
 use crate::core::import::ImportMessage;
 use crate::core::overview::{FileOp, RatingEdit};
+use crate::core::properties::FileHeaderInfo;
 use crate::core::rename::RenameSource;
 use crate::core::ui::TextKey;
 use std::path::PathBuf;
@@ -52,6 +53,7 @@ pub enum TaskMessage {
     ExportProgress { done: usize, total: usize },
     Import(ImportMessage),
     ComparedImage { path: PathBuf, result: Result<Arc<DecodedImage>, String> },
+    OverviewHeaders { id: u64, entries: Vec<(PathBuf, FileHeaderInfo)>, done: bool },
 }
 
 pub type TaskSender = Arc<dyn Fn(TaskMessage) + Send + Sync>;
@@ -148,6 +150,10 @@ impl AppCore {
             }
             TaskMessage::Duplicates { id, similar, groups } => {
                 self.show_duplicates(id, similar, groups)
+            }
+            TaskMessage::OverviewHeaders { id, entries, done } => {
+                self.apply_overview_headers(id, entries, done);
+                PopupOutcome::Redraw
             }
         }
     }

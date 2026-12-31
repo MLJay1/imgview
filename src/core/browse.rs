@@ -263,6 +263,7 @@ impl AppCore {
     pub(crate) fn refresh_tag_lists(&mut self) {
         self.refresh_tag_picker();
         self.refresh_browse();
+        self.sync_properties();
     }
 
     /// Counts the tags of the folder and the colour labels again.

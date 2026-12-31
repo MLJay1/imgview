@@ -93,6 +93,7 @@ pub enum MenuItem {
     GalleryStrip,
     Toolbar,
     FoldersPanel,
+    PropertiesPanel,
     ToggleAllPanels,
     Checkerboard,
     AlwaysOnTop,
@@ -121,12 +122,12 @@ pub const MENU_GROUPS: [MenuGroup; 8] = {
         ),
         ("File", &[CopyImage, CopyPath, OpenWith, Reveal, Properties]),
         ("Organize", &[Rename, MoveTo, CopyTo, Export, Delete]),
-        ("Window", &[GalleryStrip, Toolbar, FoldersPanel, ToggleAllPanels, Checkerboard, AlwaysOnTop, Settings]),
+        ("Window", &[GalleryStrip, Toolbar, FoldersPanel, PropertiesPanel, ToggleAllPanels, Checkerboard, AlwaysOnTop, Settings]),
     ]
 };
 
 /// Hidden until the user asks for them: all of these are in the toolbar or the main menu.
-pub const HIDDEN_BY_DEFAULT: [MenuItem; 18] = {
+pub const HIDDEN_BY_DEFAULT: [MenuItem; 19] = {
     use MenuItem::*;
     [
         Slideshow,
@@ -144,6 +145,7 @@ pub const HIDDEN_BY_DEFAULT: [MenuItem; 18] = {
         GalleryStrip,
         Toolbar,
         FoldersPanel,
+        PropertiesPanel,
         ToggleAllPanels,
         Checkerboard,
         AlwaysOnTop,
@@ -204,6 +206,7 @@ impl MenuItem {
             Self::GalleryStrip => "Gallery Strip",
             Self::Toolbar => "Toolbar",
             Self::FoldersPanel => "Folders Panel",
+            Self::PropertiesPanel => "Properties Panel",
             Self::ToggleAllPanels => "Hide/Show Panels",
             Self::Checkerboard => "Transparency Checkerboard",
             Self::AlwaysOnTop => "Always on Top",
@@ -263,6 +266,7 @@ impl MenuItem {
             Self::GalleryStrip => Action::ToggleGallery,
             Self::Toolbar => Action::ToggleToolbar,
             Self::FoldersPanel => Action::ToggleFoldersPanel,
+            Self::PropertiesPanel => Action::TogglePropertiesPanel,
             Self::ToggleAllPanels => Action::ToggleAllPanels,
             Self::Checkerboard => Action::ToggleCheckerboard,
             Self::AlwaysOnTop => Action::ToggleAlwaysOnTop,
@@ -344,7 +348,7 @@ impl AppCore {
             | Delete => (has_path, false),
             GalleryStrip => (true, self.config.gallery_visible),
             Toolbar => (true, self.is_toolbar_shown()),
-            FoldersPanel | ToggleAllPanels => (false, false),
+            FoldersPanel | PropertiesPanel | ToggleAllPanels => (false, false),
             Checkerboard => (true, self.config.checkerboard_transparency),
             AlwaysOnTop => (true, self.always_on_top),
             Settings => (true, false),
@@ -388,6 +392,7 @@ impl AppCore {
             Fullscreen => (true, self.fullscreen),
             Toolbar => (true, self.is_toolbar_shown()),
             FoldersPanel => (self.is_panel_available(PanelId::Folders), self.is_panel_visible(PanelId::Folders)),
+            PropertiesPanel => (self.is_panel_available(PanelId::Properties), self.is_panel_visible(PanelId::Properties)),
             ToggleAllPanels => (self.any_panel_available(), false),
             AlwaysOnTop => (true, self.always_on_top),
             Fit | ActualSize | InfoHud | Slideshow | RawDemosaic | RotateLeft | RotateRight
@@ -461,6 +466,12 @@ impl AppCore {
                 FoldersPanel,
                 self.is_panel_visible(PanelId::Folders),
                 self.is_panel_available(PanelId::Folders),
+            ),
+            entry(
+                config,
+                PropertiesPanel,
+                self.is_panel_visible(PanelId::Properties),
+                self.is_panel_available(PanelId::Properties),
             ),
             MenuEntry::Item {
                 label: if self.panels_hidden_by_tab() {

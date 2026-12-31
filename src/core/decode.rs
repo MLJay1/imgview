@@ -531,6 +531,132 @@ pub fn read_capture_info(path: &Path, embedded: Option<&[u8]>) -> (Option<String
     (summary.date_taken, shot)
 }
 
+/// Pixel dimensions `(width, height)` after EXIF orientation, read from file headers only.
+/// `embedded` is the EXIF block if the caller has it already.
+pub fn read_image_dimensions(path: &Path, embedded: Option<&[u8]>) -> Option<(u32, u32)> {
+    if crate::core::video::is_video(path) {
+        return None;
+    }
+    contain_decoder_panic(None, || read_image_dimensions_inner(path, embedded))
+}
+
+fn read_image_dimensions_inner(path: &Path, embedded: Option<&[u8]>) -> Option<(u32, u32)> {
+    let apply_orient = |(w, h): (u32, u32), orient: u32| -> Option<(u32, u32)> {
+        if w == 0 || h == 0 {
+            return None;
+        }
+        Some(if matches!(orient, 5..=8) { (h, w) } else { (w, h) })
+    };
+    let exif_orient = |blocks: &[exif::Exif]| -> u32 {
+        blocks
+            .iter()
+            .find_map(|b| b.get_field(exif::Tag::Orientation, exif::In::PRIMARY)?.value.get_uint(0))
+            .unwrap_or(1)
+    };
+    let exif_dims = |blocks: &[exif::Exif]| -> Option<(u32, u32)> {
+        for b in blocks {
+            for (wt, ht) in [
+                (exif::Tag::PixelXDimension, exif::Tag::PixelYDimension),
+                (exif::Tag::ImageWidth, exif::Tag::ImageLength),
+            ] {
+                if let (Some(w), Some(h)) = (
+                    b.get_field(wt, exif::In::PRIMARY).and_then(|f| f.value.get_uint(0)),
+                    b.get_field(ht, exif::In::PRIMARY).and_then(|f| f.value.get_uint(0)),
+                ) && w > 0
+                    && h > 0
+                {
+                    return Some((w, h));
+                }
+            }
+        }
+        None
+    };
+
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+
+    if ext == "cr3" {
+        let idx = crate::core::cr3::parse_cr3_header(path, false)?;
+        let blocks: Vec<exif::Exif> = [idx.cmt1, idx.cmt2]
+            .into_iter()
+            .flatten()
+            .filter_map(|b| exif::Reader::new().continue_on_error(true).read_raw(b).ok())
+            .collect();
+        let orient = exif_orient(&blocks);
+        let raw_dims = idx
+            .preview_big
+            .map(|p| (p.width, p.height))
+            .or_else(|| exif_dims(&blocks))
+            .or_else(|| idx.prvw.map(|p| (p.width, p.height)))?;
+        return apply_orient(raw_dims, orient);
+    }
+
+    if ext == "jxl" {
+        use std::io::Read;
+        let file = fs::File::open(path).ok()?;
+        let mut buf = Vec::new();
+        file.take(64 * 1024).read_to_end(&mut buf).ok()?;
+        let mut uninit = JxlImage::builder().build_uninit();
+        let mut pos = 0;
+        while pos < buf.len() {
+            let consumed = uninit.feed_bytes(&buf[pos..]).ok()?;
+            pos += consumed;
+            match uninit.try_init().ok()? {
+                jxl_oxide::InitializeResult::Initialized(img) => {
+                    let (w, h) = (img.width(), img.height());
+                    return (w > 0 && h > 0).then_some((w, h));
+                }
+                jxl_oxide::InitializeResult::NeedMoreData(next) => {
+                    uninit = next;
+                    if consumed == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+        return None;
+    }
+
+    if ext == "psd" {
+        use std::io::Read;
+        let mut head = [0u8; 22];
+        fs::File::open(path).ok()?.read_exact(&mut head).ok()?;
+        if &head[0..4] == b"8BPS" {
+            let h = u32::from_be_bytes([head[14], head[15], head[16], head[17]]);
+            let w = u32::from_be_bytes([head[18], head[19], head[20], head[21]]);
+            return (w > 0 && h > 0).then_some((w, h));
+        }
+        return None;
+    }
+
+    if let Ok(reader) = image::ImageReader::open(path)
+        && let Ok(reader) = reader.with_guessed_format()
+        && let Ok((w, h)) = reader.into_dimensions()
+        && w > 0
+        && h > 0
+    {
+        let blocks = if embedded.is_some() {
+            read_exif_blocks(path, embedded)
+        } else if matches!(ext.as_str(), "jpg" | "jpeg" | "tif" | "tiff" | "webp" | "png") {
+            fs::File::open(path)
+                .ok()
+                .and_then(|f| exif::Reader::new().read_from_container(&mut std::io::BufReader::new(f)).ok())
+                .into_iter()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        return apply_orient((w, h), exif_orient(&blocks));
+    }
+
+    let blocks = read_exif_blocks(path, embedded);
+    let dims = exif_dims(&blocks)?;
+    apply_orient(dims, exif_orient(&blocks))
+}
+
 /// All EXIF fields of an image. `embedded` is the EXIF block if the caller has it already.
 pub fn read_exif_fields(path: &Path, embedded: Option<&[u8]>) -> Vec<exif::Field> {
     read_exif_blocks(path, embedded)
