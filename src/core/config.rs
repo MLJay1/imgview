@@ -289,6 +289,8 @@ pub enum Action {
     ToggleFoldersPanel,
     ToggleAllPanels,
     TogglePropertiesPanel,
+    NextFolder,
+    PrevFolder,
 }
 
 impl Action {
@@ -365,6 +367,8 @@ impl Action {
             Self::ToggleFoldersPanel => "Folders Panel",
             Self::ToggleAllPanels => "Hide/Show Panels",
             Self::TogglePropertiesPanel => "Properties Panel",
+            Self::NextFolder => "Next Folder / Settings Category",
+            Self::PrevFolder => "Previous Folder / Settings Category",
         }
     }
 }
@@ -378,6 +382,7 @@ impl Action {
         use Action::*;
         match self {
             NextImage | PrevImage | FirstImage | LastImage | StepBackBatch | StepForwardBatch
+            | NextFolder | PrevFolder
             | ToggleSearch | ToggleBrowse | ToggleFilterMenu | ClearFilters | ToggleSortMenu | ReverseSort
             | TogglePairs | ToggleBursts | ToggleStack | FindIdentical | FindSimilar | SelectExtraCopies
             | ToggleShowRejected => Self::GROUPS[0],
@@ -406,6 +411,8 @@ impl Action {
                 | ToggleFoldersPanel
                 | TogglePropertiesPanel
                 | ToggleAllPanels
+                | NextFolder
+                | PrevFolder
                 | Compare
                 | MoveToFolder
                 | EditTags
@@ -463,6 +470,15 @@ impl KeyChord {
         Self {
             ctrl: true,
             shift: false,
+            alt: false,
+            key: key.to_string(),
+        }
+    }
+
+    pub fn shift(key: &str) -> Self {
+        Self {
+            ctrl: false,
+            shift: true,
             alt: false,
             key: key.to_string(),
         }
@@ -1002,6 +1018,11 @@ pub struct AppConfig {
     pub long_names: LongNames,
     /// A click on the chosen folder or album takes the choice back.
     pub library_click_deselects: bool,
+    /// Whether Ctrl+Tab in the library skips folders inside collapsed parents.
+    pub ctrl_tab_skip_collapsed: bool,
+    /// Set on load when an unmodified legacy shortcut map was upgraded to the new defaults.
+    #[serde(skip)]
+    pub keybinds_migrated: bool,
     /// Before closing with images that are turned on the screen, but not in their files.
     pub ask_to_save_rotations: bool,
     pub window_x: Option<i32>,
@@ -1081,6 +1102,8 @@ impl Default for AppConfig {
             panels: default_panels(),
             long_names: LongNames::default(),
             library_click_deselects: false,
+            ctrl_tab_skip_collapsed: true,
+            keybinds_migrated: false,
             ask_to_save_rotations: true,
             window_x: None,
             window_y: None,
@@ -1174,58 +1197,44 @@ pub fn default_keybinds() -> BTreeMap<Action, KeyChord> {
     map.insert(Action::LastImage, KeyChord::new("End"));
     map.insert(Action::StepBackBatch, KeyChord::new("PageUp"));
     map.insert(Action::StepForwardBatch, KeyChord::new("PageDown"));
+    map.insert(Action::NextFolder, KeyChord::ctrl("Tab"));
+    map.insert(Action::PrevFolder, KeyChord::ctrl_shift("Tab"));
     map.insert(Action::ZoomFit, KeyChord::new("F"));
     map.insert(Action::Zoom100, KeyChord::new("Z"));
     map.insert(Action::ZoomIn, KeyChord::new("="));
     map.insert(Action::ZoomOut, KeyChord::new("-"));
     map.insert(Action::RotateCcw, KeyChord::new("Q"));
     map.insert(Action::RotateCw, KeyChord::new("E"));
-    map.insert(Action::FlipHorizontal, KeyChord::new("H"));
-    map.insert(Action::FlipVertical, KeyChord::new("V"));
+    map.insert(Action::FlipHorizontal, KeyChord::none());
+    map.insert(Action::FlipVertical, KeyChord::none());
     map.insert(Action::Rate1, KeyChord::new("1"));
     map.insert(Action::Rate2, KeyChord::new("2"));
     map.insert(Action::Rate3, KeyChord::new("3"));
     map.insert(Action::Rate4, KeyChord::new("4"));
     map.insert(Action::Rate5, KeyChord::new("5"));
-    map.insert(Action::ClearRating, KeyChord::new("0"));
+    map.insert(Action::ClearRating, KeyChord::none());
     map.insert(Action::ToggleAccept, KeyChord::new("A"));
     map.insert(Action::ToggleReject, KeyChord::new("R"));
-    map.insert(
-        Action::ToggleShowRejected,
-        KeyChord {
-            ctrl: false,
-            shift: true,
-            alt: false,
-            key: "R".to_string(),
-        },
-    );
+    map.insert(Action::ToggleShowRejected, KeyChord::shift("R"));
     map.insert(Action::ToggleRawDemosaic, KeyChord::new("D"));
-    map.insert(Action::ToggleGallery, KeyChord::new("G"));
-    map.insert(Action::ToggleToolbar, KeyChord::ctrl("T"));
+    map.insert(Action::ToggleGallery, KeyChord::shift("G"));
+    map.insert(Action::ToggleToolbar, KeyChord::shift("T"));
     map.insert(Action::ToggleSearch, KeyChord::ctrl("F"));
     map.insert(Action::ToggleLibrary, KeyChord::ctrl("L"));
     map.insert(Action::ToggleFoldersPanel, KeyChord::ctrl_shift("L"));
     map.insert(Action::TogglePropertiesPanel, KeyChord::ctrl("P"));
     map.insert(Action::ToggleAllPanels, KeyChord::new("Tab"));
     map.insert(Action::ToggleBrowse, KeyChord::ctrl("B"));
-    map.insert(Action::ToggleFilterMenu, KeyChord::ctrl_shift("F"));
-    map.insert(Action::ClearFilters, KeyChord::ctrl_shift("X"));
-    map.insert(Action::ToggleCheckerboard, KeyChord::new("B"));
+    map.insert(Action::ToggleFilterMenu, KeyChord::none());
+    map.insert(Action::ClearFilters, KeyChord::none());
+    map.insert(Action::ToggleCheckerboard, KeyChord::none());
     map.insert(Action::ToggleFullscreen, KeyChord::new("F11"));
-    map.insert(Action::ToggleAlwaysOnTop, KeyChord::new("T"));
+    map.insert(Action::ToggleAlwaysOnTop, KeyChord::none());
     map.insert(Action::ToggleInfoHud, KeyChord::new("I"));
-    map.insert(Action::ToggleSlideshow, KeyChord::new("S"));
+    map.insert(Action::ToggleSlideshow, KeyChord::none());
     map.insert(Action::TogglePlayPause, KeyChord::new("Space"));
     map.insert(Action::CopyImage, KeyChord::ctrl("C"));
-    map.insert(
-        Action::CopyPath,
-        KeyChord {
-            ctrl: true,
-            shift: true,
-            alt: false,
-            key: "C".to_string(),
-        },
-    );
+    map.insert(Action::CopyPath, KeyChord::ctrl_shift("C"));
     map.insert(Action::DeleteToRecycleBin, KeyChord::new("Delete"));
     map.insert(
         Action::FileProperties,
@@ -1241,44 +1250,57 @@ pub fn default_keybinds() -> BTreeMap<Action, KeyChord> {
     map.insert(Action::OpenFile, KeyChord::ctrl("O"));
     map.insert(Action::OpenSettings, KeyChord::ctrl(","));
     map.insert(Action::CloseWindow, KeyChord::ctrl("W"));
-    map.insert(Action::ToggleSortMenu, KeyChord::new("O"));
-    map.insert(
-        Action::ReverseSort,
-        KeyChord {
-            ctrl: false,
-            shift: true,
-            alt: false,
-            key: "O".to_string(),
-        },
-    );
-    map.insert(
-        Action::ToggleOverview,
-        KeyChord {
-            ctrl: false,
-            shift: true,
-            alt: false,
-            key: "G".to_string(),
-        },
-    );
+    map.insert(Action::ToggleSortMenu, KeyChord::none());
+    map.insert(Action::ReverseSort, KeyChord::none());
+    map.insert(Action::ToggleOverview, KeyChord::new("G"));
     map.insert(Action::MoveToFolder, KeyChord::new("M"));
-    map.insert(Action::EditTags, KeyChord::new("K"));
-    map.insert(Action::AddToAlbum, KeyChord::new("J"));
+    map.insert(Action::EditTags, KeyChord::new("T"));
+    map.insert(Action::AddToAlbum, KeyChord::none());
     map.insert(Action::RenameFiles, KeyChord::new("F2"));
-    map.insert(Action::TogglePairs, KeyChord::ctrl("J"));
+    map.insert(Action::TogglePairs, KeyChord::none());
     map.insert(Action::Compare, KeyChord::new("C"));
     map.insert(Action::Export, KeyChord::ctrl("E"));
-    map.insert(Action::ImportPhotos, KeyChord::ctrl("I"));
-    map.insert(Action::ToggleBursts, KeyChord::ctrl("U"));
-    map.insert(Action::ToggleStack, KeyChord::new("U"));
+    map.insert(Action::ImportPhotos, KeyChord::none());
+    map.insert(Action::ToggleBursts, KeyChord::none());
+    map.insert(Action::ToggleStack, KeyChord::none());
     map.insert(Action::SaveRotations, KeyChord::ctrl("S"));
-    map.insert(Action::FindIdentical, KeyChord::ctrl("D"));
-    map.insert(Action::FindSimilar, KeyChord::ctrl_shift("D"));
-    map.insert(Action::SelectExtraCopies, KeyChord::ctrl_shift("A"));
+    map.insert(Action::FindIdentical, KeyChord::none());
+    map.insert(Action::FindSimilar, KeyChord::none());
+    map.insert(Action::SelectExtraCopies, KeyChord::none());
     // The digits after the star ratings, like in Lightroom.
     map.insert(Action::LabelRed, KeyChord::new("6"));
     map.insert(Action::LabelYellow, KeyChord::new("7"));
     map.insert(Action::LabelGreen, KeyChord::new("8"));
     map.insert(Action::LabelBlue, KeyChord::new("9"));
+    map.insert(Action::LabelPurple, KeyChord::none());
+    map
+}
+
+/// The default shortcuts before the simpler default set, used to upgrade unmodified configs once.
+fn legacy_default_keybinds() -> BTreeMap<Action, KeyChord> {
+    let mut map = default_keybinds();
+    map.insert(Action::FlipHorizontal, KeyChord::new("H"));
+    map.insert(Action::FlipVertical, KeyChord::new("V"));
+    map.insert(Action::ClearRating, KeyChord::new("0"));
+    map.insert(Action::ToggleGallery, KeyChord::new("G"));
+    map.insert(Action::ToggleToolbar, KeyChord::ctrl("T"));
+    map.insert(Action::ToggleFilterMenu, KeyChord::ctrl_shift("F"));
+    map.insert(Action::ClearFilters, KeyChord::ctrl_shift("X"));
+    map.insert(Action::ToggleCheckerboard, KeyChord::new("B"));
+    map.insert(Action::ToggleAlwaysOnTop, KeyChord::new("T"));
+    map.insert(Action::ToggleSlideshow, KeyChord::new("S"));
+    map.insert(Action::ToggleSortMenu, KeyChord::new("O"));
+    map.insert(Action::ReverseSort, KeyChord::shift("O"));
+    map.insert(Action::ToggleOverview, KeyChord::shift("G"));
+    map.insert(Action::EditTags, KeyChord::new("K"));
+    map.insert(Action::AddToAlbum, KeyChord::new("J"));
+    map.insert(Action::TogglePairs, KeyChord::ctrl("J"));
+    map.insert(Action::ImportPhotos, KeyChord::ctrl("I"));
+    map.insert(Action::ToggleBursts, KeyChord::ctrl("U"));
+    map.insert(Action::ToggleStack, KeyChord::new("U"));
+    map.insert(Action::FindIdentical, KeyChord::ctrl("D"));
+    map.insert(Action::FindSimilar, KeyChord::ctrl_shift("D"));
+    map.insert(Action::SelectExtraCopies, KeyChord::ctrl_shift("A"));
     map.insert(Action::LabelPurple, KeyChord::new("P"));
     map
 }
@@ -1525,8 +1547,34 @@ impl AppConfig {
     }
 
     fn apply_post_load_fixups(&mut self) {
-        for (action, chord) in default_keybinds() {
-            self.keybinds.entry(action).or_insert(chord);
+        let defaults = default_keybinds();
+        let legacy = legacy_default_keybinds();
+        let is_unmodified_legacy = self.keybinds.len() >= 20
+            && self.keybinds.iter().all(|(a, c)| legacy.get(a) == Some(c))
+            && self.keybinds.iter().any(|(a, c)| defaults.get(a) != Some(c));
+        if is_unmodified_legacy {
+            self.keybinds = defaults;
+            self.hidden_menu_items.retain(|&item| item != MenuItem::ClearRating);
+            self.keybinds_migrated = true;
+        } else {
+            let mut used: std::collections::HashSet<KeyChord> = self
+                .keybinds
+                .values()
+                .filter(|c| !c.is_none())
+                .cloned()
+                .collect();
+            for (action, chord) in defaults {
+                self.keybinds.entry(action).or_insert_with(|| {
+                    if !chord.is_none() && used.contains(&chord) {
+                        KeyChord::none()
+                    } else {
+                        if !chord.is_none() {
+                            used.insert(chord.clone());
+                        }
+                        chord
+                    }
+                });
+            }
         }
         if self.rustyfiles_path.is_empty() {
             self.rustyfiles_path = default_rustyfiles_path();
@@ -1781,6 +1829,9 @@ mod tests {
         let defaults = default_keybinds();
         let mut seen = std::collections::HashSet::new();
         for (action, chord) in &defaults {
+            if chord.is_none() {
+                continue;
+            }
             assert!(
                 seen.insert(chord.clone()),
                 "Duplicate default keybind {:?} on {:?}",
@@ -1788,6 +1839,47 @@ mod tests {
                 action
             );
         }
+    }
+
+    #[test]
+    fn legacy_keybinds_migrate_safely_without_stealing_custom_keys() {
+        // 1. Unmodified legacy defaults upgrade once and unhide ClearRating in context menus.
+        let mut legacy = AppConfig::default();
+        legacy.keybinds = legacy_default_keybinds();
+        legacy.hidden_menu_items.push(MenuItem::ClearRating);
+        let raw = serde_json::to_string(&legacy).unwrap();
+        let upgraded = AppConfig::parse_resilient(&raw).unwrap();
+        assert!(upgraded.keybinds_migrated);
+        assert_eq!(upgraded.keybinds, default_keybinds());
+        assert_eq!(upgraded.bound_chord(Action::EditTags), Some(&KeyChord::new("T")));
+        assert_eq!(upgraded.bound_chord(Action::ToggleOverview), Some(&KeyChord::new("G")));
+        assert_eq!(upgraded.bound_chord(Action::ToggleGallery), Some(&KeyChord::shift("G")));
+        assert_eq!(upgraded.bound_chord(Action::ToggleToolbar), Some(&KeyChord::shift("T")));
+        assert_eq!(upgraded.bound_chord(Action::RevealInExplorer), Some(&KeyChord::new("L")));
+        assert_eq!(upgraded.bound_chord(Action::NextFolder), Some(&KeyChord::ctrl("Tab")));
+        assert_eq!(upgraded.bound_chord(Action::PrevFolder), Some(&KeyChord::ctrl_shift("Tab")));
+        assert!(upgraded.bound_chord(Action::ClearRating).is_none());
+        assert!(!upgraded.hidden_menu_items.contains(&MenuItem::ClearRating));
+
+        // Reloading the migrated config does not migrate or announce again.
+        let again = AppConfig::parse_resilient(&serde_json::to_string(&upgraded).unwrap()).unwrap();
+        assert!(!again.keybinds_migrated);
+        assert_eq!(again.keybinds, default_keybinds());
+
+        // 2. Any customization keeps all user keybinds and never steals a chord for a new action.
+        let mut custom = AppConfig::default();
+        custom.keybinds = legacy_default_keybinds();
+        custom.keybinds.remove(&Action::NextFolder);
+        custom.keybinds.remove(&Action::PrevFolder);
+        custom.keybinds.insert(Action::ToggleInfoHud, KeyChord::ctrl("Tab"));
+        let kept = AppConfig::parse_resilient(&serde_json::to_string(&custom).unwrap()).unwrap();
+        assert!(!kept.keybinds_migrated);
+        assert_eq!(kept.bound_chord(Action::EditTags), Some(&KeyChord::new("K")));
+        assert_eq!(kept.bound_chord(Action::ToggleInfoHud), Some(&KeyChord::ctrl("Tab")));
+        // NextFolder's default Ctrl+Tab collided with ToggleInfoHud, so it is left unbound.
+        assert!(kept.bound_chord(Action::NextFolder).is_none());
+        // PrevFolder had no collision, so it receives its default.
+        assert_eq!(kept.bound_chord(Action::PrevFolder), Some(&KeyChord::ctrl_shift("Tab")));
     }
 
     #[test]
@@ -1913,10 +2005,12 @@ mod tests {
 
     #[test]
     fn numpad_digits_rate_like_top_row_digits() {
-        let cfg = AppConfig::default();
+        let mut cfg = AppConfig::default();
         assert_eq!(cfg.action_for_chord(&KeyChord::new("Numpad3")), Some(Action::Rate3));
-        assert_eq!(cfg.action_for_chord(&KeyChord::new("Numpad0")), Some(Action::ClearRating));
+        assert_eq!(cfg.action_for_chord(&KeyChord::new("Numpad0")), None);
         assert_eq!(cfg.action_for_chord(&KeyChord::new("Numpad9")), Some(Action::LabelBlue));
+        cfg.keybinds.insert(Action::ClearRating, KeyChord::new("0"));
+        assert_eq!(cfg.action_for_chord(&KeyChord::new("Numpad0")), Some(Action::ClearRating));
     }
 
     #[test]

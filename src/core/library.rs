@@ -67,6 +67,16 @@ pub struct LibraryCore {
     pub(crate) all_tags: Vec<FacetNode>,
     /// Folders that show what is below them.
     pub(crate) expanded: HashSet<Facet>,
+    /// Grid scroll position remembered per folder until the library is closed.
+    folder_scrolls: HashMap<PathBuf, f32>,
+    /// Scroll position to apply when the next library view arrives.
+    pending_scroll: Option<f32>,
+    /// A `worker.show` query is currently awaiting its matching `CatalogEvent::View`.
+    query_in_flight: bool,
+    /// `Ctrl+Tab` moved to another folder without sending a query yet (coalesced while held).
+    query_deferred: bool,
+    /// True while `Ctrl+Tab` / `Ctrl+Shift+Tab` is being held down (auto-repeating).
+    folder_cycle_held: bool,
     scroll: f32,
     /// Height of the list when it was used last.
     list_h: f32,
@@ -255,6 +265,8 @@ impl LibraryCore {
 
     pub(crate) fn query(&mut self, config: &AppConfig, albums: &AlbumStore) {
         self.query_id = next_id();
+        self.query_in_flight = true;
+        self.query_deferred = false;
         let album = self.selection.album.as_ref().map(|name| {
             Arc::new(AlbumImages::new(albums.album(name).map_or(&[], |a| a.images.as_slice())))
         });
@@ -431,6 +443,11 @@ impl AppCore {
             selection,
             nodes: Vec::new(),
             all_tags: Vec::new(),
+            folder_scrolls: HashMap::new(),
+            pending_scroll: None,
+            query_in_flight: false,
+            query_deferred: false,
+            folder_cycle_held: false,
             scroll: 0.0,
             list_h: 0.0,
             focused_row: None,
@@ -501,8 +518,15 @@ impl AppCore {
                 fx.changed_files = paths;
             }
             CatalogEvent::View(view) if view.query_id == library.query_id => {
-                self.apply_library_view(meta_worker, *view);
-                fx.items_changed = true;
+                library.query_in_flight = false;
+                let flush_next = library.query_deferred && !library.folder_cycle_held;
+                if flush_next {
+                    library.query(&self.config, &self.albums);
+                    fx.redraw = true;
+                } else {
+                    self.apply_library_view(meta_worker, *view);
+                    fx.items_changed = true;
+                }
             }
             // The answer to an earlier choice.
             CatalogEvent::View(_) => {}
@@ -574,6 +598,11 @@ impl AppCore {
                 other => other,
             });
             library.expanded = expanded.collect();
+            let scrolls = std::mem::take(&mut library.folder_scrolls).into_iter().map(|(mut path, y)| {
+                places.follow(&mut path);
+                (path, y)
+            });
+            library.folder_scrolls = scrolls.collect();
         }
         if library_changed {
             self.sync_library_folders();
@@ -657,6 +686,7 @@ impl AppCore {
         library.unverified = view.unverified;
         library.stamps = view.stamps;
         library.loaded = true;
+        let pending_scroll = library.pending_scroll.take();
         // What we know already is at least as recent. Changes by other programs are reported
         // separately and remove the entry first.
         let just_written =
@@ -686,6 +716,9 @@ impl AppCore {
         let active = self.current_path.clone();
         self.sync_rejected_hide_to_index();
         self.folder_index.rebuild_filtered_items(&self.rating_cache, active.as_deref());
+        if let (Some(scroll_y), Some(ov)) = (pending_scroll, self.overview.as_mut()) {
+            ov.ui.scroll_y_dip = scroll_y;
+        }
         self.bump_rating_gen();
         self.refresh_tag_lists();
         self.properties.invalidate();
@@ -1184,19 +1217,204 @@ impl AppCore {
         if self.library.is_none() {
             return false;
         }
+        let prev_scroll = self.overview.as_ref().map(|ov| ov.ui.scroll_y_dip);
         self.forget_selected_images();
         if let Some(library) = &mut self.library {
             let prev_folder = library.selection.folder.clone();
             let prev_album = library.selection.album.clone();
             change(&mut library.selection);
-            let source_changed =
-                library.selection.folder != prev_folder || library.selection.album != prev_album;
-            library.query(&self.config, &self.albums);
-            if source_changed {
+            let folder_changed = library.selection.folder != prev_folder
+                || library.selection.album != prev_album;
+            if folder_changed {
+                if library.pending_scroll.is_none()
+                    && let (Some(prev), None, Some(y)) = (prev_folder, prev_album, prev_scroll)
+                {
+                    library.folder_scrolls.insert(prev, y);
+                }
+                if library.selection.album.is_none() {
+                    library.pending_scroll = Some(
+                        library
+                            .selection
+                            .folder
+                            .as_ref()
+                            .and_then(|f| library.folder_scrolls.get(f).copied())
+                            .unwrap_or(0.0),
+                    );
+                } else {
+                    library.pending_scroll = Some(0.0);
+                }
                 self.rejected_hide.reset_for_view_change();
+            }
+            library.query(&self.config, &self.albums);
+        }
+        true
+    }
+
+    /// Steps to the next or previous eligible library folder (`Ctrl+Tab` / `Ctrl+Shift+Tab`).
+    /// Preserves tags, dates, cameras, and filters; clears selection; remembers per-folder scroll.
+    /// When `is_repeat` is true (key held down) or a query is already in flight, coalesces worker
+    /// queries so only the final folder is asked for once the key is released or the in-flight
+    /// query returns. Returns `true` if the chosen folder changed.
+    pub fn cycle_library_folder(&mut self, forward: bool, is_repeat: bool) -> bool {
+        if self.overview.is_none() {
+            return false;
+        }
+        let Some(library) = self.library.as_ref() else {
+            return false;
+        };
+        let folder_nodes: Vec<&FacetNode> = library
+            .nodes
+            .iter()
+            .filter(|n| section_of(&n.facet) == 0)
+            .collect();
+        let offline_roots: Vec<&Path> = folder_nodes
+            .iter()
+            .filter_map(|n| match &n.facet {
+                Facet::Folder(p) if n.offline => Some(p.as_path()),
+                _ => None,
+            })
+            .collect();
+        let candidates: Vec<&FacetNode> = if self.config.ctrl_tab_skip_collapsed {
+            visible_nodes(folder_nodes.iter().copied(), |f| library.expanded.contains(f))
+        } else {
+            folder_nodes.clone()
+        };
+        let eligible: Vec<PathBuf> = candidates
+            .into_iter()
+            .filter_map(|n| match &n.facet {
+                Facet::Folder(p)
+                    if n.count > 0
+                        && !n.offline
+                        && !offline_roots.iter().any(|r| p.starts_with(r))
+                        && library.selection.left_out(p).is_none() =>
+                {
+                    Some(p.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        if eligible.is_empty() {
+            return false;
+        }
+        let cur_folder = if library.selection.album.is_none() {
+            library.selection.folder.as_ref()
+        } else {
+            None
+        };
+        let next_folder = if let Some(cur) = cur_folder
+            && let Some(pos) = eligible.iter().position(|p| p == cur)
+        {
+            if eligible.len() == 1 {
+                return false;
+            }
+            let next_idx = if forward {
+                (pos + 1) % eligible.len()
+            } else {
+                (pos + eligible.len() - 1) % eligible.len()
+            };
+            eligible[next_idx].clone()
+        } else if let Some(cur) = cur_folder
+            && let Some(cur_all_pos) = folder_nodes
+                .iter()
+                .position(|n| matches!(&n.facet, Facet::Folder(p) if p == cur))
+        {
+            // Current folder isn't eligible (e.g. empty or excluded): pick the nearest eligible
+            // folder in the requested direction, wrapping around.
+            let eligible_set: HashSet<&Path> = eligible.iter().map(PathBuf::as_path).collect();
+            let ordered = |range: std::ops::Range<usize>| {
+                folder_nodes[range].iter().find_map(|n| match &n.facet {
+                    Facet::Folder(p) if eligible_set.contains(p.as_path()) => Some(p.clone()),
+                    _ => None,
+                })
+            };
+            if forward {
+                ordered(cur_all_pos + 1..folder_nodes.len())
+                    .or_else(|| eligible.first().cloned())
+                    .unwrap()
+            } else {
+                folder_nodes[..cur_all_pos]
+                    .iter()
+                    .rev()
+                    .find_map(|n| match &n.facet {
+                        Facet::Folder(p) if eligible_set.contains(p.as_path()) => Some(p.clone()),
+                        _ => None,
+                    })
+                    .or_else(|| eligible.last().cloned())
+                    .unwrap()
+            }
+        } else if forward {
+            eligible[0].clone()
+        } else {
+            eligible[eligible.len() - 1].clone()
+        };
+
+        let prev_scroll = self.overview.as_ref().map(|ov| ov.ui.scroll_y_dip);
+        self.forget_selected_images();
+        let has_folders = !self.config.library_folders.is_empty();
+        let roots = self.config.library_folders.clone();
+        if let Some(library) = &mut self.library {
+            let prev_folder = library.selection.folder.clone();
+            let prev_album = library.selection.album.clone();
+            if library.pending_scroll.is_none()
+                && let (Some(prev), None, Some(y)) = (prev_folder, prev_album, prev_scroll)
+            {
+                library.folder_scrolls.insert(prev, y);
+            }
+            library.selection.folder = Some(next_folder.clone());
+            library.selection.album = None;
+            library.pending_scroll = Some(
+                library.folder_scrolls.get(&next_folder).copied().unwrap_or(0.0),
+            );
+            // Expand ancestors so the chosen folder is visible in the sidebar when stepping
+            // through collapsed subfolders.
+            for ancestor in next_folder.ancestors().skip(1) {
+                if roots.iter().any(|root| ancestor.starts_with(root)) {
+                    library.expanded.insert(Facet::Folder(ancestor.to_path_buf()));
+                }
+            }
+            // Keep the chosen folder scrolled into view in the sidebar.
+            let facet = Facet::Folder(next_folder);
+            let (row_idx, row_count) = {
+                let rows = library.rows(has_folders, &self.albums);
+                let idx = rows.iter().position(|r| matches!(r, Row::Node(n) if n.facet == facet));
+                (idx, rows.len())
+            };
+            if let Some(row_idx) = row_idx {
+                if self.panels.focus == UiFocus::Panel(PanelId::Folders) {
+                    library.focused_row = Some(row_idx);
+                }
+                if library.list_h > 0.0 {
+                    let top = row_idx as f32 * ROW_H;
+                    let bottom = top + ROW_H;
+                    let max = (row_count as f32 * ROW_H + 8.0 - library.list_h).max(0.0);
+                    if top < library.scroll {
+                        library.scroll = top.clamp(0.0, max);
+                    } else if bottom > library.scroll + library.list_h {
+                        library.scroll = (bottom - library.list_h).clamp(0.0, max);
+                    }
+                }
+            }
+            self.rejected_hide.reset_for_view_change();
+            if is_repeat {
+                library.folder_cycle_held = true;
+            }
+            if is_repeat || library.query_in_flight {
+                library.query_deferred = true;
+            } else {
+                library.query(&self.config, &self.albums);
             }
         }
         true
+    }
+
+    /// Sends the final coalesced library query after `Ctrl+Tab` / `Ctrl+Shift+Tab` is released.
+    pub fn flush_deferred_library_query(&mut self) {
+        if let Some(library) = &mut self.library {
+            library.folder_cycle_held = false;
+            if library.query_deferred {
+                library.query(&self.config, &self.albums);
+            }
+        }
     }
 
     /// Shows everything but this folder, or that one again as well.
@@ -2806,5 +3024,86 @@ mod tests {
         w.core.resort_library();
         w.settle();
         assert_eq!(w.core.rating_cache[&path], edited);
+    }
+
+    #[test]
+    fn ctrl_tab_cycles_eligible_folders_remembers_scroll_and_coalesces() {
+        let mut w = Window::new("ctrl_tab");
+        let one = w.dir.join("one");
+        let sub = one.join("sub");
+        let empty = one.join("empty");
+        let two = w.dir.join("two");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&empty).unwrap();
+        std::fs::write(sub.join("s.jpg"), "sub").unwrap();
+        w.core.add_library_folder(two.clone());
+        w.settle();
+
+        // Collapse `one` so `sub` is hidden, mark a synthetic offline folder, and exclude nothing yet.
+        let offline = w.dir.join("offline_root");
+        {
+            let lib = w.core.library.as_mut().unwrap();
+            lib.expanded.remove(&Facet::Folder(one.clone()));
+            lib.nodes.push(FacetNode {
+                facet: Facet::Folder(offline.clone()),
+                label: "offline_root".into(),
+                count: 5,
+                depth: 0,
+                has_children: false,
+                offline: true,
+            });
+        }
+        // Keep a filter and select an image so we verify filters persist while selection clears.
+        w.core.folder_index.filter.accepted = true;
+        w.core.press_image(0, false, false, false, (600.0, 300.0));
+        assert_eq!(w.core.overview.as_ref().unwrap().ui.selected_count(), 1);
+
+        // Default: skip collapsed (`sub`), skip empty (`empty`), skip offline (`offline_root`).
+        assert!(w.core.config.ctrl_tab_skip_collapsed);
+        assert!(w.core.cycle_library_folder(true, false));
+        assert_eq!(w.core.chosen().folder.as_deref(), Some(one.as_path()));
+        assert_eq!(w.core.overview.as_ref().unwrap().ui.selected_count(), 0);
+        assert!(w.core.folder_index.filter.accepted);
+        w.settle();
+
+        // Scroll in `one` is remembered when stepping to `two` and back.
+        w.core.overview.as_mut().unwrap().ui.scroll_y_dip = 140.0;
+        assert!(w.core.cycle_library_folder(true, false));
+        assert_eq!(w.core.chosen().folder.as_deref(), Some(two.as_path()));
+        w.settle();
+        assert_eq!(w.core.overview.as_ref().unwrap().ui.scroll_y_dip, 0.0);
+
+        // Wrap around back to `one` restores scroll (and works while Folders panel is hidden).
+        w.core.toggle_panel(PanelId::Folders);
+        assert!(!w.core.is_panel_visible(PanelId::Folders));
+        assert!(w.core.cycle_library_folder(true, false));
+        assert_eq!(w.core.chosen().folder.as_deref(), Some(one.as_path()));
+        w.settle();
+        assert_eq!(w.core.overview.as_ref().unwrap().ui.scroll_y_dip, 140.0);
+
+        // Excluding `two` skips it when cycling.
+        w.core.library.as_mut().unwrap().selection.without.push(two.clone());
+        assert!(!w.core.cycle_library_folder(true, false), "only `one` is eligible now");
+        w.core.library.as_mut().unwrap().selection.without.clear();
+
+        // With `ctrl_tab_skip_collapsed = false`, `sub` is visited and `one` is expanded.
+        w.core.config.ctrl_tab_skip_collapsed = false;
+        assert!(!w.core.library.as_ref().unwrap().expanded.contains(&Facet::Folder(one.clone())));
+        assert!(w.core.cycle_library_folder(true, false));
+        assert_eq!(w.core.chosen().folder.as_deref(), Some(sub.as_path()));
+        assert!(w.core.library.as_ref().unwrap().expanded.contains(&Facet::Folder(one.clone())));
+        w.settle();
+
+        // Holding down (`is_repeat = true`) coalesces queries until `flush_deferred_library_query`.
+        let q_before = w.core.library.as_ref().unwrap().query_id;
+        assert!(w.core.cycle_library_folder(true, true));
+        assert_eq!(w.core.chosen().folder.as_deref(), Some(two.as_path()));
+        assert_eq!(w.core.library.as_ref().unwrap().query_id, q_before, "no query while held");
+        assert!(w.core.cycle_library_folder(true, true));
+        assert_eq!(w.core.chosen().folder.as_deref(), Some(one.as_path()));
+        assert_eq!(w.core.library.as_ref().unwrap().query_id, q_before, "still coalesced");
+        w.core.flush_deferred_library_query();
+        assert_ne!(w.core.library.as_ref().unwrap().query_id, q_before, "one final query on release");
+        w.settle();
     }
 }

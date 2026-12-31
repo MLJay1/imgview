@@ -26,17 +26,17 @@ A fast, lightweight image viewer and photo library for **Windows** and **Linux**
 ### Culling and organizing
 
 - Star ratings (1–5) and accept/reject flags (`XMP:Rating`, `MicrosoftPhoto:Rating`, `digiKam:PickLabel`)
-- Tags (`K`), nested if you like (`Places/Austria`), and color labels, stored in the images in the fields that Windows Explorer, digiKam, Lightroom, and darktable read (`dc:subject`, `lr:hierarchicalSubject`, `digiKam:TagsList`, `MicrosoftPhoto:LastKeywordXMP`, `xmp:Label`). Find them with `#tag` in the search or under *Browse*
-- Folder overview (`Shift+G`): the folder of the current image as a grid of thumbnails, with the same filters, search, and sorting. Select many images to rate, flag, tag, rename, export, move, copy, or delete them together
+- Tags (`T`), nested if you like (`Places/Austria`), and color labels, stored in the images in the fields that Windows Explorer, digiKam, Lightroom, and darktable read (`dc:subject`, `lr:hierarchicalSubject`, `digiKam:TagsList`, `MicrosoftPhoto:LastKeywordXMP`, `xmp:Label`). Find them with `#tag` in the search or under *Browse*
+- Folder overview (`G`): the folder of the current image as a grid of thumbnails, with the same filters, search, and sorting. Select many images to rate, flag, tag, rename, export, move, copy, or delete them together
 - Library (`Ctrl+L`): the same grid for all the folders you add to it and everything below them. *Browse* (`Ctrl+B`) narrows it down to tags, dates, cameras, lenses, ISO, aperture, shutter speed, and focal length
-- Albums (`J`) that collect photos from any folder without moving or copying them, and saved searches
+- Albums that collect photos from any folder without moving or copying them, and saved searches
 - Light table (`C`): two to four images side by side that zoom and move together, to pick the sharpest one
-- Combine RAW+JPEG pairs into one image (`Ctrl+J`), so that ratings and file operations apply to both files
-- Stack bursts in the library (`Ctrl+U`): one image for a series of photos that were taken right after each other and look alike
+- Combine RAW+JPEG pairs into one image (from the `☰` menu), so that ratings and file operations apply to both files
+- Stack bursts in the library (from the `☰` menu): one image for a series of photos that were taken right after each other and look alike
 - Videos next to the photos in the library (and in the folder overview, if you like), with thumbnail and length; they open in your video player
 - Batch rename (`F2`) by capture date, camera, or number with a preview; undo with `Ctrl+Z`
-- Find identical files (`Ctrl+D`) and similar images (`Ctrl+Shift+D`)
-- Import from a memory card (`Ctrl+I`) into dated folders, without the photos you already have
+- Find identical files and similar images (from the `☰` or context menu)
+- Import from a memory card (from the `☰` menu or sidebar) into dated folders, without the photos you already have
 - Export (`Ctrl+E`) as JPEG or PNG, in a smaller size if wanted, with camera data and tags but without the GPS position
 
 ### Viewing and settings
@@ -74,11 +74,11 @@ While a grid is sorted by date, there is a heading for every day. *Settings → 
 
 ### Importing from a memory card
 
-To import photos from a memory card, press `Ctrl+I` or click *Import…* at the bottom of the sidebar. imgview finds cards by their `DCIM` folder; you can also choose any other folder. The photos are copied into subfolders named by the capture date, `2026/2026-05-01` unless you change the pattern: the ▾ next to it has a list of common ones, and the one you used last is kept for the next import. RAW, JPEG, and XMP files of a picture stay together. Photos the library already has are left out, even if they were renamed or rated since; this is decided by what is in the files, not by their names. Every copy is read back and compared before it counts as imported, nothing in the library is replaced, and the card is only read, never changed. If something couldn't be imported, a list tells you what. Videos are imported as well, wherever the camera keeps them on the card, unless you have turned videos off in the settings; then imgview tells you how many are left on the card. Photos you have deleted from the library count as new. Phones that Windows shows without a drive letter can't be read.
+To import photos from a memory card, choose *Import from Memory Card…* in the `☰` menu or click *Import…* at the bottom of the sidebar. imgview finds cards by their `DCIM` folder; you can also choose any other folder. The photos are copied into subfolders named by the capture date, `2026/2026-05-01` unless you change the pattern: the ▾ next to it has a list of common ones, and the one you used last is kept for the next import. RAW, JPEG, and XMP files of a picture stay together. Photos the library already has are left out, even if they were renamed or rated since; this is decided by what is in the files, not by their names. Every copy is read back and compared before it counts as imported, nothing in the library is replaced, and the card is only read, never changed. If something couldn't be imported, a list tells you what. Videos are imported as well, wherever the camera keeps them on the card, unless you have turned videos off in the settings; then imgview tells you how many are left on the card. Photos you have deleted from the library count as new. Phones that Windows shows without a drive letter can't be read.
 
 ### Bursts
 
-Bursts can be shown as one image: turn on *Stack Bursts* in the main menu (`Ctrl+U`). Photos are stacked if the same camera took them within a second of each other *and* they look alike; in doubt they stay apart. The mark on the stack shows how many photos it has. Click it or press `U` to see all of them, and again to close the stack, which then shows the one you rated best. Ratings, labels, and tags only go to the photo that is shown. Moving, copying, exporting, renaming, and deleting include the whole closed stack, and deleting asks first. A stack never contains photos that the current filter leaves out. Exposure brackets look like bursts and are stacked as well.
+Bursts can be shown as one image: turn on *Stack Bursts* in the main menu. Photos are stacked if the same camera took them within a second of each other *and* they look alike; in doubt they stay apart. The mark on the stack shows how many photos it has. Click it (or choose *Show All Photos of the Burst* in the context menu) to see all of them, and again to close the stack, which then shows the one you rated best. Ratings, labels, and tags only go to the photo that is shown. Moving, copying, exporting, renaming, and deleting include the whole closed stack, and deleting asks first. A stack never contains photos that the current filter leaves out. Exposure brackets look like bursts and are stacked as well.
 
 ### Videos
 
@@ -86,7 +86,7 @@ Videos are listed in the library, with their length; *Settings → General → V
 
 ### Albums and saved searches
 
-Below the folders, the sidebar has your albums and saved searches. `J` puts the current image or the selection into an album, or takes it out again; type a new name to create one. An album is only a list: the photos stay in their folders, which don't have to be part of the library, and deleting an album keeps them. Renaming or moving photos in imgview keeps them in their albums. They also follow folders that are renamed or moved inside the library. Other photos that another program has moved, or that are on a drive that isn't connected, are counted as *not found* until they are back or you right-click the album to forget them. Pressing `Del` in an album asks whether to remove the photo from the album or to delete the file. The **+** next to *Saved searches* stores the current folder or album with everything it is narrowed down to; opening it later shows what matches then.
+Below the folders, the sidebar has your albums and saved searches. *Add to Album…* in the context menu (or dragging onto an album) puts the current image or the selection into an album, or takes it out again; type a new name to create one. An album is only a list: the photos stay in their folders, which don't have to be part of the library, and deleting an album keeps them. Renaming or moving photos in imgview keeps them in their albums. They also follow folders that are renamed or moved inside the library. Other photos that another program has moved, or that are on a drive that isn't connected, are counted as *not found* until they are back or you right-click the album to forget them. Pressing `Del` in an album asks whether to remove the photo from the album or to delete the file. The **+** next to *Saved searches* stores the current folder or album with everything it is narrowed down to; opening it later shows what matches then.
 
 Albums and saved searches can't be created again from the photos. They are in `albums.json` next to the settings, so include that file in your backups.
 
@@ -153,47 +153,43 @@ On Windows, run `.\scripts\install.ps1` to build and install to `%LOCALAPPDATA%\
 
 ## Basic Controls
 
-All shortcuts can be changed in Settings (`Ctrl+,`). Right-click for a menu; *Settings → Context menu* decides what is in it. Views, filters, and searches are also in the `☰` menu.
+All shortcuts can be changed or assigned in Settings (`Ctrl+,`). Right-click for a menu; *Settings → Toolbar & menus* decides what is in it. Actions without a default key are in the toolbar, context menu, or `☰` menu.
 
 | Action | Default |
 | --- | --- |
 | Next / Previous image | `Right` / `Left`, or the mouse's forward / back buttons |
 | Skip 10 images | `PageDown` / `PageUp` |
-| Sort dropdown / Reverse the order | `O` / `Shift+O` |
+| Next / Previous library folder (or Settings category) | `Ctrl+Tab` / `Ctrl+Shift+Tab` |
 | Fit to window / 100% zoom | `F` / `Z` (or `Ctrl+0`) |
 | Zoom in / out | Mouse wheel, `+` / `-` |
-| Rotate / Flip | `Q` / `E`, `H` / `V` |
+| Rotate left / right | `Q` / `E` |
 | Save rotated and flipped images | `Ctrl+S` |
-| Rate 1–5 stars / Clear | `1`–`5` / `0` (number row or numpad) |
+| Rate 1–5 stars (press the same star again to clear) | `1`–`5` (number row or numpad) |
 | Accept / Reject flag | `A` / `R` |
 | Temporarily show hidden rejected photos | `Shift+R` |
-| Edit tags and label | `K` |
-| Add to or remove from albums | `J` |
-| Red / Yellow / Green / Blue / Purple label | `6` / `7` / `8` / `9` / `P` |
+| Edit tags and label | `T` |
+| Red / Yellow / Green / Blue label | `6` / `7` / `8` / `9` |
 | Undo the last rating, label, tag, change of tags in *Browse*, rename, or move | `Ctrl+Z` |
 | Toggle RAW direct demosaic | `D` |
-| Toggle gallery strip / search / filter | `G` / `Ctrl+F` / `Ctrl+Shift+F` |
-| Toggle folder overview / library | `Shift+G` / `Ctrl+L` |
+| Toggle folder overview / library | `G` / `Ctrl+L` |
+| Toggle gallery strip / search | `Shift+G` / `Ctrl+F` |
 | Toggle folders / properties panel / hide or show panels | `Ctrl+Shift+L` / `Ctrl+P` / `Tab` |
 | One step back | `Esc` |
 | Browse tags, dates, and cameras | `Ctrl+B` |
 | Exclude a tag, date, filter, or folder | `Alt`+click |
 | Compare side by side (the selection, or this and the next image) | `C` |
 | In the comparison: other image / next frame / close | `Left`, `Right` / `Tab` or click / `Esc` |
-| Combine RAW+JPEG pairs | `Ctrl+J` |
-| Stack bursts in the library / open or close a stack | `Ctrl+U` / `U` |
-| Find identical files / similar images | `Ctrl+D` / `Ctrl+Shift+D` |
-| Select all but the first of each group found | `Ctrl+Shift+A` |
 | Select in the overview | Click, `Ctrl`/`Shift`+click, `Space`, `Ctrl+A` for all shown images |
 | Move or copy the selection to a folder of the library | Drag it onto the folder in the sidebar; hold `Ctrl` to copy |
+| Reveal in file manager | `L` |
 | Move image or selection to a folder | `M` |
 | Rename / Export image or selection | `F2` / `Ctrl+E` |
-| Import from a memory card | `Ctrl+I` |
 | Toggle EXIF & histogram HUD | `I` |
 | Fullscreen | `F11` (or double-click) |
-| Show or hide the toolbar (for a single image in fullscreen, it starts hidden) | `Ctrl+T` |
+| Show or hide the toolbar (for a single image in fullscreen, it starts hidden) | `Shift+T` |
 | Move to Recycle Bin / Trash (asks first for several images, or if the drive has no Recycle Bin) | `Delete` |
 | Settings | `Ctrl+,` |
+| Flip, clear stars, purple label, sort, filter, albums, pairs, bursts, import, duplicates, slideshow, checkerboard, always on top | — *(in menus / toolbar; bindable in Settings)* |
 
 ## Limitations
 

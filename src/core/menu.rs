@@ -127,13 +127,12 @@ pub const MENU_GROUPS: [MenuGroup; 8] = {
 };
 
 /// Hidden until the user asks for them: all of these are in the toolbar or the main menu.
-pub const HIDDEN_BY_DEFAULT: [MenuItem; 19] = {
+pub const HIDDEN_BY_DEFAULT: [MenuItem; 18] = {
     use MenuItem::*;
     [
         Slideshow,
         FlipHorizontal,
         FlipVertical,
-        ClearRating,
         NextImage,
         PreviousImage,
         Search,
@@ -569,6 +568,15 @@ mod tests {
         let menu = empty.context_menu();
         assert_tidy(&menu);
         assert!(!labels(&menu).contains(&"Move to Folder…"));
+
+        // Clear Star Rating is visible by default once `0` is unbound.
+        assert!(!HIDDEN_BY_DEFAULT.contains(&MenuItem::ClearRating));
+        let mut rated = core_with(&["a.jpg"], AppConfig::default());
+        rated.rating_cache.insert(
+            PathBuf::from("/photos/a.jpg"),
+            crate::core::metadata::ImageRatingMeta { rating: 3, ..Default::default() },
+        );
+        assert!(labels(&rated.context_menu()).contains(&"Clear Star Rating"));
     }
 
     #[test]

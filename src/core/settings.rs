@@ -59,6 +59,7 @@ pub enum Switch {
     SingleInstance,
     StartViewForImages,
     ClickDeselects,
+    CtrlTabSkipCollapsed,
     AskRotations,
     Toasts,
     Checkerboard,
@@ -92,6 +93,7 @@ impl Switch {
             Self::SingleInstance => c.single_instance,
             Self::StartViewForImages => c.start_view_for_images,
             Self::ClickDeselects => c.library_click_deselects,
+            Self::CtrlTabSkipCollapsed => c.ctrl_tab_skip_collapsed,
             Self::AskRotations => c.ask_to_save_rotations,
             Self::Toasts => c.show_toasts,
             Self::Checkerboard => c.checkerboard_transparency,
@@ -125,6 +127,7 @@ impl Switch {
             Self::SingleInstance => c.single_instance = on,
             Self::StartViewForImages => c.start_view_for_images = on,
             Self::ClickDeselects => c.library_click_deselects = on,
+            Self::CtrlTabSkipCollapsed => c.ctrl_tab_skip_collapsed = on,
             Self::AskRotations => c.ask_to_save_rotations = on,
             Self::Toasts => c.show_toasts = on,
             Self::Checkerboard => c.checkerboard_transparency = on,
@@ -200,6 +203,7 @@ pub enum SettingId {
     DateHeadings,
     LibraryRemoveButton,
     ClickDeselects,
+    CtrlTabSkipCollapsed,
     OverviewNames,
     LibraryNames,
     HideRejectedOverview,
@@ -447,6 +451,16 @@ const SETTINGS: &[SettingSpec] = &[
         explanation: "Off: only \"All photos\" clears the chosen folder",
         keywords: "sidebar folder click deselect all photos",
         fields: &["library_click_deselects"],
+        indented: true,
+    },
+    SettingSpec {
+        id: SettingId::CtrlTabSkipCollapsed,
+        tab: SettingsTab::LibraryOverview,
+        section: "Views",
+        name: "Library: Ctrl+Tab skips collapsed folders",
+        explanation: "Off: opens collapsed folders and steps into their subfolders too",
+        keywords: "ctrl tab cycle folders collapsed expand subfolders switch sidebar",
+        fields: &["ctrl_tab_skip_collapsed"],
         indented: true,
     },
     SettingSpec {
@@ -792,6 +806,7 @@ impl SettingId {
             Self::GalleryNames => !c.gallery_visible,
             Self::LibraryRemoveButton
             | Self::ClickDeselects
+            | Self::CtrlTabSkipCollapsed
             | Self::FoldersPanel
             | Self::StackBursts
             | Self::LibraryNames
@@ -834,6 +849,7 @@ impl SettingId {
             Self::GridViews => c.grid_views != d.grid_views,
             Self::LibraryRemoveButton => c.library_remove_button != d.library_remove_button,
             Self::ClickDeselects => c.library_click_deselects != d.library_click_deselects,
+            Self::CtrlTabSkipCollapsed => c.ctrl_tab_skip_collapsed != d.ctrl_tab_skip_collapsed,
             Self::FoldersPanel => {
                 Switch::FoldersPanel.is_on(c) != Switch::FoldersPanel.is_on(d)
             }
@@ -930,6 +946,7 @@ impl SettingId {
             Self::GridViews => c.grid_views = d.grid_views,
             Self::LibraryRemoveButton => c.library_remove_button = d.library_remove_button,
             Self::ClickDeselects => c.library_click_deselects = d.library_click_deselects,
+            Self::CtrlTabSkipCollapsed => c.ctrl_tab_skip_collapsed = d.ctrl_tab_skip_collapsed,
             Self::FoldersPanel => {
                 if let Some(slot) = c.panels.iter_mut().find(|s| s.id == PanelId::Folders) {
                     slot.shown = default_panels().iter().any(|s| s.id == PanelId::Folders && s.shown);
@@ -1755,6 +1772,15 @@ impl Page<'_> {
             SettingId::ClickDeselects => {
                 self.switch_row(c, Switch::ClickDeselects, spec.name, spec.explanation, reset);
             }
+            SettingId::CtrlTabSkipCollapsed => {
+                self.switch_row(
+                    c,
+                    Switch::CtrlTabSkipCollapsed,
+                    spec.name,
+                    spec.explanation,
+                    reset,
+                );
+            }
             SettingId::FoldersPanel => {
                 self.switch_row(c, Switch::FoldersPanel, spec.name, spec.explanation, reset);
             }
@@ -2333,6 +2359,26 @@ impl AppCore {
         self.settings.open && self.settings.capturing_action.is_none() && self.settings.search.focused
     }
 
+    /// Switches to the next or previous Settings category (`Ctrl+Tab` / `Ctrl+Shift+Tab`),
+    /// working even while the search field has focus.
+    pub fn cycle_settings_tab(&mut self, forward: bool) {
+        if !self.settings.open {
+            return;
+        }
+        let len = SettingsTab::ALL.len();
+        let cur = SettingsTab::ALL
+            .iter()
+            .position(|&t| t == self.settings.tab)
+            .unwrap_or(0);
+        let next = if forward { (cur + 1) % len } else { (cur + len - 1) % len };
+        self.settings.tab = SettingsTab::ALL[next];
+        self.settings.search.query.clear();
+        self.settings.search.cursor = 0;
+        self.settings.search.select_all = false;
+        self.settings.scroll_y_dip = 0.0;
+        self.settings.confirm_reset = false;
+    }
+
     /// Focuses and selects the Settings search field (`Ctrl+F`).
     pub fn focus_settings_search(&mut self) {
         if self.settings.open {
@@ -2810,6 +2856,7 @@ mod tests {
                 SettingsTab::LibraryOverview,
                 vec![
                     Switch::ClickDeselects,
+                    Switch::CtrlTabSkipCollapsed,
                     Switch::FoldersPanel,
                     Switch::PropertiesPanel,
                     Switch::StackPairs,
@@ -2897,21 +2944,35 @@ mod tests {
     fn shortcut_can_be_unbound_persisted_and_restored() {
         let mut core = core();
         click(&mut core, 900.0, 600.0, &SettingsHit::Tab(SettingsTab::MouseKeys));
-        assert!(core.config.bound_chord(Action::ToggleSlideshow).is_some());
+        assert!(core.config.bound_chord(Action::ToggleInfoHud).is_some());
+        assert!(core.config.bound_chord(Action::ToggleSlideshow).is_none());
 
         // Clear shortcut via X button.
-        click(&mut core, 900.0, 600.0, &SettingsHit::ClearKeybind(Action::ToggleSlideshow));
-        assert!(core.config.bound_chord(Action::ToggleSlideshow).is_none());
-        assert_eq!(core.config.action_for_chord(&KeyChord::new("S")), None);
+        click(&mut core, 900.0, 600.0, &SettingsHit::ClearKeybind(Action::ToggleInfoHud));
+        assert!(core.config.bound_chord(Action::ToggleInfoHud).is_none());
+        assert_eq!(core.config.action_for_chord(&KeyChord::new("I")), None);
 
         // Unbound shortcut survives save/reload through parse_resilient.
         let json = serde_json::to_string(&core.config).unwrap();
         let reloaded = AppConfig::parse_resilient(&json).unwrap();
-        assert!(reloaded.bound_chord(Action::ToggleSlideshow).is_none());
+        assert!(reloaded.bound_chord(Action::ToggleInfoHud).is_none());
 
-        // Clicking its reset dot restores default "S".
-        click(&mut core, 900.0, 600.0, &SettingsHit::ResetKeybind(Action::ToggleSlideshow));
-        assert_eq!(core.config.bound_chord(Action::ToggleSlideshow), Some(&KeyChord::new("S")));
+        // Clicking its reset dot restores default "I".
+        click(&mut core, 900.0, 600.0, &SettingsHit::ResetKeybind(Action::ToggleInfoHud));
+        assert_eq!(core.config.bound_chord(Action::ToggleInfoHud), Some(&KeyChord::new("I")));
+
+        // Ctrl+Tab / Ctrl+Shift+Tab cycles categories even while search is focused and clears query.
+        core.focus_settings_search();
+        core.settings.search.query = "slideshow".to_string();
+        core.settings.tab = SettingsTab::General;
+        core.cycle_settings_tab(true);
+        assert_eq!(core.settings.tab, SettingsTab::Appearance);
+        assert!(core.settings.search.query.is_empty());
+        assert!(core.has_settings_search_focus());
+        core.cycle_settings_tab(false);
+        assert_eq!(core.settings.tab, SettingsTab::General);
+        core.cycle_settings_tab(false);
+        assert_eq!(core.settings.tab, SettingsTab::Backup);
     }
 
     #[test]

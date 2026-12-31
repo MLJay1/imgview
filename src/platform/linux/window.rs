@@ -1353,6 +1353,15 @@ impl LinuxState {
                     self.relayout_overview();
                 }
             }
+            Action::NextFolder | Action::PrevFolder => {
+                if self
+                    .core
+                    .cycle_library_folder(action == Action::NextFolder, self.key_auto_repeat)
+                {
+                    self.update_title(true);
+                    self.request_redraw();
+                }
+            }
             Action::Compare => self.open_compare(),
             Action::FindIdentical | Action::FindSimilar => {
                 if self.overview.is_none() {
@@ -3196,6 +3205,12 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
             }
         }
 
+        if st.core.config.keybinds_migrated {
+            st.core.config.keybinds_migrated = false;
+            st.core.save_config();
+            st.show_toast("Shortcuts updated to simpler defaults — see Settings → Mouse & keys");
+        }
+
         st.request_redraw();
         self.state = Some(st);
     }
@@ -3427,6 +3442,7 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
             }
             WindowEvent::Focused(true) => st.core.check_library_for_changes(),
             WindowEvent::Focused(false) => {
+                st.core.flush_deferred_library_query();
                 st.dragging = false;
                 st.core.cancel_drag();
                 st.gallery_drag = None;
@@ -3490,6 +3506,7 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 if event.state != ElementState::Pressed {
+                    st.core.flush_deferred_library_query();
                     return;
                 }
                 let PhysicalKey::Code(code) = event.physical_key else {
@@ -3549,14 +3566,24 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                             st.request_redraw();
                         }
                     } else if let Some(chord) = keycode_to_keychord(code, st.modifiers)
-                        && let Some(action @ (Action::OpenSettings | Action::CloseWindow | Action::ToggleSearch)) =
-                            st.config.action_for_chord(&chord)
+                        && let Some(
+                            action @ (Action::OpenSettings
+                            | Action::CloseWindow
+                            | Action::ToggleSearch
+                            | Action::NextFolder
+                            | Action::PrevFolder),
+                        ) = st.config.action_for_chord(&chord)
                     {
-                        if action == Action::ToggleSearch {
-                            st.core.focus_settings_search();
-                            st.request_redraw();
-                        } else {
-                            st.handle_action(action);
+                        match action {
+                            Action::ToggleSearch => {
+                                st.core.focus_settings_search();
+                                st.request_redraw();
+                            }
+                            Action::NextFolder | Action::PrevFolder => {
+                                st.core.cycle_settings_tab(action == Action::NextFolder);
+                                st.request_redraw();
+                            }
+                            _ => st.handle_action(action),
                         }
                     } else if let Some(key) = st.text_key(code) {
                         if st.core.settings_key(&key) {

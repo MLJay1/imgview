@@ -111,9 +111,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOZORDER, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, WINDOWPLACEMENT, WM_APP,
     WM_CAPTURECHANGED, WM_CHAR, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ENTERSIZEMOVE, WM_ERASEBKGND,
     WM_EXITSIZEMOVE, WM_INPUT,
-    SW_HIDE, WM_CLOSE, WM_ENDSESSION, WM_QUERYENDSESSION, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL,
+    SW_HIDE, WM_CLOSE, WM_ENDSESSION, WM_QUERYENDSESSION, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL,
     WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_RBUTTONUP,
-    WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN, SC_KEYMENU, WM_TIMER, WM_XBUTTONUP, WNDCLASSW, WPF_RESTORETOMAXIMIZED, WS_EX_APPWINDOW, WS_MAXIMIZE,
+    WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, SC_KEYMENU, WM_TIMER, WM_XBUTTONUP, WNDCLASSW, WPF_RESTORETOMAXIMIZED, WS_EX_APPWINDOW, WS_MAXIMIZE,
     WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{w, PCWSTR};
@@ -1814,6 +1814,16 @@ impl WindowState {
             Action::ToggleAllPanels => {
                 if self.core.toggle_all_panels() {
                     self.relayout_overview();
+                }
+                DeferredOp::None
+            }
+            Action::NextFolder | Action::PrevFolder => {
+                if self
+                    .core
+                    .cycle_library_folder(action == Action::NextFolder, self.key_auto_repeat)
+                {
+                    self.invalidate();
+                    return DeferredOp::SetTitle(self.format_current_title());
                 }
                 DeferredOp::None
             }
@@ -3698,6 +3708,12 @@ pub fn run(
             }
         }
 
+        if state.core.config.keybinds_migrated {
+            state.core.config.keybinds_migrated = false;
+            state.core.save_config();
+            state.show_toast("Shortcuts updated to simpler defaults — see Settings → Mouse & keys");
+        }
+
         let cell_ptr = Rc::into_raw(Rc::new(RefCell::new(state)));
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, cell_ptr as isize);
         set_window_title(hwnd, &initial_title);
@@ -5272,6 +5288,10 @@ unsafe extern "system" fn wnd_proc(
                 (None, DeferredOp::None)
             }
         }
+        WM_KEYUP | WM_SYSKEYUP | WM_KILLFOCUS => {
+            state.core.flush_deferred_library_query();
+            (None, DeferredOp::None)
+        }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             state.clear_tooltip();
             state.last_syskey_handled = false;
@@ -5344,19 +5364,31 @@ unsafe extern "system" fn wnd_proc(
                         (Some(LRESULT(0)), op)
                     }
                 } else if let Some(chord) = vk_to_keychord(vk)
-                    && let Some(action @ (Action::OpenSettings | Action::CloseWindow | Action::ToggleSearch)) =
-                        state.config.action_for_chord(&chord)
+                    && let Some(
+                        action @ (Action::OpenSettings
+                        | Action::CloseWindow
+                        | Action::ToggleSearch
+                        | Action::NextFolder
+                        | Action::PrevFolder),
+                    ) = state.config.action_for_chord(&chord)
                 {
                     if msg == WM_SYSKEYDOWN {
                         state.last_syskey_handled = true;
                     }
-                    let op = if action == Action::ToggleSearch {
-                        state.core.focus_settings_search();
-                        state.ignore_char = true;
-                        state.invalidate();
-                        DeferredOp::None
-                    } else {
-                        state.handle_action(action)
+                    let op = match action {
+                        Action::ToggleSearch => {
+                            state.core.focus_settings_search();
+                            state.ignore_char = true;
+                            state.invalidate();
+                            DeferredOp::None
+                        }
+                        Action::NextFolder | Action::PrevFolder => {
+                            state.core.cycle_settings_tab(action == Action::NextFolder);
+                            state.ignore_char = true;
+                            state.invalidate();
+                            DeferredOp::None
+                        }
+                        _ => state.handle_action(action),
                     };
                     (Some(LRESULT(0)), op)
                 } else if msg == WM_SYSKEYDOWN && vk == 0x73 {
