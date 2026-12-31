@@ -1,7 +1,7 @@
 # imgview
 
 Rust image viewer. Shared code in `src/core`, thin backends in `src/platform/{windows,linux}`.
-Library or tagging work: read `CATALOG_PLAN.local.md` first, if present; it has the decisions.
+Plans, and reasons behind finished work: `PLAN.local.md`, if present. Read the parts your task touches.
 
 ## Speed: the reason this app exists
 - Before the first image is shown: no added disk access, threads or large allocations.
