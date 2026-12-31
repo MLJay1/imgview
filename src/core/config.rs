@@ -386,6 +386,27 @@ pub enum EscapeKey {
     Off,
 }
 
+/// Which click on a tag, a filter or a folder excludes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ExcludeClick {
+    #[default]
+    Alt,
+    Ctrl,
+    Shift,
+    Middle,
+}
+
+impl ExcludeClick {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Alt => "Alt+click",
+            Self::Ctrl => "Ctrl+click",
+            Self::Shift => "Shift+click",
+            Self::Middle => "Middle click",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum WheelBehavior {
     #[default]
@@ -740,6 +761,7 @@ pub struct AppConfig {
     pub auto_advance_on_rate: bool,
     pub double_click_action: DoubleClickAction,
     pub escape_key: EscapeKey,
+    pub exclude_click: ExcludeClick,
     pub wheel_behavior: WheelBehavior,
     pub trackpad_pan: bool,
     pub trackpad_zoom_modifier: TrackpadZoomModifier,
@@ -820,6 +842,7 @@ impl Default for AppConfig {
             auto_advance_on_rate: false,
             double_click_action: DoubleClickAction::ToggleFullscreen,
             escape_key: EscapeKey::StepBack,
+            exclude_click: ExcludeClick::Alt,
             wheel_behavior: WheelBehavior::Zoom,
             trackpad_pan: true,
             trackpad_zoom_modifier: TrackpadZoomModifier::Ctrl,

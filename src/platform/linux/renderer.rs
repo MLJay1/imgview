@@ -1865,7 +1865,7 @@ impl WgpuRenderer {
                 let cx = (btn.rect.left + btn.rect.right) * 0.5;
                 let cy = (btn.rect.top + btn.rect.bottom) * 0.5;
                 draw_toolbar_icon_rects(&mut rects, btn.icon, cx, cy, ic, &push_rect, &push_line, full_clip);
-                if btn.icon == ToolbarIcon::Filter && p.gallery_filter.options().next().is_some() {
+                if btn.icon == ToolbarIcon::Filter && p.gallery_filter.has_options() {
                     push_rect(
                         &mut rects,
                         DipRect::new(btn.rect.right - 8.0, btn.rect.top + 3.0, 5.5, 5.5),

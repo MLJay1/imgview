@@ -11,7 +11,7 @@ use crate::core::folder::natural_cmp_fallback;
 use crate::core::library_folders::LibraryFolders;
 use crate::core::metadata::{read_metadata_and_exif, ImageRatingMeta};
 use crate::core::shot::{Setting, Shot, ShotRange};
-use crate::core::tags::{ColorLabel, TagSet};
+use crate::core::tags::{tag_leaf, ColorLabel, TagSet, UNTAGGED};
 use crate::core::video::is_listed;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
@@ -457,34 +457,76 @@ pub enum Facet {
     Album(String),
 }
 
-/// Adds or removes a `/`-separated name. It replaces the names above and below it: after
-/// `2025`, choosing `2025/08` narrows down to that month.
-pub fn toggle_nested(chosen: &mut Vec<String>, name: &str) {
-    let is_below = |a: &str, b: &str| {
-        a.strip_prefix(b).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-    };
-    let key = name.to_lowercase();
-    let was_chosen = chosen.iter().any(|c| c.to_lowercase() == key);
-    chosen.retain(|c| {
-        let c = c.to_lowercase();
-        !is_below(&c, &key) && !is_below(&key, &c)
-    });
-    if !was_chosen {
-        chosen.push(name.to_string());
+/// Whether `name` is `above` or below it, such as `Places/Europe` and `places`.
+fn is_same_or_below(name: &str, above: &str) -> bool {
+    let (name, above) = (name.to_lowercase(), above.to_lowercase());
+    name.strip_prefix(&above).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// Includes or excludes an entry, or takes that back. An exclusion always wins, so one that would
+/// hide all of what is being included ends, and so does an inclusion that would show nothing.
+fn choose<T: Clone>(
+    chosen: &mut Vec<T>,
+    not: &mut Vec<T>,
+    value: &T,
+    exclude: bool,
+    is_below: impl Fn(&T, &T) -> bool,
+) {
+    let is_same = |other: &T| is_below(other, value) && is_below(value, other);
+    if not.iter().any(is_same) {
+        not.retain(|n| !is_same(n));
+        return;
+    }
+    if !exclude && chosen.iter().any(is_same) {
+        chosen.retain(|c| !is_same(c));
+        return;
+    }
+    let list = if exclude { &mut *not } else { &mut *chosen };
+    list.retain(|other| !is_below(other, value) && !is_below(value, other));
+    list.push(value.clone());
+    if exclude {
+        chosen.retain(|c| !is_below(c, value));
+    } else {
+        not.retain(|n| !is_below(value, n));
     }
 }
 
-fn toggle_in<T: PartialEq + Clone>(chosen: &mut Vec<T>, value: &T) {
-    match chosen.iter().position(|c| c == value) {
-        Some(i) => {
-            chosen.remove(i);
-        }
-        None => chosen.push(value.clone()),
+/// The same for `/`-separated names. One replaces those above and below it: after `2025`, choosing
+/// `2025/08` narrows down to that month.
+pub fn choose_nested(chosen: &mut Vec<String>, not: &mut Vec<String>, name: &str, exclude: bool) {
+    choose(chosen, not, &name.to_string(), exclude, |a, b| is_same_or_below(a, b));
+}
+
+/// Whether an image has one of the chosen tags, or `all` of them.
+pub fn has_chosen_tags(chosen: &[String], all: bool, tags: &TagSet) -> bool {
+    let mut has = chosen.iter().map(|t| tags.is_under(t));
+    chosen.is_empty() || if all { has.all(|h| h) } else { has.any(|h| h) }
+}
+
+/// What is not to be shown.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Excluded {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub dates: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cameras: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub lenses: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ranges: Vec<ShotRange>,
+}
+
+impl Excluded {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
     }
 }
 
 /// What the library shows: a folder, an album or everything. One of the chosen tags has to apply,
-/// and one of the dates, one of the cameras, and so on.
+/// and one of the dates, one of the cameras, and so on, but nothing that is excluded.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Selection {
     pub folder: Option<PathBuf>,
@@ -498,6 +540,9 @@ pub struct Selection {
     pub lenses: Vec<String>,
     /// One of the ranges of each setting has to apply.
     pub ranges: Vec<ShotRange>,
+    /// Images need all of the chosen tags. Only with two or more of them.
+    pub all_tags: bool,
+    pub not: Excluded,
 }
 
 impl Selection {
@@ -508,9 +553,9 @@ impl Selection {
 
     /// Whether what the files contain decides what is shown.
     pub fn needs_metadata(&self) -> bool {
-        let Self { folder: _, album: _, without: _, tags, dates, cameras, lenses, ranges } = self;
+        let Self { folder: _, album: _, without: _, tags, dates, cameras, lenses, ranges, all_tags: _, not } = self;
         let names = [tags, dates, cameras, lenses];
-        !ranges.is_empty() || names.iter().any(|chosen| !chosen.is_empty())
+        !not.is_empty() || !ranges.is_empty() || names.iter().any(|chosen| !chosen.is_empty())
     }
 
     /// The folder that is left out and has `dir` in it.
@@ -532,7 +577,33 @@ impl Selection {
         }
     }
 
+    pub fn excludes(&self, facet: &Facet) -> bool {
+        match facet {
+            Facet::Folder(p) | Facet::Without(p) => self.without.contains(p),
+            Facet::Tag(t) => self.not.tags.iter().any(|n| n.to_lowercase() == t.to_lowercase()),
+            Facet::Date(d) => self.not.dates.contains(d),
+            Facet::Camera(c) => self.not.cameras.contains(c),
+            Facet::Lens(l) => self.not.lenses.contains(l),
+            Facet::Range(r) => self.not.ranges.contains(r),
+            Facet::Label(_) | Facet::Album(_) => false,
+        }
+    }
+
+    /// Includes something, or takes back that it is included or excluded.
     pub fn toggle(&mut self, facet: &Facet) {
+        self.choose(facet, false);
+    }
+
+    /// Excludes something, or takes that back.
+    pub fn exclude(&mut self, facet: &Facet) {
+        match facet {
+            Facet::Folder(p) => self.choose(&Facet::Without(p.clone()), false),
+            Facet::Album(_) => {}
+            _ => self.choose(facet, true),
+        }
+    }
+
+    fn choose(&mut self, facet: &Facet, exclude: bool) {
         match facet {
             Facet::Folder(_) if self.contains(facet) => self.folder = None,
             Facet::Folder(p) => {
@@ -547,11 +618,14 @@ impl Selection {
             }
             Facet::Album(_) if self.contains(facet) => self.album = None,
             Facet::Album(a) => (self.folder, self.album) = (None, Some(a.clone())),
-            Facet::Tag(t) => toggle_nested(&mut self.tags, t),
-            Facet::Date(d) => toggle_nested(&mut self.dates, d),
-            Facet::Camera(c) => toggle_in(&mut self.cameras, c),
-            Facet::Lens(l) => toggle_in(&mut self.lenses, l),
-            Facet::Range(r) => toggle_in(&mut self.ranges, r),
+            Facet::Tag(t) => {
+                choose_nested(&mut self.tags, &mut self.not.tags, t, exclude);
+                self.all_tags &= self.tags.len() > 1;
+            }
+            Facet::Date(d) => choose_nested(&mut self.dates, &mut self.not.dates, d, exclude),
+            Facet::Camera(c) => choose(&mut self.cameras, &mut self.not.cameras, c, exclude, |a, b| a == b),
+            Facet::Lens(l) => choose(&mut self.lenses, &mut self.not.lenses, l, exclude, |a, b| a == b),
+            Facet::Range(r) => choose(&mut self.ranges, &mut self.not.ranges, r, exclude, |a, b| a == b),
             Facet::Label(_) => {}
         }
     }
@@ -588,6 +662,8 @@ pub struct LibraryView {
     pub nodes: Vec<FacetNode>,
     /// Every tag of the library, whatever is chosen, with the number of images that have it.
     pub all_tags: Vec<FacetNode>,
+    /// Images left out because they can't be read, so that nobody knows whether they fit.
+    pub unknown: usize,
     /// Images in all folders that fit the other choices.
     pub total: usize,
     /// Images of the album that aren't where they were.
@@ -1387,39 +1463,57 @@ struct Counts {
 }
 
 impl Counts {
-    /// Counts one image (or several with the same `names`) once per name.
-    fn add<'a>(&mut self, names: impl Iterator<Item = &'a str>, images: usize) {
-        self.add_from(0, names, images);
-    }
-
-    /// Names shorter than `from` are only listed.
-    fn add_from<'a>(&mut self, from: usize, names: impl Iterator<Item = &'a str>, images: usize) {
+    /// Counts one image (or several with the same `names`) once per name. Those that don't `count`
+    /// are only listed.
+    fn add<'a>(
+        &mut self,
+        names: impl Iterator<Item = &'a str>,
+        images: usize,
+        counts: impl Fn(&str) -> bool,
+    ) {
         let mut seen: HashSet<String> = HashSet::new();
         for name in names {
             for end in name.match_indices('/').map(|(i, _)| i).chain([name.len()]) {
                 let key = &name[..end];
                 let key = if self.exact_case { key.to_string() } else { key.to_lowercase() };
                 if seen.insert(key.clone()) {
-                    let images = if end < from { 0 } else { images };
+                    let images = if counts(&name[..end]) { images } else { 0 };
                     self.entries.entry(key).or_insert_with(|| (name[..end].to_string(), 0)).1 += images;
                 }
             }
         }
     }
 
+    /// One image. What is excluded still tells how many images that hides; they don't count for the
+    /// other entries.
+    fn add_unless<'a>(&mut self, names: impl Iterator<Item = &'a str>, not: &[String], is_excluded: bool) {
+        self.add(names, 1, |name| !is_excluded || not.iter().any(|n| is_same_or_below(name, n)));
+    }
+
+    /// One image that fits all other choices.
+    fn add_tags(&mut self, tags: &TagSet, selection: &Selection) {
+        if selection.all_tags && !has_chosen_tags(&selection.tags, true, tags) {
+            return;
+        }
+        let not = &selection.not.tags;
+        let untagged = tags.is_empty().then_some(UNTAGGED);
+        let names = tags.iter().map(String::as_str).chain(untagged);
+        self.add_unless(names, not, not.iter().any(|t| tags.is_under(t)));
+    }
+
     /// Also has the names in `chosen`: a choice that no longer fits anything stays visible, so that
     /// it can be taken back.
     fn into_choices(
         mut self,
-        chosen: &[String],
+        chosen: [&[String]; 2],
         newest_first: bool,
         facet: impl Fn(&str) -> Facet,
         selection: &Selection,
     ) -> Vec<FacetNode> {
-        for name in chosen {
-            self.add([name.as_str()].into_iter(), 0);
+        for name in chosen.into_iter().flatten() {
+            self.add([name.as_str()].into_iter(), 0, |_| true);
         }
-        self.into_nodes(newest_first, facet, |f| selection.contains(f))
+        self.into_nodes(newest_first, facet, |f| selection.contains(f) || selection.excludes(f))
     }
 
     /// Parents before their children, siblings in natural order.
@@ -1449,7 +1543,7 @@ impl Counts {
             .into_iter()
             .map(|(name, count)| FacetNode {
                 facet: facet(&name),
-                label: name.rsplit('/').next().unwrap_or_default().to_string(),
+                label: tag_leaf(&name).to_string(),
                 depth: name.matches('/').count().min(200) as u8,
                 has_children: false,
                 count,
@@ -1465,13 +1559,13 @@ impl Counts {
 }
 
 /// Tags of the given images as a tree, for a folder that isn't part of the library.
-pub fn tag_nodes<'a>(images: impl Iterator<Item = &'a TagSet>, chosen: &[String]) -> Vec<FacetNode> {
+pub fn tag_nodes<'a>(images: impl Iterator<Item = &'a TagSet>, selection: &Selection) -> Vec<FacetNode> {
     let mut tags = Counts::default();
-    for image in images.filter(|t| !t.is_empty()) {
-        tags.add(image.iter().map(String::as_str), 1);
+    for image in images {
+        tags.add_tags(image, selection);
     }
-    let kept = Selection { tags: chosen.to_vec(), ..Default::default() };
-    tags.into_choices(chosen, false, |t| Facet::Tag(t.to_string()), &kept)
+    let chosen = [selection.tags.as_slice(), &selection.not.tags];
+    tags.into_choices(chosen, false, |t| Facet::Tag(t.to_string()), selection)
 }
 
 /// Everything that fits the selection. The number next to an entry takes the choices of the other
@@ -1481,7 +1575,7 @@ fn build_view<'a>(
     library: &LibraryFolders,
     offline: &HashSet<PathBuf>,
     extra: &HashMap<PathBuf, HashSet<String>>,
-    query: &Query,
+    query: &'a Query,
 ) -> LibraryView {
     static NO_PHOTOS: Vec<Photo> = Vec::new();
     let Query { selection, order, .. } = query;
@@ -1492,13 +1586,14 @@ fn build_view<'a>(
     let (mut tags, mut dates) = (Counts::default(), Counts::default());
     let (mut cameras, mut lenses) = (HashMap::<&str, usize>::new(), HashMap::<&str, usize>::new());
     let mut ranges: BTreeMap<ShotRange, usize> = BTreeMap::new();
-    let in_date = |photo: &Photo| {
-        let is_in = |d: &String| {
+    let not = &selection.not;
+    let is_in = |photo: &Photo, dates: &[String]| {
+        dates.iter().any(|d| {
             let rest = photo.taken.strip_prefix(d.as_str());
             rest.is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_digit()))
-        };
-        selection.dates.is_empty() || selection.dates.iter().any(is_in)
+        })
     };
+    let mut unknown = 0;
     // Returns how many images fit all choices but the folder.
     let mut look_in = |dir: &'a Path, photos: &'a [Photo]| -> usize {
         let of_album = album.map(|a| a.in_folder(dir));
@@ -1507,17 +1602,28 @@ fn build_view<'a>(
         let mut in_others = 0;
         for photo in photos {
             let shot = &photo.shot;
+            // What isn't known might be what is excluded.
+            let is_unread = photo.meta.is_none();
+            let one_of = |names: &[String], name: &String| names.contains(name);
             let in_range = |setting: Setting| {
-                let mut chosen = selection.ranges.iter().filter(|r| r.setting == setting).peekable();
-                chosen.peek().is_none() || chosen.any(|r| r.contains(shot))
+                let of_setting = |ranges: &'a [ShotRange]| ranges.iter().filter(move |r| r.setting == setting);
+                let (mut chosen, mut excluded) = (of_setting(&selection.ranges).peekable(), of_setting(&not.ranges));
+                (chosen.peek().is_none() || chosen.any(|r| r.contains(shot)))
+                    && !excluded.any(|r| is_unread || r.contains(shot))
             };
             let photo_tags = photo.meta.as_ref().map(|m| &m.tags);
-            let is_tagged = |t: &String| photo_tags.is_some_and(|tags| tags.is_under(t));
+            let is_tag_excluded = photo_tags.map_or(!not.tags.is_empty(), |t| not.tags.iter().any(|n| t.is_under(n)));
+            let has_tags = photo_tags.map_or(selection.tags.is_empty(), |t| {
+                has_chosen_tags(&selection.tags, selection.all_tags, t)
+            });
+            let is_date_excluded = is_in(photo, &not.dates);
             let fits = [
-                selection.tags.is_empty() || selection.tags.iter().any(is_tagged),
-                in_date(photo),
-                selection.cameras.is_empty() || selection.cameras.contains(&shot.camera),
-                selection.lenses.is_empty() || selection.lenses.contains(&shot.lens),
+                has_tags && !is_tag_excluded,
+                (selection.dates.is_empty() || is_in(photo, &selection.dates)) && !is_date_excluded,
+                (selection.cameras.is_empty() || one_of(&selection.cameras, &shot.camera))
+                    && !(one_of(&not.cameras, &shot.camera) || is_unread && !not.cameras.is_empty()),
+                (selection.lenses.is_empty() || one_of(&selection.lenses, &shot.lens))
+                    && !(one_of(&not.lenses, &shot.lens) || is_unread && !not.lenses.is_empty()),
                 in_range(Setting::ALL[0]),
                 in_range(Setting::ALL[1]),
                 in_range(Setting::ALL[2]),
@@ -1540,11 +1646,13 @@ fn build_view<'a>(
             if !shown || left_out {
                 continue;
             }
-            if fits_others(0) && let Some(list) = photo_tags.filter(|t| !t.is_empty()) {
-                tags.add(list.iter().map(String::as_str), 1);
+            // The date is known: that of the file, at least.
+            unknown += usize::from(is_unread && misses > 0 && fits[1]);
+            if fits_others(0) && let Some(list) = photo_tags {
+                tags.add_tags(list, selection);
             }
             if fits_others(1) && let Some(day) = photo.taken.get(..10) {
-                dates.add([day].into_iter(), 1);
+                dates.add_unless([day].into_iter(), &not.dates, is_date_excluded);
             }
             if fits_others(2) && !shot.camera.is_empty() {
                 *cameras.entry(&shot.camera).or_default() += 1;
@@ -1590,7 +1698,7 @@ fn build_view<'a>(
             };
             // A folder that is left out still tells what is in it, but those above don't count it.
             let from = left_out.map_or(0, |w| name_of(w).len());
-            folders.add_from(from, [name_of(dir).as_str()].into_iter(), in_others);
+            folders.add([name_of(dir).as_str()].into_iter(), in_others, |name| name.len() >= from);
         }
         let to_path = |name: &str| Facet::Folder(root.join(name.trim_start_matches('/')));
         let keep = |facet: &Facet| {
@@ -1613,6 +1721,7 @@ fn build_view<'a>(
     for (dir, photos) in extra.keys().filter_map(|dir| index.folders.get_key_value(dir)) {
         look_in(dir, photos);
     }
+    view.unknown = unknown;
     if let Some(album) = album {
         let all = album.folders().flat_map(|(_, images)| images.values());
         view.missing = all.filter(|image| !found.contains(image.as_path())).cloned().collect();
@@ -1620,11 +1729,11 @@ fn build_view<'a>(
     }
     let whole_library = index.folders.iter().filter(|(dir, _)| library.contains(dir) || extra.contains_key(*dir));
     let all_tags = whole_library.flat_map(|(_, photos)| photos).filter_map(|p| p.meta.as_ref());
-    view.all_tags = tag_nodes(all_tags.map(|m| &m.tags), &[]);
+    view.all_tags = tag_nodes(all_tags.map(|m| &m.tags).filter(|t| !t.is_empty()), &Selection::default());
     let tag = |t: &str| Facet::Tag(t.to_string());
-    view.nodes.extend(tags.into_choices(&selection.tags, false, tag, selection));
+    view.nodes.extend(tags.into_choices([&selection.tags, &not.tags], false, tag, selection));
     let date = |d: &str| Facet::Date(d.to_string());
-    let mut days = dates.into_choices(&selection.dates, true, date, selection);
+    let mut days = dates.into_choices([&selection.dates, &not.dates], true, date, selection);
     for node in &mut days {
         if let Facet::Date(date) = &node.facet {
             node.label = date_label(date);
@@ -1641,11 +1750,11 @@ fn build_view<'a>(
     };
     // As with tags and dates, what is chosen stays visible.
     let names = [
-        (cameras, &selection.cameras, Facet::Camera as fn(String) -> Facet),
-        (lenses, &selection.lenses, Facet::Lens),
+        (cameras, [&selection.cameras, &not.cameras], Facet::Camera as fn(String) -> Facet),
+        (lenses, [&selection.lenses, &not.lenses], Facet::Lens),
     ];
     for (mut counts, chosen, facet) in names {
-        for name in chosen {
+        for name in chosen.into_iter().flatten() {
             counts.entry(name).or_default();
         }
         let mut names: Vec<(&str, usize)> = counts.into_iter().collect();
@@ -1653,7 +1762,7 @@ fn build_view<'a>(
         let nodes = names.into_iter().map(|(n, count)| node(facet(n.to_string()), n.to_string(), count));
         view.nodes.extend(nodes);
     }
-    for range in &selection.ranges {
+    for range in selection.ranges.iter().chain(&not.ranges) {
         ranges.entry(*range).or_default();
     }
     view.nodes.extend(ranges.into_iter().map(|(r, count)| node(Facet::Range(r), r.label(), count)));
@@ -2358,5 +2467,99 @@ mod tests {
     fn overlapping_folders_are_counted_once() {
         let roots = ["/p/a/b", "/p/a", "/p/ab"].map(PathBuf::from);
         assert_eq!(top_level(&roots), ["/p/a", "/p/ab"].map(PathBuf::from));
+    }
+
+    #[test]
+    fn exclusions_always_win_and_the_unknown_stays_hidden() {
+        let photo = |name: &str, taken: &str, lens: &str, tags: Option<&[&str]>| Photo {
+            name: name.into(),
+            stamps: [Stamp(1, 0, 0), Stamp::default(), Stamp::default()],
+            taken: format!("{taken} 10:00:00"),
+            shot: Shot { lens: lens.into(), ..Default::default() },
+            meta: tags.map(|tags| ImageRatingMeta {
+                tags: TagSet::new(tags.iter().map(|t| t.to_string())),
+                ..Default::default()
+            }),
+            look: None,
+        };
+        let root = PathBuf::from("root");
+        let folders = LibraryFolders { shown: vec![root.clone()], ..Default::default() };
+        let photos = vec![
+            photo("a", "2025/07/01", "50 mm", Some(&["Berlin", "Family/Anna"])),
+            photo("b", "2025/08/01", "35 mm", Some(&["Berlin"])),
+            photo("c", "2024/08/01", "", Some(&["Family"])),
+            photo("d", "2025/08/02", "50 mm", Some(&[])),
+            photo("e", "2025/08/03", "", None),
+        ];
+        let index = Index { version: INDEX_VERSION, folders: BTreeMap::from([(root, photos)]), ..Default::default() };
+        let view = |selection: &Selection| {
+            let order = SortOrder { key: SortKey::Name, descending: false };
+            let query = Query { id: 0, selection: selection.clone(), album: None, order, bursts: false };
+            build_view(&index, &folders, &HashSet::new(), &HashMap::new(), &query)
+        };
+        let facet = |name: &str| match name.trim_start_matches('-') {
+            date if date.starts_with("20") => Facet::Date(date.into()),
+            lens if lens.ends_with("mm") => Facet::Lens(lens.into()),
+            "Untagged" => Facet::Tag(UNTAGGED.into()),
+            tag => Facet::Tag(tag.into()),
+        };
+        // Clicked one after the other; `-` excludes, `&` asks for all tags.
+        let choose = |clicks: &[&str]| {
+            let mut selection = Selection::default();
+            for click in clicks {
+                match *click {
+                    "&" => selection.all_tags = true,
+                    name if name.starts_with('-') => selection.exclude(&facet(name)),
+                    name => selection.toggle(&facet(name)),
+                }
+            }
+            selection
+        };
+        let cases: [(&[&str], &str); 20] = [
+            (&["Berlin", "-Family"], "b"),
+            (&["-Family", "Berlin"], "b"),
+            (&["-Family"], "bd"),
+            (&["Untagged"], "d"),
+            (&["-Untagged"], "abc"),
+            (&["Berlin", "Untagged"], "abd"),
+            (&["Berlin", "Family"], "abc"),
+            (&["Berlin", "Family", "&"], "a"),
+            (&["-2024"], "abde"),
+            (&["2025", "-2025/08"], "a"),
+            (&["-2025/08", "2025"], "a"),
+            // What is excluded as a whole can't be included in part, so the last click counts.
+            (&["-2025", "2025/08"], "bde"),
+            (&["2025/08", "-2025"], "c"),
+            (&["Family/Anna", "-Family"], "bd"),
+            // No lens isn't this lens, but a file that can't be read may have been taken with it.
+            (&["-50 mm"], "bc"),
+            (&["-50 mm", "-Family"], "b"),
+            // Any click takes an exclusion back.
+            (&["-Family", "Family"], "abcde"),
+            (&["-Family", "-Family"], "abcde"),
+            (&["Family", "-family"], "bd"),
+            (&["Berlin", "Family", "&", "Family", "Untagged"], "abd"),
+        ];
+        for (clicks, shown) in cases {
+            assert_eq!(Lib::names(&view(&choose(clicks))).concat(), shown, "{clicks:?}");
+        }
+        assert!(choose(&["-2024"]).needs_metadata(), "files are checked before they are deleted");
+
+        let count = |view: &LibraryView, name: &str| {
+            view.nodes.iter().find(|n| n.facet == facet(name)).map(|n| n.count)
+        };
+        let of = |clicks: &[&str], names: &[&str]| {
+            let view = view(&choose(clicks));
+            names.iter().map(|n| count(&view, n)).collect::<Vec<_>>()
+        };
+        assert_eq!(of(&[], &["Untagged", "Berlin", "Family", "2025"]), [Some(1), Some(2), Some(2), Some(4)]);
+        // It keeps its own number, the others are without it.
+        assert_eq!(of(&["-Family"], &["Family", "Berlin", "Untagged"]), [Some(2), Some(1), Some(1)]);
+        assert_eq!(of(&["-2025/08"], &["2025", "2025/08", "2025/08/02"]), [Some(1), Some(3), Some(1)]);
+        assert_eq!(of(&["Berlin", "Family", "&"], &["Berlin", "Family/Anna", "Untagged"]), [Some(1), Some(1), None]);
+        assert_eq!((view(&choose(&["-Family"])).unknown, view(&choose(&["-2024"])).unknown), (1, 0));
+        let nodes = view(&choose(&["Berlin"])).nodes;
+        assert_eq!(nodes.iter().find(|n| matches!(n.facet, Facet::Tag(_))).unwrap().label, "Untagged");
+        assert!(view(&choose(&[])).all_tags.iter().all(|n| n.label != "Untagged"));
     }
 }

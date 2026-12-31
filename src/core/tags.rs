@@ -159,8 +159,12 @@ impl TagSet {
         self.iter().any(|t| t.to_lowercase() == key)
     }
 
-    /// Whether an image with these tags belongs below `tag`: `Places` covers `Places/Europe`.
+    /// Whether an image with these tags belongs below `tag`: `Places` covers `Places/Europe`, and
+    /// `UNTAGGED` images without any.
     pub fn is_under(&self, tag: &str) -> bool {
+        if tag == UNTAGGED {
+            return self.is_empty();
+        }
         let key = tag.to_lowercase();
         self.iter().any(|t| {
             let t = t.to_lowercase();
@@ -223,8 +227,14 @@ pub fn parse_tag_input(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// Chosen like a tag, but stands for images without any. No tag can have this name.
+pub const UNTAGGED: &str = "";
+
 /// Last part of a tag path.
 pub fn tag_leaf(tag: &str) -> &str {
+    if tag == UNTAGGED {
+        return "Untagged";
+    }
     tag.rsplit('/').next().unwrap_or(tag)
 }
 

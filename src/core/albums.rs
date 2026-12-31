@@ -2,10 +2,12 @@
 //! photos, so they are stored with the settings. An album only lists files; nothing here ever
 //! touches a photo.
 
+use crate::core::catalog::Excluded;
 use crate::core::config::{lock_file, replace_file, AppConfig};
 use crate::core::folder::{natural_cmp_fallback, FilterOption};
 use crate::core::library_folders::FolderMoves;
 use crate::core::shot::ShotRange;
+use crate::core::tags::UNTAGGED;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -14,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// Raise when an older imgview could no longer keep everything in the file.
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 const MAX_NAME: usize = 80;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,6 +40,32 @@ pub struct SearchFor {
     pub ranges: Vec<ShotRange>,
     pub options: Vec<FilterOption>,
     pub text: String,
+    /// All of the tags have to apply instead of one.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub all_tags: bool,
+    #[serde(skip_serializing_if = "Excluded::is_empty")]
+    pub not: Excluded,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub not_options: Vec<FilterOption>,
+}
+
+impl SearchFor {
+    /// Older versions of imgview would show something else, so they must not touch the file.
+    fn version(&self) -> u32 {
+        let is_untagged = self.tags.iter().any(|t| t == UNTAGGED);
+        if self.all_tags || is_untagged || !self.not.is_empty() || !self.not_options.is_empty() {
+            VERSION
+        } else if !self.without.is_empty() {
+            2
+        } else {
+            1
+        }
+    }
+
+    /// Included and excluded.
+    pub fn tag_lists(&self) -> [&Vec<String>; 2] {
+        [&self.tags, &self.not.tags]
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,8 +74,15 @@ pub struct SavedSearch {
     pub what: SearchFor,
 }
 
-/// Name of a saved search, its tags before, and now.
-pub type SearchTags = (String, Vec<String>, Vec<String>);
+/// How the tags of a saved search were changed.
+#[derive(Debug, Clone)]
+pub struct SearchTags {
+    pub name: String,
+    /// Of `SearchFor::tag_lists`.
+    pub list: usize,
+    pub before: Vec<String>,
+    pub after: Vec<String>,
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Stored {
@@ -203,9 +238,7 @@ impl AlbumStore {
         stored.albums.sort_by(|a, b| natural_cmp_fallback(&a.name, &b.name));
         stored.searches.sort_by(|a, b| natural_cmp_fallback(&a.name, &b.name));
         if stored != before {
-            // Older versions would lose the folders that are left out, but can keep all the rest.
-            let is_new = stored.searches.iter().any(|s| !s.what.without.is_empty());
-            stored.version = if is_new { VERSION } else { 1 };
+            stored.version = stored.searches.iter().map(|s| s.what.version()).max().unwrap_or(1);
             serde_json::to_vec_pretty(&stored)
                 .map_err(std::io::Error::from)
                 .and_then(|json| replace_file(file, &json))
@@ -364,18 +397,22 @@ impl AlbumStore {
         self.change(|stored| Ok(follow(stored)))
     }
 
-    /// Gives saved searches the tags that `new_tags` returns for them. Returns what has changed: the
-    /// name of the search, its tags before, and now.
+    /// Gives saved searches the tags that `new_tags` returns for a search and one of its
+    /// `tag_lists`. Returns what has changed.
     pub fn change_search_tags(
         &mut self,
-        new_tags: impl Fn(&SavedSearch) -> Option<Vec<String>>,
+        new_tags: impl Fn(&SavedSearch, usize) -> Option<Vec<String>>,
     ) -> Result<Vec<SearchTags>, String> {
         let change = |stored: &mut Stored| {
             let mut changed = Vec::new();
             for search in &mut stored.searches {
-                if let Some(tags) = new_tags(search).filter(|tags| *tags != search.what.tags) {
-                    let before = std::mem::replace(&mut search.what.tags, tags.clone());
-                    changed.push((search.name.clone(), before, tags));
+                let new = [new_tags(search, 0), new_tags(search, 1)];
+                let lists = [&mut search.what.tags, &mut search.what.not.tags];
+                for (list, (tags, new)) in lists.into_iter().zip(new).enumerate() {
+                    if let Some(after) = new.filter(|new| new != tags) {
+                        let before = std::mem::replace(tags, after.clone());
+                        changed.push(SearchTags { name: search.name.clone(), list, before, after });
+                    }
                 }
             }
             changed
@@ -509,6 +546,12 @@ mod tests {
         assert_eq!(version(), 1, "older versions can still use it");
         let what = SearchFor { without: vec![at("/p/old")], ..Default::default() };
         store.save_search("Rest", what).unwrap();
+        assert_eq!(version(), 2);
+        let not = Excluded { tags: vec!["Family".into()], ..Default::default() };
+        let what = SearchFor { not, not_options: vec![FilterOption::Rejected], ..Default::default() };
+        store.save_search("Not family", what.clone()).unwrap();
+        assert_eq!((version(), &folder.window().search("Not family").unwrap().what), (3, &what));
+        store.delete(&Entry::Search("Not family".into())).unwrap();
         assert_eq!(version(), 2);
         let moves = |from, to| FolderMoves::new(&[(at(from), at(to))]);
         assert_eq!(store.follow_folders(&moves("/p/elsewhere", "/p/new")), Ok(false));

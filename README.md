@@ -62,7 +62,11 @@ If you rename or move a folder inside the library with another program, imgview 
 
 ### Finding photos
 
-The sidebar says *where* the photos are, everything else is chosen above them. *Browse* in the toolbar lists all tags, dates, and camera data (model, lens, ISO, aperture, shutter speed, and focal length) with the number of photos. Choose as many as you like: several tags add up, and a date or lens narrows them down further. The focal length is the one written on the lens, not the 35 mm equivalent. In a folder overview, *Browse* only has the tags of that folder. The bar above the photos always shows the folder and what they are narrowed down to, including the stars, flags, labels, and file types from the filter menu. Click an entry there to take it back, or *Clear all*.
+The sidebar says *where* the photos are, everything else is chosen above them. *Browse* in the toolbar lists all tags, color labels, dates, and camera data (model, lens, ISO, aperture, shutter speed, and focal length) with the number of photos. Choose as many as you like: several tags add up, and a date or lens narrows them down further. The focal length is the one written on the lens, not the 35 mm equivalent. If a folder or album is chosen, *Browse* only lists what is in it and says so in its title. In a folder overview, it only has the tags and labels of that folder. The bar above the photos always shows the folder and what they are narrowed down to, including the stars, flags, labels, and file types from the filter menu. Click an entry there to take it back, or *Clear all*.
+
+To see everything *but* something, point at it in *Browse* and click *not*, or hold `Alt` and click it. The same works for stars, flags, labels, and file types in the filter menu, and for the folders of the sidebar. What is excluded is crossed out, the bar above the photos says *Not …* in red, and another click takes it back. An exclusion always wins: *Berlin* and *not Family* leaves out a photo with both tags, and *2025* and *not August* shows the rest of that year. Files that can't be read are left out as well, because nobody knows whether they fit; *Browse* says how many. *Settings → Shortcuts* has other clicks instead of `Alt`+click, such as the middle mouse button, in case your desktop uses that one itself.
+
+*Untagged* at the top of the tags shows photos without any. With two or more tags chosen, *Any of these* next to the heading switches to *All of these*. In the search field, a `-` before a word or `#tag` leaves out what matches.
 
 *Edit* next to the tags in *Browse* is for tidying them up: mark one to rename or delete it, or several to merge them into one. Tags below a marked one are included. This changes the photos themselves, in the library all photos that have the tag and not only the ones shown, so imgview first says how many files it will change and which ones it can't. You can keep working while it writes. Saved searches follow a new name. *Undo* in the message or `Ctrl+Z` takes it all back, until you close imgview.
 
@@ -171,6 +175,7 @@ All shortcuts can be changed in Settings (`Ctrl+,`). Right-click for a menu; *Se
 | Toggle folder overview / library | `Shift+G` / `Ctrl+L` |
 | One step back | `Esc` |
 | Browse tags, dates, and cameras | `Ctrl+B` |
+| Exclude a tag, date, filter, or folder | `Alt`+click |
 | Compare side by side (the selection, or this and the next image) | `C` |
 | In the comparison: other image / next frame / close | `Left`, `Right` / `Tab` or click / `Esc` |
 | Combine RAW+JPEG pairs | `Ctrl+J` |

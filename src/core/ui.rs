@@ -1185,6 +1185,8 @@ pub struct FilterMenuState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FilterMenuHit {
     Toggle(FilterOption),
+    /// The button at the end of a row.
+    Exclude(FilterOption),
     ClearAll,
 }
 
@@ -1363,7 +1365,17 @@ pub fn hit_test_filter_menu(layout: &FilterMenuLayout, x_dip: f32, y_dip: f32) -
         .hits
         .iter()
         .find(|hb| hb.rect.contains(x_dip, y_dip))
-        .map(|hb| hb.hit)
+        .map(|hb| match hb.hit {
+            FilterMenuHit::Toggle(option) if !hb.is_pill && not_button(hb.rect).contains(x_dip, y_dip) => {
+                FilterMenuHit::Exclude(option)
+            }
+            hit => hit,
+        })
+}
+
+/// Excludes the entry of a list that the mouse points at.
+pub fn not_button(row: DipRect) -> DipRect {
+    DipRect::new(row.right - 34.0, row.top + 3.0, 32.0, row.height() - 6.0)
 }
 
 /// Sort dropdown state, anchored below the Sort toolbar button.

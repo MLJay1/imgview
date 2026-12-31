@@ -3,7 +3,7 @@
 
 use crate::core::app::AppCore;
 use crate::core::config::{
-    toggle_in, AccentColor, Action, AppConfig, CanvasBackground, DoubleClickAction, EscapeKey,
+    toggle_in, AccentColor, Action, AppConfig, CanvasBackground, DoubleClickAction, EscapeKey, ExcludeClick,
     DateHeadings, FileManagerPreference, GridViews, RemoveButton, ShowVideos, StartView, TitlebarField, ToolbarItem, TrackpadZoomModifier,
     WheelBehavior,
 };
@@ -171,6 +171,7 @@ pub enum SettingsHit {
     SetRemoveButton(RemoveButton),
     SetLongNames(LongNames),
     SetEscapeKey(EscapeKey),
+    SetExcludeClick(ExcludeClick),
     SetTheme(InterfaceTheme),
     SetBackground(CanvasBackground),
     SetAccent(AccentColor),
@@ -951,6 +952,12 @@ impl Page<'_> {
                 self.note("Click a shortcut, then press the new keys. Esc cancels.");
                 self.y += 4.0;
                 self.buttons(vec![("Reset All Shortcuts", false, Hit::ResetKeybinds)]);
+                let clicks = [ExcludeClick::Alt, ExcludeClick::Ctrl, ExcludeClick::Shift, ExcludeClick::Middle];
+                self.choice(
+                    "Exclude with",
+                    clicks.map(|v| (v.label(), c.exclude_click == v, Hit::SetExcludeClick(v))).to_vec(),
+                );
+                self.note("Shows everything but what you click: in Browse, the filter menu, and the folders of the library.");
                 for group in Action::GROUPS {
                     self.heading(group);
                     for (&action, chord) in c.keybinds.iter().filter(|(a, _)| a.group() == group) {
@@ -1169,6 +1176,7 @@ impl AppCore {
             SettingsHit::SetRemoveButton(when) => config.library_remove_button = when,
             SettingsHit::SetLongNames(how) => config.long_names = how,
             SettingsHit::SetEscapeKey(escape) => config.escape_key = escape,
+            SettingsHit::SetExcludeClick(click) => config.exclude_click = click,
             SettingsHit::SetDateHeadings(headings) => {
                 config.date_headings = headings;
                 self.folder_index.follow_config(&self.config);

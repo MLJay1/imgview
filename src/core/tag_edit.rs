@@ -3,7 +3,7 @@
 
 use crate::core::albums::SearchTags;
 use crate::core::app::{AppCore, MetaEventEffects};
-use crate::core::catalog::TaggedPhotos;
+use crate::core::catalog::{Selection, TaggedPhotos};
 use crate::core::library::next_id;
 use crate::core::library_folders::FolderMoves;
 use crate::core::metadata::{supports_embedded_metadata, MetaEdit, MetadataWorker, WriteOutcome};
@@ -138,8 +138,8 @@ struct TagUndo {
     /// `AppCore::last_edit_id` at that time.
     edit_id: u64,
     recent: Swap,
-    /// Chosen in the library and in the folder.
-    chosen: [Swap; 2],
+    /// Of `chosen_tag_lists`.
+    chosen: [Swap; 4],
     searches: Vec<SearchTags>,
 }
 
@@ -151,7 +151,7 @@ enum Planned {
 
 #[derive(Debug)]
 enum Job {
-    Change { change: TagChange, left_out: usize, back: Vec<(PathBuf, MetaEdit)>, chosen: [Vec<String>; 2] },
+    Change { change: TagChange, left_out: usize, back: Vec<(PathBuf, MetaEdit)>, chosen: [Vec<String>; 4] },
     Undo(TagUndo),
 }
 
@@ -454,7 +454,7 @@ impl AppCore {
                     }
                     // A search without the deleted tag would show more than it was saved for.
                     let searches = if change.to.is_some() {
-                        self.albums.change_search_tags(|s| change.list(&s.what.tags, keep_old))
+                        self.albums.change_search_tags(|s, i| change.list(s.what.tag_lists()[i], keep_old))
                     } else {
                         Ok(Vec::new())
                     };
@@ -462,16 +462,14 @@ impl AppCore {
                         warning = Some(error);
                         Vec::new()
                     });
-                    let [library, folder] = self.chosen_tag_lists();
-                    let [library_before, folder_before] = before;
+                    let [a, b, c, d] = self.chosen_tag_lists();
+                    let [a0, b0, c0, d0] = before;
+                    let chosen = [(a0, a), (b0, b), (c0, c), (d0, d)];
                     self.tag_edits.undo = Some(TagUndo {
                         files: back,
                         edit_id: self.last_edit_id,
                         recent: Swap { before: recent, after: self.config.recent_tags.clone() },
-                        chosen: [
-                            Swap { before: library_before, after: library },
-                            Swap { before: folder_before, after: folder },
-                        ],
+                        chosen: chosen.map(|(before, after)| Swap { before, after }),
                         searches,
                     });
                     // The button of the message is about this now.
@@ -487,11 +485,10 @@ impl AppCore {
                     let mut tags = tags.to_vec();
                     undo.chosen[list].undo(&mut tags).then_some(tags)
                 });
-                let restored = self.albums.change_search_tags(|search| {
-                    let ours = undo.searches.iter().find(|(name, _, after)| {
-                        *name == search.name && *after == search.what.tags
-                    });
-                    ours.map(|(_, before, _)| before.clone())
+                let restored = self.albums.change_search_tags(|search, i| {
+                    let mut ours = undo.searches.iter().filter(|c| c.name == search.name && c.list == i);
+                    let ours = ours.find(|c| c.after == *search.what.tag_lists()[i]);
+                    ours.map(|c| c.before.clone())
                 });
                 warning = restored.err();
                 format!("Undone in {}", files(changed))
@@ -517,22 +514,28 @@ impl AppCore {
         fx.redraw = true;
     }
 
-    /// The tags chosen in the library and in the folder.
-    fn chosen_tag_lists(&self) -> [Vec<String>; 2] {
-        let library = self.library.as_ref().map(|l| l.selection.tags.clone());
-        [library.unwrap_or_default(), self.folder_index.filter.tags.clone()]
+    /// The tags included and excluded in the library, then those in the folder.
+    fn chosen_tag_lists(&self) -> [Vec<String>; 4] {
+        let Selection { tags, not, .. } = self.library.as_ref().map(|l| l.selection.clone()).unwrap_or_default();
+        let filter = &self.folder_index.filter;
+        [tags, not.tags, filter.tags.clone(), filter.not_tags.clone()]
     }
 
     fn change_chosen_tags(&mut self, new: impl Fn(usize, &[String]) -> Option<Vec<String>>) {
-        if let Some(library) = &mut self.library
-            && let Some(tags) = new(0, &library.selection.tags)
-        {
-            library.selection.tags = tags;
-            library.query(&self.config, &self.albums);
+        let change = |i: usize, tags: &mut Vec<String>| {
+            let new = new(i, tags);
+            new.map(|new| *tags = new).is_some()
+        };
+        if let Some(library) = &mut self.library {
+            let Selection { tags, not, .. } = &mut library.selection;
+            let changed = [change(0, tags), change(1, &mut not.tags)];
+            if changed.contains(&true) {
+                library.query(&self.config, &self.albums);
+            }
         }
-        if let Some(tags) = new(1, &self.folder_index.filter.tags) {
-            self.folder_index.filter.tags = tags;
-        }
+        let filter = &mut self.folder_index.filter;
+        change(2, &mut filter.tags);
+        change(3, &mut filter.not_tags);
     }
 }
 
@@ -540,7 +543,6 @@ impl AppCore {
 mod tests {
     use super::*;
     use crate::core::albums::SearchFor;
-    use crate::core::catalog::Selection;
     use crate::core::config::AppConfig;
     use crate::core::library::LibraryMessage;
     use crate::core::metadata::{read_image_metadata, write_image_metadata, ImageRatingMeta, MetadataEvent, RecentSelfWrite};
@@ -776,6 +778,34 @@ mod tests {
         assert!(!w.worker.has_pending_writes());
         w.settle();
         assert!(w.says("Places 1 Rome 1"), "{:?}", w.texts());
+        // Excluding, and all of the tags instead of any.
+        let shown = |w: &Window| w.core.folder_index.items.len();
+        let exclude = |w: &mut Window, text: &str| {
+            let hit = w.texts().into_iter().find(|(t, ..)| t == text).unwrap();
+            assert!(w.core.exclude_at(W, H, hit.1, hit.2));
+            w.settle();
+        };
+        exclude(&mut w, "Owl");
+        assert!(shown(&w) == 0 && w.core.chosen().not.tags == ["Owl"]);
+        assert!(!w.core.exclude_at(W, H, 5.0, H - 5.0), "an ordinary click");
+        w.click("Owl");
+        w.settle();
+        assert!(shown(&w) == 1 && w.core.chosen() == Selection { folder: Some(w.dir.join("one")), ..Default::default() });
+        w.click("Owl");
+        w.click("Rome");
+        w.settle();
+        w.click("Any of these");
+        w.settle();
+        assert!(shown(&w) == 1 && w.core.chosen().all_tags && w.says("All of these"));
+        w.click("Rome");
+        w.settle();
+        assert!(shown(&w) == 1 && !w.core.chosen().all_tags && !w.says("of these"));
+        w.click("Clear");
+        exclude(&mut w, "Red");
+        assert_eq!(w.core.folder_index.filter.not, [crate::core::folder::FilterOption::Label(1)]);
+        w.click("Clear");
+        assert!(!w.core.is_list_narrowed());
+        w.settle();
         w.click("Edit");
         // These concern the whole library.
         assert!(w.says("Alps") && w.says("Rome") && !w.says("Red"), "{:?}", w.texts());
@@ -787,9 +817,13 @@ mod tests {
         let mut w = Window::new("library", &files, true);
         let what = SearchFor { tags: vec!["Places/Alps".into()], ..Default::default() };
         w.core.albums.save_search("Mountains", what).unwrap();
+        let mut what = SearchFor::default();
+        what.not.tags = vec!["Places".into()];
+        w.core.albums.save_search("At home", what).unwrap();
         // Only one photo is shown.
         let library = w.core.library.as_mut().unwrap();
         library.selection.tags = vec!["Places/Alps".into()];
+        library.selection.not.tags = vec!["Owl".into(), "Places/Sea".into()];
         library.query(&w.core.config, &w.core.albums);
         w.settle();
         assert_eq!(w.core.folder_index.items.len(), 1);
@@ -804,6 +838,8 @@ mod tests {
         assert_eq!((w.tags("a.jpg"), w.tags("b.jpg")), (vec!["Travel/Alps".to_string()], vec!["Owl".to_string(), "Travel".to_string()]));
         assert_eq!(w.core.albums.search("Mountains").unwrap().what.tags, ["Travel/Alps"]);
         assert_eq!(w.core.chosen().tags, ["Travel/Alps"]);
+        assert_eq!(w.core.chosen().not.tags, ["Owl", "Travel/Sea"]);
+        assert_eq!(w.core.albums.search("At home").unwrap().what.not.tags, ["Travel"]);
         assert_eq!(w.core.folder_index.items.len(), 1, "the photo is still shown");
         for path in &*w.core.folder_index.all_items {
             assert!(w.core.rating_cache.get(path).is_none_or(|m| m.tags.is_under("Travel")));
@@ -813,6 +849,8 @@ mod tests {
         assert_eq!((w.tags("a.jpg"), w.tags("b.jpg")), (vec!["Places/Alps".to_string()], vec!["Owl".to_string(), "Places".to_string()]));
         assert_eq!(w.core.albums.search("Mountains").unwrap().what.tags, ["Places/Alps"]);
         assert_eq!(w.core.chosen().tags, ["Places/Alps"]);
+        assert_eq!(w.core.chosen().not.tags, ["Owl", "Places/Sea"]);
+        assert_eq!(w.core.albums.search("At home").unwrap().what.not.tags, ["Places"]);
         // An answer that comes after the user has given up opens nothing.
         w.core.edit_tags(vec!["Owl".into()]);
         w.click("Delete…");

@@ -1,4 +1,4 @@
-use crate::core::catalog::{short_hash, toggle_nested};
+use crate::core::catalog::{choose_nested, has_chosen_tags, short_hash};
 use crate::core::config::{AppConfig, DateHeadings, SortKey, SortOrder};
 use crate::core::dates::{self, Days, Section};
 use crate::core::decode::{is_jpeg_extension, is_raw_extension};
@@ -40,6 +40,9 @@ pub enum FilterOption {
 }
 
 impl FilterOption {
+    /// One option of each group has to apply, if any of it is checked.
+    const GROUPS: [std::ops::Range<usize>; 4] = [0..3, 3..9, 9..15, 15..21];
+
     /// Everything but the tags, which are picked by name.
     pub const ALL: [Self; 21] = [
         Self::Accepted,
@@ -90,11 +93,44 @@ impl FilterOption {
             Self::Videos => "Videos",
         }
     }
+
+    fn is_file_type(self) -> bool {
+        FilterOption::ALL[Self::GROUPS[3].clone()].contains(&self)
+    }
+
+    fn applies(self, path: &Path, meta: &ImageRatingMeta) -> bool {
+        let is_one_of = |types: &[&str]| {
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or_default();
+            types.iter().any(|t| t.eq_ignore_ascii_case(ext))
+        };
+        match self {
+            Self::Accepted => meta.pick_label == PICK_ACCEPTED,
+            Self::Rejected => meta.pick_label == PICK_REJECTED,
+            Self::Unassigned => meta.format_flag().is_none(),
+            Self::Unrated => meta.rating == 0,
+            Self::Star1 => meta.rating == 1,
+            Self::Star2 => meta.rating == 2,
+            Self::Star3 => meta.rating == 3,
+            Self::Star4 => meta.rating == 4,
+            Self::Star5 => meta.rating == 5,
+            Self::Label(0) => meta.color.is_none(),
+            Self::Label(n) => ColorLabel::ASSIGNABLE.get(usize::from(n) - 1) == Some(&meta.color),
+            Self::RawFiles => is_raw_extension(path),
+            Self::JpegFiles => is_jpeg_extension(path),
+            Self::PngFiles => is_one_of(&["png", "apng"]),
+            Self::ModernFiles => is_one_of(&["webp", "jxl", "avif", "heic", "heif", "hif"]),
+            Self::Videos => is_video(path),
+            Self::OtherFiles => {
+                let named = [Self::RawFiles, Self::JpegFiles, Self::PngFiles, Self::ModernFiles, Self::Videos];
+                !named.iter().any(|o| o.applies(path, meta))
+            }
+        }
+    }
 }
 
 /// Composable multi-select gallery filter.
 /// Options within a group (Flag, Rating, Label, Tags, Format) combine with OR; active groups
-/// combine with AND.
+/// combine with AND. Nothing that is excluded is shown.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct GalleryFilter {
     pub accepted: bool,
@@ -105,6 +141,10 @@ pub struct GalleryFilter {
     pub labels: [bool; 6],
     /// Includes images carrying a tag below one of these.
     pub tags: Vec<String>,
+    /// Images need all of the tags. Only with two or more of them.
+    pub all_tags: bool,
+    pub not: Vec<FilterOption>,
+    pub not_tags: Vec<String>,
     pub raw_files: bool,
     pub jpeg_files: bool,
     pub png_files: bool,
@@ -136,7 +176,7 @@ impl GalleryFilter {
     }
 
     pub fn is_active(&self) -> bool {
-        self.needs_metadata() || self.has_format_filter()
+        self.needs_metadata() || self.has_format_filter() || !self.not.is_empty()
     }
 
     pub fn needs_metadata(&self) -> bool {
@@ -144,6 +184,13 @@ impl GalleryFilter {
             || self.has_rating_filter()
             || self.has_label_filter()
             || !self.tags.is_empty()
+            || !self.not_tags.is_empty()
+            || self.not.iter().any(|o| !o.is_file_type())
+    }
+
+    /// Whether anything is included or excluded in the filter menu.
+    pub fn has_options(&self) -> bool {
+        !self.not.is_empty() || self.options().next().is_some()
     }
 
     /// What is checked in the filter menu.
@@ -151,8 +198,15 @@ impl GalleryFilter {
         FilterOption::ALL.into_iter().filter(|&o| self.is_checked(o))
     }
 
+    /// Includes a tag, or takes back that it is included or excluded.
     pub fn toggle_tag(&mut self, tag: &str) {
-        toggle_nested(&mut self.tags, tag);
+        self.choose_tag(tag, false);
+    }
+
+    /// Includes or excludes a tag, or takes that back.
+    pub fn choose_tag(&mut self, tag: &str, exclude: bool) {
+        choose_nested(&mut self.tags, &mut self.not_tags, tag, exclude);
+        self.all_tags &= self.tags.len() > 1;
     }
 
     pub fn clear(&mut self) {
@@ -161,7 +215,22 @@ impl GalleryFilter {
 
     /// Unchecks everything in the filter menu. Tags are chosen elsewhere and stay.
     pub fn clear_options(&mut self) {
-        *self = Self { tags: std::mem::take(&mut self.tags), ..Self::default() };
+        let Self { tags, all_tags, not_tags, .. } = std::mem::take(self);
+        *self = Self { tags, all_tags, not_tags, ..Self::default() };
+    }
+
+    /// What is chosen under *Browse*.
+    pub fn clear_tags_and_labels(&mut self) {
+        self.tags.clear();
+        self.not_tags.clear();
+        self.all_tags = false;
+        self.labels = Default::default();
+        self.not.retain(|o| !matches!(o, FilterOption::Label(_)));
+    }
+
+    pub fn has_tags_or_labels(&self) -> bool {
+        let is_label_excluded = self.not.iter().any(|o| matches!(o, FilterOption::Label(_)));
+        !self.tags.is_empty() || !self.not_tags.is_empty() || self.has_label_filter() || is_label_excluded
     }
 
     pub fn is_checked(&self, opt: FilterOption) -> bool {
@@ -185,99 +254,69 @@ impl GalleryFilter {
         }
     }
 
-    pub fn toggle(&mut self, opt: FilterOption) {
+    fn slot(&mut self, opt: FilterOption) -> &mut bool {
         match opt {
-            FilterOption::Accepted => self.accepted = !self.accepted,
-            FilterOption::Rejected => self.rejected = !self.rejected,
-            FilterOption::Unassigned => self.unassigned = !self.unassigned,
-            FilterOption::Unrated => self.unrated = !self.unrated,
-            FilterOption::Star1 => self.stars[0] = !self.stars[0],
-            FilterOption::Star2 => self.stars[1] = !self.stars[1],
-            FilterOption::Star3 => self.stars[2] = !self.stars[2],
-            FilterOption::Star4 => self.stars[3] = !self.stars[3],
-            FilterOption::Star5 => self.stars[4] = !self.stars[4],
-            FilterOption::Label(n) => {
-                let slot = &mut self.labels[usize::from(n.min(5))];
-                *slot = !*slot;
-            }
-            FilterOption::RawFiles => self.raw_files = !self.raw_files,
-            FilterOption::JpegFiles => self.jpeg_files = !self.jpeg_files,
-            FilterOption::PngFiles => self.png_files = !self.png_files,
-            FilterOption::ModernFiles => self.modern_files = !self.modern_files,
-            FilterOption::OtherFiles => self.other_files = !self.other_files,
-            FilterOption::Videos => self.videos = !self.videos,
+            FilterOption::Accepted => &mut self.accepted,
+            FilterOption::Rejected => &mut self.rejected,
+            FilterOption::Unassigned => &mut self.unassigned,
+            FilterOption::Unrated => &mut self.unrated,
+            FilterOption::Star1 => &mut self.stars[0],
+            FilterOption::Star2 => &mut self.stars[1],
+            FilterOption::Star3 => &mut self.stars[2],
+            FilterOption::Star4 => &mut self.stars[3],
+            FilterOption::Star5 => &mut self.stars[4],
+            FilterOption::Label(n) => &mut self.labels[usize::from(n.min(5))],
+            FilterOption::RawFiles => &mut self.raw_files,
+            FilterOption::JpegFiles => &mut self.jpeg_files,
+            FilterOption::PngFiles => &mut self.png_files,
+            FilterOption::ModernFiles => &mut self.modern_files,
+            FilterOption::OtherFiles => &mut self.other_files,
+            FilterOption::Videos => &mut self.videos,
         }
     }
 
-    pub fn matches(&self, path: &Path, meta: &ImageRatingMeta) -> bool {
-        if self.has_flag_filter() {
-            let ok = (self.accepted && meta.pick_label == PICK_ACCEPTED)
-                || (self.rejected && meta.pick_label == PICK_REJECTED)
-                || (self.unassigned && meta.format_flag().is_none());
-            if !ok {
-                return false;
-            }
+    /// Includes an option, or takes back that it is included or excluded.
+    pub fn toggle(&mut self, opt: FilterOption) {
+        self.choose(opt, false);
+    }
+
+    /// Includes or excludes an option, or takes that back.
+    pub fn choose(&mut self, opt: FilterOption, exclude: bool) {
+        if self.not.contains(&opt) {
+            self.not.retain(|o| *o != opt);
+        } else if exclude {
+            *self.slot(opt) = false;
+            self.not.push(opt);
+        } else {
+            let slot = self.slot(opt);
+            *slot = !*slot;
         }
-        if self.has_rating_filter() {
-            let r = meta.rating;
-            let ok = (self.unrated && r == 0)
-                || ((1..=5).contains(&r) && self.stars[(r - 1) as usize]);
-            if !ok {
-                return false;
-            }
-        }
-        if self.has_label_filter() {
-            let ok = (self.labels[0] && meta.color.is_none())
-                || ColorLabel::ASSIGNABLE
-                    .iter()
-                    .zip(&self.labels[1..])
-                    .any(|(label, &wanted)| wanted && *label == meta.color);
-            if !ok {
-                return false;
-            }
-        }
-        if !self.tags.is_empty() && !self.tags.iter().any(|t| meta.tags.is_under(t)) {
-            return false;
-        }
-        if self.has_format_filter() {
-            let ext = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|s| s.to_ascii_lowercase())
-                .unwrap_or_default();
-            let is_raw = is_raw_extension(path);
-            let is_jpeg = is_jpeg_extension(path);
-            let is_png = matches!(ext.as_str(), "png" | "apng");
-            let is_modern = matches!(ext.as_str(), "webp" | "jxl" | "avif" | "heic" | "heif" | "hif");
-            let is_video = is_video(path);
-            let is_other = !is_raw && !is_jpeg && !is_png && !is_modern && !is_video;
-            let ok = (self.raw_files && is_raw)
-                || (self.jpeg_files && is_jpeg)
-                || (self.png_files && is_png)
-                || (self.modern_files && is_modern)
-                || (self.other_files && is_other)
-                || (self.videos && is_video);
-            if !ok {
-                return false;
-            }
-        }
-        true
+    }
+
+    /// Whether everything that is included applies.
+    fn includes(&self, path: &Path, meta: &ImageRatingMeta) -> bool {
+        FilterOption::GROUPS.into_iter().all(|group| {
+            let mut checked = FilterOption::ALL[group].iter().filter(|o| self.is_checked(**o)).peekable();
+            checked.peek().is_none() || checked.any(|o| o.applies(path, meta))
+        }) && has_chosen_tags(&self.tags, self.all_tags, &meta.tags)
+    }
+
+    fn excludes(&self, path: &Path, meta: &ImageRatingMeta) -> bool {
+        self.not.iter().any(|o| o.applies(path, meta)) || self.not_tags.iter().any(|t| meta.tags.is_under(t))
     }
 
     pub fn summary_label(&self) -> String {
-        let mut parts: Vec<&str> = Vec::new();
-        for opt in FilterOption::ALL {
-            if self.is_checked(opt) {
-                parts.push(match opt {
-                    FilterOption::RawFiles => "RAW",
-                    FilterOption::PngFiles => "PNG",
-                    FilterOption::ModernFiles => "Modern",
-                    FilterOption::OtherFiles => "Other",
-                    _ => opt.label(),
-                });
-            }
-        }
-        parts.extend(self.tags.iter().map(|t| tag_leaf(t)));
+        let name = |opt: FilterOption| match opt {
+            FilterOption::RawFiles => "RAW",
+            FilterOption::PngFiles => "PNG",
+            FilterOption::ModernFiles => "Modern",
+            FilterOption::OtherFiles => "Other",
+            _ => opt.label(),
+        };
+        let mut parts: Vec<String> = self.options().map(|o| name(o).to_string()).collect();
+        parts.extend(self.tags.iter().map(|t| tag_leaf(t).to_string()));
+        parts.extend(self.not.iter().map(|o| not_label(name(*o))));
+        parts.extend(self.not_tags.iter().map(|t| not_label(tag_leaf(t))));
         if parts.is_empty() {
             "All".to_string()
         } else if parts.len() <= 3 {
@@ -288,6 +327,11 @@ impl GalleryFilter {
     }
 }
 
+/// How something that is excluded is called.
+pub fn not_label(name: &str) -> String {
+    format!("Not {name}")
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SearchToken {
     Exact(String),
@@ -296,57 +340,71 @@ enum SearchToken {
     Tag(String),
 }
 
-/// Whether every search word matches. Both texts are lower-case; an image whose tags are not
-/// known yet (`None`) matches no tag.
-fn matches_tokens(tokens: &[SearchToken], file_name: &str, tags: Option<&str>) -> bool {
-    tokens.iter().all(|token| match token {
-        SearchToken::Exact(s) => file_name.contains(s.as_str()),
-        SearchToken::Fuzzy(s) => fuzzy_subsequence_match(file_name, s),
-        SearchToken::Tag(s) => tags.is_some_and(|t| t.contains(s.as_str())),
-    })
+impl SearchToken {
+    /// Both texts are lower-case; an image whose tags are not known yet (`None`) matches no tag.
+    fn matches(&self, file_name: &str, tags: Option<&str>) -> bool {
+        match self {
+            Self::Exact(s) => file_name.contains(s.as_str()),
+            Self::Fuzzy(s) => fuzzy_subsequence_match(file_name, s),
+            Self::Tag(s) => tags.is_some_and(|t| t.contains(s.as_str())),
+        }
+    }
 }
 
-fn parse_search_tokens(query: &str) -> Vec<SearchToken> {
-    let mut tokens = Vec::new();
+/// The words of a search.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct SearchWords {
+    /// All of them have to match,
+    wanted: Vec<SearchToken>,
+    /// and none of these, written with a `-` before them.
+    unwanted: Vec<SearchToken>,
+}
+
+impl SearchWords {
+    fn is_empty(&self) -> bool {
+        self.wanted.is_empty() && self.unwanted.is_empty()
+    }
+
+    fn has_tags(&self) -> bool {
+        self.wanted.iter().chain(&self.unwanted).any(|t| matches!(t, SearchToken::Tag(_)))
+    }
+}
+
+fn parse_search(query: &str) -> SearchWords {
+    let mut words = SearchWords::default();
     let mut chars = query.chars().peekable();
     while let Some(&ch) = chars.peek() {
         if ch.is_whitespace() {
             chars.next();
             continue;
         }
-        if ch == '"' {
-            chars.next(); // consume opening quote
-            let mut buf = String::new();
-            while let Some(c) = chars.next() {
-                if c == '"' {
-                    break;
-                }
-                buf.push(c);
-            }
-            let lower = buf.to_lowercase();
-            if !lower.is_empty() {
-                tokens.push(SearchToken::Exact(lower));
-            }
+        let is_unwanted = ch == '-';
+        if is_unwanted {
+            chars.next();
+        }
+        let mut buf = String::new();
+        let token = if chars.peek() == Some(&'"') {
+            chars.next();
+            buf.extend(chars.by_ref().take_while(|c| *c != '"'));
+            SearchToken::Exact(buf.to_lowercase())
         } else {
-            let mut buf = String::new();
-            while let Some(&c) = chars.peek() {
-                if c.is_whitespace() || c == '"' {
-                    break;
-                }
+            while let Some(c) = chars.next_if(|c| !c.is_whitespace() && *c != '"') {
                 buf.push(c);
-                chars.next();
             }
             let lower = buf.to_lowercase();
-            if let Some(tag) = lower.strip_prefix('#') {
-                if !tag.is_empty() {
-                    tokens.push(SearchToken::Tag(tag.to_string()));
-                }
-            } else if !lower.is_empty() {
-                tokens.push(SearchToken::Fuzzy(lower));
+            match lower.strip_prefix('#') {
+                Some(tag) => SearchToken::Tag(tag.to_string()),
+                // Letters that are only somewhere in the name would hide far too much.
+                None if is_unwanted => SearchToken::Exact(lower),
+                None => SearchToken::Fuzzy(lower),
             }
+        };
+        let (SearchToken::Exact(text) | SearchToken::Fuzzy(text) | SearchToken::Tag(text)) = &token;
+        if !text.is_empty() {
+            if is_unwanted { &mut words.unwanted } else { &mut words.wanted }.push(token);
         }
     }
-    tokens
+    words
 }
 
 fn fuzzy_subsequence_match(haystack: &str, needle: &str) -> bool {
@@ -373,15 +431,12 @@ fn fuzzy_subsequence_match(haystack: &str, needle: &str) -> bool {
 /// - Quoted segments (`"image.png"`, `".ARW"`) perform case-insensitive exact substring matching
 ///   (including an unclosed trailing quote while typing).
 /// - Unquoted tokens (`.png`, `0550`, `DSC5`, `50`) perform case-insensitive fuzzy subsequence matching.
-/// - Space-separated tokens combine with AND.
+/// - Space-separated tokens combine with AND; `-word` must not be in the name.
 #[cfg(test)]
 pub fn matches_search_query(filename: &str, query: &str) -> bool {
-    let tokens = parse_search_tokens(query);
-    if tokens.is_empty() {
-        return true;
-    }
+    let words = parse_search(query);
     let hay = filename.to_lowercase();
-    matches_tokens(&tokens, &hay, None)
+    words.wanted.iter().all(|t| t.matches(&hay, None)) && !words.unwanted.iter().any(|t| t.matches(&hay, None))
 }
 
 /// Files, and what can be told from their names. That is found out once and forgotten with the
@@ -520,9 +575,7 @@ impl FolderIndex {
     pub fn needs_metadata(&self) -> bool {
         self.filter.needs_metadata()
             || (self.search_query.contains('#')
-                && parse_search_tokens(&self.search_query)
-                    .iter()
-                    .any(|t| matches!(t, SearchToken::Tag(_))))
+                && parse_search(&self.search_query).has_tags())
     }
 
     /// Whether the ratings of all images are of use, even if none is left out because of them.
@@ -570,7 +623,7 @@ impl FolderIndex {
         ratings: &HashMap<PathBuf, ImageRatingMeta>,
         active_path: Option<&Path>,
     ) {
-        let tokens = parse_search_tokens(&self.search_query);
+        let words = parse_search(&self.search_query);
         let has_filter = self.filter.is_active();
         let needs_meta = self.needs_metadata();
         let all = &self.all_items;
@@ -594,7 +647,7 @@ impl FolderIndex {
             self.hidden_videos = all.videos();
         }
         let visible = all.iter().enumerate().filter(|(i, _)| !hidden[*i]);
-        if !has_filter && tokens.is_empty() {
+        if !has_filter && words.is_empty() {
             self.items = visible.map(|(_, p)| p.clone()).collect();
         } else {
             let unread = ImageRatingMeta::default();
@@ -607,23 +660,27 @@ impl FolderIndex {
                         None if needs_meta => return false,
                         None => &unread,
                     };
+                    let tags = words.has_tags().then(|| meta.tags.join("\n").to_lowercase());
+                    let name = |p: &Path| {
+                        let name = p.file_name().filter(|_| !words.is_empty()).unwrap_or_default();
+                        name.to_string_lossy().to_lowercase()
+                    };
+                    let is_wanted = |p: &Path| {
+                        self.filter.includes(p, meta) && {
+                            let name = name(p);
+                            words.wanted.iter().all(|t| t.matches(&name, tags.as_deref()))
+                        }
+                    };
+                    let is_unwanted = |p: &Path| {
+                        self.filter.excludes(p, meta) || !words.unwanted.is_empty() && {
+                            let name = name(p);
+                            words.unwanted.iter().any(|t| t.matches(&name, tags.as_deref()))
+                        }
+                    };
                     // A pair is found by the type and name of either file, but only by the rating
                     // of the one that is shown.
-                    let matches = |p: &Path| {
-                        if has_filter && !self.filter.matches(p, meta) {
-                            return false;
-                        }
-                        if tokens.is_empty() {
-                            return true;
-                        }
-                        let fname = p
-                            .file_name()
-                            .map(|n| n.to_string_lossy().to_lowercase())
-                            .unwrap_or_default();
-                        let tags = needs_meta.then(|| meta.tags.join("\n").to_lowercase());
-                        matches_tokens(&tokens, &fname, tags.as_deref())
-                    };
-                    matches(p) || partners.get(*i).copied().flatten().is_some_and(|p| matches(p))
+                    let pair = || [Some(p.as_path()), partners.get(*i).copied().flatten().map(PathBuf::as_path)];
+                    pair().into_iter().flatten().any(is_wanted) && !pair().into_iter().flatten().any(is_unwanted)
                 })
                 .map(|(_, p)| p.clone())
                 .collect();
@@ -1594,6 +1651,41 @@ mod tests {
         assert_eq!(idx.items, [p("b.jpg")]);
         idx.set_search_query("#".into(), &ratings, None);
         assert!(!idx.needs_metadata() && idx.items.len() == 4);
+        for (query, shown) in [("-#austr", "a c"), ("-b", "a c unread"), ("-\"a.\" -", "b c unread"), ("jpg -#animals -c", "b")] {
+            idx.set_search_query(query.into(), &ratings, None);
+            let names: Vec<_> = idx.items.iter().map(|p| p.file_stem().unwrap().to_string_lossy()).collect();
+            assert_eq!(names.join(" "), shown, "{query}");
+        }
+        idx.set_search_query(String::new(), &ratings, None);
+
+        // Excluded. What is in an unread file isn't known.
+        let mut f = GalleryFilter::default();
+        f.choose(FilterOption::Label(1), true);
+        assert_eq!((f.has_options(), f.summary_label().as_str()), (true, "Not Red"));
+        idx.apply_filter(f.clone(), &ratings, None);
+        assert_eq!(idx.items, [p("b.jpg"), p("c.jpg")]);
+        f.choose_tag(crate::core::tags::UNTAGGED, true);
+        idx.apply_filter(f.clone(), &ratings, None);
+        assert_eq!(idx.items, [p("b.jpg")]);
+        f.clear_options();
+        assert_eq!((f.has_options(), f.summary_label().as_str()), (false, "Not Untagged"));
+        // One of a kind is included, excluded, or neither.
+        f.toggle(FilterOption::JpegFiles);
+        f.choose(FilterOption::JpegFiles, true);
+        assert!(!f.is_checked(FilterOption::JpegFiles) && f.not == [FilterOption::JpegFiles]);
+        f.toggle(FilterOption::JpegFiles);
+        assert!(!f.has_options());
+
+        // A pair is excluded by either of its files.
+        let mut idx = FolderIndex { stack_pairs: true, ..Default::default() };
+        idx.set_items(PathBuf::from("."), vec![p("a.cr3"), p("a.jpg"), p("b.jpg")], None);
+        idx.apply_filter(GalleryFilter::default(), &ratings, None);
+        assert_eq!(idx.items, [p("a.jpg"), p("b.jpg")]);
+        let mut f = GalleryFilter::default();
+        f.choose(FilterOption::RawFiles, true);
+        assert!(!f.needs_metadata());
+        idx.apply_filter(f, &ratings, None);
+        assert_eq!(idx.items, [p("b.jpg")]);
     }
 
     #[test]

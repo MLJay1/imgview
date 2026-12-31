@@ -10,7 +10,7 @@ use crate::core::canvas::{ViewTransform, ViewportRect};
 use crate::core::catalog::Selection;
 use crate::core::compare::{CompareOutcome, WindowSize};
 use crate::core::config::{
-    Action, AppConfig, DoubleClickAction, KeyChord, ShowVideos, SortOrder, StartView, TrackpadZoomModifier,
+    Action, AppConfig, DoubleClickAction, ExcludeClick, KeyChord, ShowVideos, SortOrder, StartView, TrackpadZoomModifier,
     WheelBehavior,
 };
 use crate::core::decode::{
@@ -3637,10 +3637,27 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                         let entries = st.core.context_menu();
                         st.show_menu(entries, x_dip, y_dip);
                     }
+                    (MouseButton::Middle, ElementState::Pressed) => {
+                        if st.config.exclude_click == ExcludeClick::Middle
+                            && st.core.exclude_at(cw_dip, ch_dip, x_dip, y_dip)
+                        {
+                            st.rebuild_gallery_filter_and_search();
+                            st.request_redraw();
+                        }
+                    }
                     (MouseButton::Left, ElementState::Pressed) => {
                         st.clear_tooltip();
                         if let Some(outcome) = st.core.toast_click(cw_dip, ch_dip, x_dip, y_dip) {
                             st.apply_popup_outcome(outcome);
+                            return;
+                        }
+                        let (alt, ctrl, shift) =
+                            (st.modifiers.alt_key(), st.modifiers.control_key(), st.modifiers.shift_key());
+                        if st.core.is_exclude_click(alt, ctrl, shift)
+                            && st.core.exclude_at(cw_dip, ch_dip, x_dip, y_dip)
+                        {
+                            st.rebuild_gallery_filter_and_search();
+                            st.request_redraw();
                             return;
                         }
                         if st.settings.open {

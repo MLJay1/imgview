@@ -2,10 +2,11 @@
 //! definition. A panel is only built while it is open.
 
 use crate::core::config::{Action, AppConfig};
+use crate::core::fit::{fit, text_width, LongNames};
 use crate::core::folder::{FilterOption, GalleryFilter};
 use crate::core::tags::ColorLabel;
 use crate::core::ui::{
-    sort_menu_footer, DipRect, FilterMenuHit, FilterMenuLayout, FilterMenuState, SortMenuLayout,
+    not_button, sort_menu_footer, DipRect, FilterMenuHit, FilterMenuLayout, FilterMenuState, SortMenuLayout,
     SortMenuState,
 };
 
@@ -119,6 +120,25 @@ impl Panel {
         }
     }
 
+    /// Instead of the check box of something that is excluded.
+    pub fn crossed_box(&mut self, rect: DipRect) {
+        self.boxed(rect, 3.0, Some(Ink::Pill), Some((Ink::Red, 1.0)));
+        self.text(rect, "✕", TextStyle::SmallCenter, Ink::Red);
+    }
+
+    /// Through the middle of `rect`.
+    pub fn strike(&mut self, rect: DipRect) {
+        let y = (rect.top + rect.bottom) * 0.5;
+        self.boxed(DipRect::new(rect.left, y, rect.width(), 1.0), 0.0, Some(Ink::Red), None);
+    }
+
+    /// See `not_button`.
+    pub fn not_button(&mut self, row: DipRect, hovered: bool) {
+        let rect = not_button(row);
+        self.pill(rect, false, hovered);
+        self.text(rect, "not", TextStyle::SmallCenter, if hovered { Ink::Red } else { Ink::Muted });
+    }
+
     /// "Clear" at the top right of a dropdown.
     pub fn clear_button(&mut self, rect: DipRect, active: bool, hovered: bool) {
         if active {
@@ -154,7 +174,7 @@ pub fn filter_menu_panel(
     (matched, total): (usize, usize),
 ) -> Panel {
     let mut p = Panel::new(layout.card_rect);
-    let checked = filter.options().count();
+    let checked = filter.options().count() + filter.not.len();
     let title = match checked {
         0 => "Filter Gallery".to_string(),
         n => format!("Filter Gallery ({n})"),
@@ -168,14 +188,20 @@ pub fn filter_menu_panel(
     p.caption(layout.label_header_y, "LABEL");
     p.caption(layout.format_header_y, "FILE TYPE");
 
+    let mut pointed_at = None;
     for hb in &layout.hits {
-        let hovered = state.hovered_hit == Some(hb.hit);
         let r = hb.rect;
         let cy = (r.top + r.bottom) * 0.5;
         let opt = match hb.hit {
             FilterMenuHit::ClearAll => continue,
-            FilterMenuHit::Toggle(opt) => opt,
+            FilterMenuHit::Toggle(opt) | FilterMenuHit::Exclude(opt) => opt,
         };
+        let on_button = state.hovered_hit == Some(FilterMenuHit::Exclude(opt));
+        let hovered = on_button || state.hovered_hit == Some(hb.hit);
+        if hovered {
+            pointed_at = Some(opt);
+        }
+        let excluded = filter.not.contains(&opt);
         let checked = filter.is_checked(opt);
         if let FilterOption::Label(n) = opt {
             p.pill(r, checked, hovered);
@@ -200,7 +226,8 @@ pub fn filter_menu_panel(
             if hovered {
                 p.boxed(r, 4.0, Some(Ink::Hover), None);
             }
-            p.checkbox(DipRect::new(r.left + 6.0, cy - 7.0, 14.0, 14.0), checked);
+            let check = DipRect::new(r.left + 6.0, cy - 7.0, 14.0, 14.0);
+            if excluded { p.crossed_box(check) } else { p.checkbox(check, checked) }
             let mut left = r.left + 28.0;
             let dot = match opt {
                 FilterOption::Accepted => Some((Ink::Green, true)),
@@ -212,8 +239,20 @@ pub fn filter_menu_panel(
                 p.dot(left + 4.0, cy, 3.3, ink, filled);
                 left += 13.0;
             }
-            let rect = DipRect::new(left, r.top, (r.right - left - 4.0).max(20.0), r.height());
-            p.text(rect, opt.label(), TextStyle::Small, active_ink(checked));
+            let right = if hovered { not_button(r).left } else { r.right };
+            let w = (right - left - 4.0).max(20.0);
+            let label = fit(opt.label(), TextStyle::Small, w, LongNames::End);
+            if excluded {
+                p.strike(DipRect::new(left, r.top, text_width(&label, TextStyle::Small), r.height()));
+            }
+            p.text(DipRect::new(left, r.top, w, r.height()), label, TextStyle::Small, active_ink(checked));
+            if hovered {
+                p.not_button(r, on_button);
+            }
+        }
+        if excluded && hb.is_pill {
+            p.boxed(r, 5.0, None, Some((Ink::Red, 1.0)));
+            p.strike(DipRect::new(r.left + 5.0, r.top, r.width() - 10.0, r.height()));
         }
     }
 
@@ -222,7 +261,11 @@ pub fn filter_menu_panel(
         .get(&Action::ClearFilters)
         .map(|c| format!("  •  {} clear", c.display()))
         .unwrap_or_default();
-    p.footer(layout.footer_rect, format!("Showing {matched}/{total}{clear_key}"));
+    let hint = match pointed_at {
+        Some(opt) if !filter.not.contains(&opt) => format!("{} excludes it", config.exclude_click.label()),
+        _ => format!("Showing {matched}/{total}{clear_key}"),
+    };
+    p.footer(layout.footer_rect, hint);
     p
 }
 

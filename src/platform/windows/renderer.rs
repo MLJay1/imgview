@@ -1538,7 +1538,7 @@ impl D2DRenderer {
                     client_w_dip,
                     p.toolbar,
                     p.hovered_toolbar,
-                    p.gallery_filter.options().next().is_some(),
+                    p.gallery_filter.has_options(),
                 );
             }
 

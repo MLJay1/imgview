@@ -10,7 +10,7 @@ use crate::core::catalog::Selection;
 use crate::core::cache::{CacheKey, DecodedRamCache, DEFAULT_RAM_CACHE_BYTES};
 use crate::core::canvas::{CanvasCamera, ViewTransform, ViewportRect};
 use crate::core::compare::{CompareState, LABEL_H};
-use crate::core::config::{Action, AppConfig, EscapeKey, KeyChord, ShowVideos, StartView};
+use crate::core::config::{Action, AppConfig, EscapeKey, ExcludeClick, KeyChord, ShowVideos, StartView};
 use crate::core::drag::PhotoDrag;
 use crate::core::decode::{
     has_fast_scrub_preview, is_cr3_extension, is_raw_extension, DecodedAnimation, DecodeMode, ImageMeta,
@@ -604,7 +604,7 @@ impl AppCore {
 
     fn base_toolbar_layout(&self, client_w_dip: f32) -> ToolbarLayout {
         let filter_active =
-            self.filter_menu.open || self.folder_index.filter.options().next().is_some();
+            self.filter_menu.open || self.folder_index.filter.has_options();
         if self.overview.is_some() {
             return compute_overview_toolbar_layout(
                 client_w_dip,
@@ -854,6 +854,37 @@ impl AppCore {
         changed
     }
 
+    /// Whether a click with these keys held down excludes something; see `exclude_at`.
+    pub fn is_exclude_click(&self, alt: bool, ctrl: bool, shift: bool) -> bool {
+        match self.config.exclude_click {
+            ExcludeClick::Alt => alt,
+            ExcludeClick::Ctrl => ctrl,
+            ExcludeClick::Shift => shift,
+            ExcludeClick::Middle => false,
+        }
+    }
+
+    /// Excludes what is at this place, or takes that back. `true` if the visible images change;
+    /// `false` if there is nothing, and the click means what it does otherwise.
+    pub fn exclude_at(&mut self, client_w_dip: f32, client_h_dip: f32, x: f32, y: f32) -> bool {
+        if self.settings.open || self.sort_menu.open || self.compare.is_some() {
+            return false;
+        }
+        if self.is_popup_open() {
+            return self.exclude_in_browse(client_w_dip, client_h_dip, x, y);
+        }
+        if self.filter_menu.open {
+            let layout = self.filter_menu_layout(client_w_dip, client_h_dip);
+            let hit = hit_test_filter_menu(&layout, x, y);
+            let Some(FilterMenuHit::Toggle(option) | FilterMenuHit::Exclude(option)) = hit else {
+                return false;
+            };
+            self.folder_index.filter.choose(option, true);
+            return true;
+        }
+        self.overview.is_some() && self.exclude_in_sidebar(client_w_dip, client_h_dip, x, y)
+    }
+
     /// Handles a click while the filter dropdown is open; `true` if the visible images change.
     pub fn filter_menu_click(
         &mut self,
@@ -865,6 +896,7 @@ impl AppCore {
         let layout = self.filter_menu_layout(client_w_dip, client_h_dip);
         match hit_test_filter_menu(&layout, x, y) {
             Some(FilterMenuHit::Toggle(option)) => self.folder_index.filter.toggle(option),
+            Some(FilterMenuHit::Exclude(option)) => self.folder_index.filter.choose(option, true),
             Some(FilterMenuHit::ClearAll) => self.folder_index.filter.clear_options(),
             None => {
                 if !layout.card_rect.contains(x, y) {

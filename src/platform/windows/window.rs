@@ -9,7 +9,7 @@ use crate::core::canvas::{ViewTransform, ViewportRect};
 use crate::core::compare::{CompareOutcome, WindowSize};
 use crate::core::catalog::Selection;
 use crate::core::config::{
-    Action, AppConfig, DoubleClickAction, KeyChord, ShowVideos, SortOrder, StartView, TrackpadZoomModifier,
+    Action, AppConfig, DoubleClickAction, ExcludeClick, KeyChord, ShowVideos, SortOrder, StartView, TrackpadZoomModifier,
     WheelBehavior,
 };
 use crate::core::decode::{
@@ -110,8 +110,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_CAPTURECHANGED, WM_CHAR, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ENTERSIZEMOVE, WM_ERASEBKGND,
     WM_EXITSIZEMOVE, WM_INPUT,
     SW_HIDE, WM_CLOSE, WM_ENDSESSION, WM_QUERYENDSESSION, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_RBUTTONUP, WM_SETFOCUS, WM_SIZE, WM_SYSCHAR,
-    WM_SYSKEYDOWN, WM_TIMER, WM_XBUTTONUP, WNDCLASSW, WPF_RESTORETOMAXIMIZED, WS_EX_APPWINDOW, WS_MAXIMIZE,
+    WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_RBUTTONUP,
+    WM_SETFOCUS, WM_SIZE, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN, SC_KEYMENU, WM_TIMER, WM_XBUTTONUP, WNDCLASSW, WPF_RESTORETOMAXIMIZED, WS_EX_APPWINDOW, WS_MAXIMIZE,
     WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{w, PCWSTR};
@@ -418,6 +418,8 @@ struct WindowState {
     wheel_nav: (f64, Instant),
     mouse_tracking: bool,
     last_syskey_handled: bool,
+    /// `Alt` was held for a click. Letting go of it would open the window menu, which waits for keys.
+    ignore_alt_release: bool,
     /// Drop the character of the key press that has just opened a text field.
     ignore_char: bool,
     trackpad_detector: TrackpadScrollDetector,
@@ -2771,6 +2773,23 @@ impl WindowState {
         self.core.overview_hit(client_w_dip, client_h_dip, x_dip, y_dip)
     }
 
+    /// `None` if the click isn't meant for excluding something.
+    fn exclude_click(&mut self, wparam: WPARAM, x_dip: f32, y_dip: f32) -> Option<DeferredOp> {
+        let alt = unsafe { GetKeyState(VK_MENU.0 as i32) < 0 };
+        let (ctrl, shift) = ((wparam.0 & 0x0008) != 0, (wparam.0 & 0x0004) != 0);
+        let op = if self.core.is_exclude_click(alt, ctrl, shift) { self.exclude_at(x_dip, y_dip) } else { None };
+        self.ignore_alt_release |= alt && op.is_some();
+        op
+    }
+
+    fn exclude_at(&mut self, x_dip: f32, y_dip: f32) -> Option<DeferredOp> {
+        let (client_w_dip, client_h_dip) = self.renderer.client_size_dip();
+        self.core.exclude_at(client_w_dip, client_h_dip, x_dip, y_dip).then(|| {
+            self.rebuild_gallery_filter_and_search();
+            DeferredOp::SetTitle(self.format_current_title())
+        })
+    }
+
     fn overview_mouse_down(&mut self, x_dip: f32, y_dip: f32, wparam: WPARAM, double: bool) -> DeferredOp {
         let (ctrl, shift) = ((wparam.0 & 0x0008) != 0, (wparam.0 & 0x0004) != 0);
         let (client_w_dip, client_h_dip) = self.renderer.client_size_dip();
@@ -3422,6 +3441,7 @@ pub fn run(
             wheel_nav: (0.0, Instant::now()),
             mouse_tracking: false,
             last_syskey_handled: false,
+            ignore_alt_release: false,
             ignore_char: false,
             trackpad_detector: TrackpadScrollDetector::default(),
             last_mouse_px: (0, 0),
@@ -4156,6 +4176,8 @@ unsafe extern "system" fn wnd_proc(
             if let Some(outcome) = state.core.toast_click(client_w_dip, client_h_dip, x_dip, y_dip) {
                 let op = state.apply_popup_outcome(outcome);
                 (Some(LRESULT(0)), op)
+            } else if let Some(op) = state.exclude_click(wparam, x_dip, y_dip) {
+                (Some(LRESULT(0)), op)
             } else if state.settings.open {
                 let op = state.handle_settings_click(x_dip, y_dip);
                 (Some(LRESULT(0)), op)
@@ -4278,6 +4300,11 @@ unsafe extern "system" fn wnd_proc(
                 (Some(LRESULT(0)), DeferredOp::CaptureMouse)
             }
         }
+        WM_MBUTTONDOWN | WM_MBUTTONDBLCLK if state.config.exclude_click == ExcludeClick::Middle => {
+            let pt = signed_point(lparam);
+            let (x_dip, y_dip) = state.px_to_dip(pt.0, pt.1);
+            (Some(LRESULT(0)), state.exclude_at(x_dip, y_dip).unwrap_or(DeferredOp::None))
+        }
         WM_LBUTTONDBLCLK => {
             state.clear_tooltip();
             let pt = signed_point(lparam);
@@ -4285,7 +4312,9 @@ unsafe extern "system" fn wnd_proc(
             let (client_w_dip, client_h_dip) = state.renderer.client_size_dip();
             let in_toolbar = state.is_toolbar_shown() && y_dip < TOOLBAR_HEIGHT_DIP;
             let in_gallery = state.is_gallery_shown() && y_dip >= client_h_dip - GALLERY_HEIGHT_DIP;
-            if state.settings.open {
+            if let Some(op) = state.exclude_click(wparam, x_dip, y_dip) {
+                (Some(LRESULT(0)), op)
+            } else if state.settings.open {
                 let op = state.handle_settings_click(x_dip, y_dip);
                 (Some(LRESULT(0)), op)
             } else if in_toolbar {
@@ -4961,6 +4990,11 @@ unsafe extern "system" fn wnd_proc(
                 None => DeferredOp::None,
             };
             (Some(LRESULT(0)), op)
+        }
+        // Without a letter: only `Alt` was pressed.
+        WM_SYSCOMMAND if wparam.0 & 0xFFF0 == SC_KEYMENU as usize && lparam.0 == 0 => {
+            let ignored = std::mem::take(&mut state.ignore_alt_release);
+            (ignored.then_some(LRESULT(0)), DeferredOp::None)
         }
         WM_SYSCHAR => {
             // Suppress Windows default system beep on Alt+Enter and any handled Alt keybind.

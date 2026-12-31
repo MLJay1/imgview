@@ -2,10 +2,10 @@
 //! data, and the bar above the images that says which folder and which choices they come from.
 
 use crate::core::app::AppCore;
-use crate::core::catalog::{tag_nodes, toggle_nested, Facet, FacetNode, Selection};
+use crate::core::catalog::{choose_nested, tag_nodes, Excluded, Facet, FacetNode, Selection};
 use crate::core::dates::date_text;
 use crate::core::fit::{fit, fit_path, text_width};
-use crate::core::folder::FilterOption;
+use crate::core::folder::{not_label, FilterOption};
 use crate::core::library::{section_of, visible_nodes, SidebarOutcome};
 use crate::core::metadata::MetadataWorker;
 use crate::core::overview::PAD;
@@ -13,9 +13,9 @@ use crate::core::paint::{Ink, Panel, TextStyle};
 use crate::core::popup::PopupOutcome;
 use crate::core::shot::Setting;
 use crate::core::tag_edit::TagChange;
-use crate::core::tags::{tag_leaf, ColorLabel};
+use crate::core::tags::{tag_leaf, ColorLabel, UNTAGGED};
 use crate::core::ui::{
-    dropdown_origin, DipRect, TextKey, ToolbarIcon, TOOLBAR_HEIGHT_DIP,
+    dropdown_origin, not_button, DipRect, TextKey, ToolbarIcon, TOOLBAR_HEIGHT_DIP,
 };
 use std::collections::HashSet;
 use std::path::Path;
@@ -28,6 +28,7 @@ const ROW_H: f32 = 24.0;
 const MIN_ROWS: usize = 6;
 const MAX_ROWS: usize = 15;
 const INDENT: f32 = 12.0;
+const NUMBER_W: f32 = 38.0;
 /// Title and column captions.
 const HEAD_H: f32 = 56.0;
 const FOOT_H: f32 = 34.0;
@@ -45,6 +46,10 @@ pub(crate) fn without_label(folder: &Path) -> String {
 
 fn folder_name(folder: &Path) -> String {
     folder.file_name().unwrap_or(folder.as_os_str()).to_string_lossy().into_owned()
+}
+
+fn is_untagged(node: &FacetNode) -> bool {
+    matches!(&node.facet, Facet::Tag(tag) if tag == UNTAGGED)
 }
 
 /// What the entries of the last column are listed under.
@@ -110,12 +115,24 @@ enum BrowseHit {
     /// Or "Done" while tags are being marked.
     Clear,
     EditTags,
+    /// Whether images need all of the chosen tags.
+    AllTags,
     /// Or merges them.
     RenameTags,
     DeleteTags,
     Node(Facet),
+    /// The button at the end of its row.
+    Exclude(Facet),
     Expander(Facet),
     Heading(&'static str),
+}
+
+/// What an entry does to the images that are shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mark {
+    Off,
+    Included,
+    Excluded,
 }
 
 /// Something the bar shows as narrowing down the images.
@@ -140,6 +157,8 @@ struct Layout {
     rows: usize,
     /// To the right of the heading of the tags.
     edit: Option<DipRect>,
+    /// Beside it, with two or more tags.
+    all_tags: Option<DipRect>,
     /// Rename and delete, while tags are being marked.
     buttons: Option<[DipRect; 2]>,
     footer: DipRect,
@@ -157,10 +176,22 @@ fn check_left(row: DipRect, depth: u8) -> f32 {
     row.left + 18.0 + f32::from(depth.min(8)) * INDENT
 }
 
+/// Without the number at its end.
+fn entry_part(row: DipRect) -> DipRect {
+    DipRect::new(row.left, row.top, row.width() - NUMBER_W, row.height())
+}
+
+struct Chip {
+    rect: DipRect,
+    label: String,
+    choice: Choice,
+    is_excluded: bool,
+}
+
 struct ContextBar {
     rect: DipRect,
     title: (DipRect, String),
-    chips: Vec<(DipRect, String, Choice)>,
+    chips: Vec<Chip>,
     /// "+2", if there is no room for all of them.
     more: Option<(DipRect, String)>,
     clear: Option<DipRect>,
@@ -192,8 +223,8 @@ impl AppCore {
             name.match_indices('/').map(|(i, _)| name[..i].to_string()).collect()
         };
         let mut to_open: Vec<Facet> = newest_year.into_iter().collect();
-        to_open.extend(chosen.tags.iter().flat_map(|t| above(t)).map(Facet::Tag));
-        to_open.extend(chosen.dates.iter().flat_map(|d| above(d)).map(Facet::Date));
+        to_open.extend(chosen.tags.iter().chain(&chosen.not.tags).flat_map(|t| above(t)).map(Facet::Tag));
+        to_open.extend(chosen.dates.iter().chain(&chosen.not.dates).flat_map(|d| above(d)).map(Facet::Date));
         for facet in to_open {
             self.browse.collapsed.remove(&facet);
             self.browse.expanded.insert(facet);
@@ -249,11 +280,13 @@ impl AppCore {
             offline: false,
         });
         let is_checked = |facet: &Facet| {
-            matches!(facet, Facet::Label(n) if index.filter.is_checked(FilterOption::Label(*n)))
+            let Facet::Label(n) = facet else { return false };
+            let option = FilterOption::Label(*n);
+            index.filter.is_checked(option) || index.filter.not.contains(&option)
         };
         self.browse.labels = labels.filter(|n| n.count > 0 || is_checked(&n.facet)).collect();
         if self.library.is_none() {
-            self.browse.nodes = tag_nodes(read().map(|m| &m.tags), &index.filter.tags);
+            self.browse.nodes = tag_nodes(read().map(|m| &m.tags), &self.chosen());
         }
     }
 
@@ -270,15 +303,16 @@ impl AppCore {
     pub(crate) fn chosen(&self) -> Selection {
         let mut chosen =
             self.library.as_ref().map(|l| l.selection.clone()).unwrap_or_default();
-        chosen.tags.extend(self.folder_index.filter.tags.iter().cloned());
+        let filter = &self.folder_index.filter;
+        chosen.tags.extend(filter.tags.iter().cloned());
+        chosen.not.tags.extend(filter.not_tags.iter().cloned());
+        chosen.all_tags |= filter.all_tags;
         chosen
     }
 
     /// Whether anything is chosen in the panel.
     pub fn is_browse_active(&self) -> bool {
-        let filter = &self.folder_index.filter;
-        !filter.tags.is_empty()
-            || filter.labels.contains(&true)
+        self.folder_index.filter.has_tags_or_labels()
             || self.library.as_ref().is_some_and(|l| l.selection.is_narrowed())
     }
 
@@ -290,7 +324,9 @@ impl AppCore {
     fn browse_rows(&self, column: usize) -> Vec<BrowseRow<'_>> {
         let labels: &[FacetNode] = if self.browse.marked.is_some() { &[] } else { &self.browse.labels };
         // First, as there are only a few.
+        let is_editing = self.browse.marked.is_some();
         let own = labels.iter().chain(self.browse_nodes()).filter(|n| section_of(&n.facet) == column + 1);
+        let own = own.filter(|n| !is_editing || !is_untagged(n));
         let few_tags = self.has_few_tags();
         let mut rows = Vec::new();
         let mut last = None;
@@ -334,10 +370,13 @@ impl AppCore {
             DipRect::new(x + PAD + i * (button_w + PAD), card.bottom - 61.0, button_w, 26.0)
         };
         let tags = self.library.as_ref().map_or(&self.browse.nodes, |l| &l.all_tags);
+        let has_tags = tags.iter().any(|n| !is_untagged(n));
+        let edit = DipRect::new(x + PAD + column_w - 44.0, top + HEAD_H - 21.0, 44.0, 18.0);
         Layout {
             card,
-            edit: (!tags.is_empty() && !is_editing)
-                .then(|| DipRect::new(x + PAD + column_w - 44.0, top + HEAD_H - 21.0, 44.0, 18.0)),
+            edit: (has_tags && !is_editing).then_some(edit),
+            all_tags: (self.chosen().tags.len() > 1 && !is_editing)
+                .then(|| DipRect::new(edit.left - 88.0, edit.top, 82.0, edit.height())),
             buttons: is_editing.then(|| [button(0.0), button(1.0)]),
             clear: DipRect::new(card.right - PAD - 58.0, top + 8.0, 58.0, 22.0),
             lists,
@@ -360,6 +399,9 @@ impl AppCore {
         if layout.edit.is_some_and(|r| r.contains(x, y)) {
             return Some(BrowseHit::EditTags);
         }
+        if layout.all_tags.is_some_and(|r| r.contains(x, y)) {
+            return Some(BrowseHit::AllTags);
+        }
         if let Some([rename, delete]) = layout.buttons {
             if rename.contains(x, y) {
                 return Some(BrowseHit::RenameTags);
@@ -375,9 +417,12 @@ impl AppCore {
             BrowseRow::Heading(heading) => return Some(BrowseHit::Heading(heading)),
             BrowseRow::Node(node) => node,
         };
-        let on_arrow = x < check_left(layout.row(column, slot), node.depth) - 2.0;
+        let row = layout.row(column, slot);
+        let on_arrow = x < check_left(row, node.depth) - 2.0;
         Some(if node.has_children && on_arrow {
             BrowseHit::Expander(node.facet.clone())
+        } else if self.browse.marked.is_none() && not_button(entry_part(row)).contains(x, y) {
+            BrowseHit::Exclude(node.facet.clone())
         } else {
             BrowseHit::Node(node.facet.clone())
         })
@@ -433,13 +478,22 @@ impl AppCore {
                 _ => PopupOutcome::Redraw,
             },
             Some(BrowseHit::Clear) => {
-                self.folder_index.filter.tags.clear();
-                self.folder_index.filter.labels = Default::default();
+                self.folder_index.filter.clear_tags_and_labels();
                 self.clear_library_choices();
                 self.refresh_browse();
                 PopupOutcome::RebuildFilter
             }
-            Some(BrowseHit::Node(facet)) => self.choose(&facet),
+            Some(BrowseHit::AllTags) => {
+                if self.change_selection(|selection| selection.all_tags = !selection.all_tags) {
+                    return PopupOutcome::Redraw;
+                }
+                let filter = &mut self.folder_index.filter;
+                filter.all_tags = !filter.all_tags;
+                self.refresh_browse();
+                PopupOutcome::RebuildFilter
+            }
+            Some(BrowseHit::Node(facet)) => self.choose(&facet, false),
+            Some(BrowseHit::Exclude(facet)) => self.choose(&facet, true),
             Some(BrowseHit::Expander(facet)) => {
                 if self.is_expanded(&facet, self.has_few_tags()) {
                     self.browse.expanded.remove(&facet);
@@ -467,22 +521,40 @@ impl AppCore {
         }
     }
 
-    /// Adds a tag, date, camera and so on to what is shown, or takes it back.
-    fn choose(&mut self, facet: &Facet) -> PopupOutcome {
+    /// See `AppCore::exclude_at`.
+    pub(crate) fn exclude_in_browse(&mut self, w: f32, h: f32, x: f32, y: f32) -> bool {
+        let is_on_top = self.browse.open
+            && self.browse.marked.is_none()
+            && self.album_popup.is_none()
+            && self.rename.is_none()
+            && self.export.is_none()
+            && self.import.is_none();
+        match self.browse_hit(w, h, x, y).filter(|_| is_on_top) {
+            Some(BrowseHit::Node(facet) | BrowseHit::Exclude(facet)) => {
+                self.browse.min_rows = self.browse_layout(w, h).rows;
+                self.choose(&facet, true);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Includes or excludes a tag, date, camera and so on, or takes that back.
+    fn choose(&mut self, facet: &Facet, exclude: bool) -> PopupOutcome {
         if let (Some(marked), Facet::Tag(tag)) = (&mut self.browse.marked, facet) {
-            toggle_nested(marked, tag);
+            choose_nested(marked, &mut Vec::new(), tag, false);
             return PopupOutcome::Redraw;
         }
         if let Facet::Label(n) = facet {
-            self.folder_index.filter.toggle(FilterOption::Label(*n));
+            self.folder_index.filter.choose(FilterOption::Label(*n), exclude);
             self.refresh_browse();
             return PopupOutcome::RebuildFilter;
         }
-        if self.choose_in_library(facet) {
+        if self.change_selection(|s| if exclude { s.exclude(facet) } else { s.toggle(facet) }) {
             return PopupOutcome::Redraw;
         }
         if let Facet::Tag(tag) = facet {
-            self.folder_index.filter.toggle_tag(tag);
+            self.folder_index.filter.choose_tag(tag, exclude);
             self.refresh_browse();
         }
         PopupOutcome::RebuildFilter
@@ -516,6 +588,13 @@ impl AppCore {
             let hovered = is_hovered(BrowseHit::EditTags);
             p.pill(r, false, hovered);
             p.text(r, "Edit", TextStyle::SmallCenter, if hovered { Ink::Text } else { Ink::Muted });
+        }
+        if let Some(r) = layout.all_tags {
+            let hovered = is_hovered(BrowseHit::AllTags);
+            let all = self.chosen().all_tags;
+            p.pill(r, all, hovered);
+            let ink = if all || hovered { Ink::Text } else { Ink::Muted };
+            p.text(r, if all { "All of these" } else { "Any of these" }, TextStyle::SmallCenter, ink);
         }
         if let (Some([rename, delete]), Some(marked)) = (layout.buttons, marked) {
             let label = if marked.len() > 1 { "Merge\u{2026}" } else { "Rename\u{2026}" };
@@ -553,11 +632,15 @@ impl AppCore {
                 match row {
                     BrowseRow::Heading(heading) => self.browse_heading(&mut p, r, heading),
                     BrowseRow::Node(node) => {
-                        let on = match &node.facet {
-                            Facet::Label(n) => self.folder_index.filter.is_checked(FilterOption::Label(*n)),
-                            facet => chosen.contains(facet),
+                        let filter = &self.folder_index.filter;
+                        let state = match &node.facet {
+                            Facet::Label(n) if filter.is_checked(FilterOption::Label(*n)) => Mark::Included,
+                            Facet::Label(n) if filter.not.contains(&FilterOption::Label(*n)) => Mark::Excluded,
+                            facet if chosen.contains(facet) => Mark::Included,
+                            facet if chosen.excludes(facet) => Mark::Excluded,
+                            _ => Mark::Off,
                         };
-                        self.browse_entry(&mut p, r, node, on, self.is_expanded(&node.facet, few_tags));
+                        self.browse_entry(&mut p, r, node, state, self.is_expanded(&node.facet, few_tags));
                     }
                 }
             }
@@ -569,12 +652,19 @@ impl AppCore {
                 p.boxed(DipRect::new(list.right + 1.0, y, 3.0, thumb), 1.5, Some(Ink::Border), None);
             }
         }
-        let hint = if marked.is_some() {
-            "A tag includes all tags below it"
-        } else if self.library.is_some() {
-            "Several of one kind add up; every other kind narrows down further"
-        } else {
-            "For dates and camera data, open the library"
+        let unknown = self.library.as_ref().map_or(0, |l| l.unknown);
+        let hint = match &self.browse.hovered {
+            _ if marked.is_some() => "A tag includes all tags below it".to_string(),
+            Some(BrowseHit::AllTags) => "Click to choose between any and all of the tags".to_string(),
+            Some(BrowseHit::Node(facet) | BrowseHit::Exclude(facet)) if !chosen.excludes(facet) => {
+                format!("{} or \u{201c}not\u{201d} excludes it", self.config.exclude_click.label())
+            }
+            _ if unknown == 1 => "1 file that can't be read is left out".to_string(),
+            _ if unknown > 1 => format!("{unknown} files that can't be read are left out"),
+            _ if self.library.is_some() => {
+                "Several of one kind add up; every other kind narrows down further".to_string()
+            }
+            _ => "For dates and camera data, open the library".to_string(),
         };
         p.footer(layout.footer, hint);
         p
@@ -592,9 +682,10 @@ impl AppCore {
         p.text(text, heading, TextStyle::Small, Ink::Text);
     }
 
-    fn browse_entry(&self, p: &mut Panel, r: DipRect, node: &FacetNode, on: bool, is_expanded: bool) {
+    fn browse_entry(&self, p: &mut Panel, r: DipRect, node: &FacetNode, mark: Mark, is_expanded: bool) {
         let hovered = &self.browse.hovered;
-        let is_hovered = *hovered == Some(BrowseHit::Node(node.facet.clone()));
+        let on_button = *hovered == Some(BrowseHit::Exclude(node.facet.clone()));
+        let is_hovered = on_button || *hovered == Some(BrowseHit::Node(node.facet.clone()));
         if is_hovered {
             p.boxed(DipRect::new(r.left, r.top + 1.0, r.width(), ROW_H - 2.0), 5.0, Some(Ink::Hover), None);
         }
@@ -605,13 +696,25 @@ impl AppCore {
             let ink = if on_arrow { Ink::Text } else { Ink::Muted };
             p.text(DipRect::new(left - 16.0, r.top, 14.0, ROW_H), arrow, TextStyle::SmallCenter, ink);
         }
-        p.checkbox(DipRect::new(left, r.top + 5.0, 14.0, 14.0), on);
+        let check = DipRect::new(left, r.top + 5.0, 14.0, 14.0);
+        match mark {
+            Mark::Excluded => p.crossed_box(check),
+            _ => p.checkbox(check, mark == Mark::Included),
+        }
         let left = left + 21.0;
-        let right = r.right - 38.0;
+        let has_button = is_hovered && self.browse.marked.is_none();
+        let entry = entry_part(r);
+        let right = if has_button { not_button(entry).left - 2.0 } else { entry.right };
         let label = fit(&node.label, TextStyle::Small, right - left, self.config.long_names);
-        let ink = if on || is_hovered { Ink::Text } else { Ink::Muted };
+        if mark == Mark::Excluded {
+            p.strike(DipRect::new(left, r.top, text_width(&label, TextStyle::Small), ROW_H));
+        }
+        let ink = if mark == Mark::Included || is_hovered { Ink::Text } else { Ink::Muted };
         p.text(DipRect::new(left, r.top, right - left, ROW_H), label, TextStyle::Small, ink);
-        let number = DipRect::new(right, r.top, 38.0, ROW_H);
+        if has_button {
+            p.not_button(entry, on_button);
+        }
+        let number = DipRect::new(entry.right, r.top, NUMBER_W, ROW_H);
         p.text(number, node.count.to_string(), TextStyle::SmallCenter, Ink::Dim);
     }
 
@@ -642,27 +745,43 @@ impl AppCore {
         parts
     }
 
-    fn choices(&self) -> Vec<(String, Choice)> {
-        let Selection { folder: _, album: _, without, tags, dates, cameras, lenses, ranges } = self.chosen();
-        let mut out: Vec<(String, Choice)> = Vec::new();
-        out.extend(without.into_iter().map(|w| (without_label(&w), Choice::Facet(Facet::Without(w)))));
-        out.extend(dates.into_iter().map(|d| (date_text(&d), Choice::Facet(Facet::Date(d)))));
-        out.extend(cameras.into_iter().map(|c| (c.clone(), Choice::Facet(Facet::Camera(c)))));
-        out.extend(lenses.into_iter().map(|l| (l.clone(), Choice::Facet(Facet::Lens(l)))));
-        out.extend(ranges.into_iter().map(|r| (r.label(), Choice::Facet(Facet::Range(r)))));
-        let tag = |t: String| (tag_leaf(&t).to_string(), Choice::Facet(Facet::Tag(t)));
-        out.extend(tags.into_iter().map(tag));
-        out.extend(self.folder_index.filter.options().map(|option| {
-            let label = match option {
-                FilterOption::ModernFiles => "WebP, JXL, AVIF, HEIC",
-                FilterOption::OtherFiles => "Other file types",
-                _ => option.label(),
+    /// What narrows down the images, and whether it is excluded.
+    fn choices(&self) -> Vec<(String, Choice, bool)> {
+        let chosen = self.chosen();
+        let Selection { folder: _, album: _, without, tags, dates, cameras, lenses, ranges, all_tags, not } = chosen;
+        let filter = &self.folder_index.filter;
+        let mut out: Vec<(String, Choice, bool)> = Vec::new();
+        out.extend(without.into_iter().map(|w| (without_label(&w), Choice::Facet(Facet::Without(w)), true)));
+        let mut add = |entries: Excluded, options: Vec<FilterOption>, excluded: bool| {
+            let Excluded { tags, dates, cameras, lenses, ranges } = entries;
+            let facets = dates.into_iter().map(|d| (date_text(&d), Facet::Date(d)));
+            let facets = facets.chain(cameras.into_iter().map(|c| (c.clone(), Facet::Camera(c))));
+            let facets = facets.chain(lenses.into_iter().map(|l| (l.clone(), Facet::Lens(l))));
+            let facets = facets.chain(ranges.into_iter().map(|r| (r.label(), Facet::Range(r))));
+            // "+ Family": this one as well.
+            let is_and = |i: usize| all_tags && !excluded && i > 0;
+            let tag = |(i, t): (usize, String)| {
+                (format!("{}{}", if is_and(i) { "+ " } else { "" }, tag_leaf(&t)), Facet::Tag(t))
             };
-            (label.to_string(), Choice::Option(option))
-        }));
+            let facets = facets.chain(tags.into_iter().enumerate().map(tag));
+            let options = options.into_iter().map(|option| {
+                let label = match option {
+                    FilterOption::ModernFiles => "WebP, JXL, AVIF, HEIC",
+                    FilterOption::OtherFiles => "Other file types",
+                    _ => option.label(),
+                };
+                (label.to_string(), Choice::Option(option))
+            });
+            let all = facets.map(|(label, facet)| (label, Choice::Facet(facet))).chain(options);
+            out.extend(all.map(|(label, choice)| {
+                (if excluded { not_label(&label) } else { label }, choice, excluded)
+            }));
+        };
+        add(Excluded { tags, dates, cameras, lenses, ranges }, filter.options().collect(), false);
+        add(not, filter.not.clone(), true);
         if let Some(view) = &self.folder_index.duplicates {
             let label = if view.similar { "Similar images" } else { "Identical files" };
-            out.push((label.to_string(), Choice::Duplicates));
+            out.push((label.to_string(), Choice::Duplicates, false));
         }
         out
     }
@@ -690,16 +809,16 @@ impl AppCore {
         let title_rect = DipRect::new(left + PAD, top, title_w, CONTEXT_BAR_H);
         let y = top + (CONTEXT_BAR_H - CHIP_H) * 0.5;
         let mut x = title_rect.right + GAP * 2.0;
-        let mut chips: Vec<(DipRect, String, Choice)> = Vec::new();
+        let mut chips: Vec<Chip> = Vec::new();
         let count = choices.len();
-        for (i, (label, choice)) in choices.into_iter().enumerate() {
+        for (i, (label, choice, is_excluded)) in choices.into_iter().enumerate() {
             let label = fit(&label, TextStyle::Small, 180.0, self.config.long_names);
             let w = text_width(&label, TextStyle::Small) + 32.0;
             let spare = if i + 1 < count { MORE_W } else { 0.0 };
             if x + w + spare > end {
                 break;
             }
-            chips.push((DipRect::new(x, y, w, CHIP_H), label, choice));
+            chips.push(Chip { rect: DipRect::new(x, y, w, CHIP_H), label, choice, is_excluded });
             x += w + GAP;
         }
         let hidden = count - chips.len();
@@ -721,8 +840,8 @@ impl AppCore {
         if bar.clear.is_some_and(|r| r.contains(x, y)) {
             return Some(BarHit::ClearAll);
         }
-        let (.., choice) = bar.chips.into_iter().find(|(r, ..)| r.contains(x, y))?;
-        Some(BarHit::Remove(choice))
+        let chip = bar.chips.into_iter().find(|chip| chip.rect.contains(x, y))?;
+        Some(BarHit::Remove(chip.choice))
     }
 
     /// Updates what the mouse points at; `true` to redraw.
@@ -742,7 +861,10 @@ impl AppCore {
                 self.duplicate_search = None;
             }
             Some(BarHit::Remove(Choice::Facet(facet))) => match &facet {
-                Facet::Tag(tag) if self.folder_index.filter.tags.contains(tag) => {
+                Facet::Tag(tag)
+                    if self.folder_index.filter.tags.contains(tag)
+                        || self.folder_index.filter.not_tags.contains(tag) =>
+                {
                     self.folder_index.filter.toggle_tag(tag);
                 }
                 _ => {
@@ -776,11 +898,12 @@ impl AppCore {
         let line = DipRect::new(bar.rect.left, bar.rect.bottom - 1.0, bar.rect.width(), 1.0);
         p.boxed(line, 0.0, Some(Ink::Border), None);
         p.text(bar.title.0, bar.title.1, TextStyle::Title, Ink::Text);
-        for (r, label, choice) in bar.chips {
+        for Chip { rect: r, label, choice, is_excluded } in bar.chips {
             let hovered = self.browse.bar_hovered == Some(BarHit::Remove(choice));
             let fill = if hovered { Ink::Hover } else { Ink::Pill };
-            p.boxed(r, 5.0, Some(fill), Some((Ink::AccentBorder, 1.0)));
-            p.text(DipRect::new(r.left + 9.0, r.top, r.width() - 28.0, r.height()), label, TextStyle::Small, Ink::Text);
+            let (border, text) = if is_excluded { (Ink::Red, Ink::Red) } else { (Ink::AccentBorder, Ink::Text) };
+            p.boxed(r, 5.0, Some(fill), Some((border, 1.0)));
+            p.text(DipRect::new(r.left + 9.0, r.top, r.width() - 28.0, r.height()), label, TextStyle::Small, text);
             let ink = if hovered { Ink::Red } else { Ink::Muted };
             p.text(DipRect::new(r.right - 20.0, r.top, 16.0, r.height()), "✕", TextStyle::SmallCenter, ink);
         }

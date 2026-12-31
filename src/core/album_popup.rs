@@ -557,7 +557,7 @@ impl AppCore {
 
     /// What the library shows right now, to be saved.
     pub(crate) fn current_search(&self) -> SearchFor {
-        let Selection { folder, album, without, tags, dates, cameras, lenses, ranges } = self.chosen();
+        let Selection { folder, album, without, tags, dates, cameras, lenses, ranges, all_tags, not } = self.chosen();
         SearchFor {
             folder,
             album,
@@ -569,6 +569,9 @@ impl AppCore {
             ranges,
             options: self.folder_index.filter.options().collect(),
             text: self.folder_index.search_query.trim().to_string(),
+            all_tags,
+            not,
+            not_options: self.folder_index.filter.not.clone(),
         }
     }
 
@@ -606,6 +609,9 @@ impl AppCore {
                 self.folder_index.filter.toggle(*option);
             }
         }
+        for option in what.not_options {
+            self.folder_index.filter.choose(option, true);
+        }
         self.search_bar.open = !what.text.is_empty();
         self.search_bar.cursor = what.text.chars().count();
         self.search_bar.query.clone_from(&what.text);
@@ -620,6 +626,8 @@ impl AppCore {
                 cameras: what.cameras,
                 lenses: what.lenses,
                 ranges: what.ranges,
+                all_tags: what.all_tags,
+                not: what.not,
             };
             library.query(&self.config, &self.albums);
         }

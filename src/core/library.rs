@@ -83,6 +83,8 @@ pub struct LibraryCore {
     /// When we last wrote to a file. By path, as cameras use the same names again and again.
     own_writes: HashMap<PathBuf, Instant>,
     total: usize,
+    /// See `LibraryView::unknown`.
+    pub(crate) unknown: usize,
     /// Images of the album that weren't found.
     missing: Vec<PathBuf>,
     loaded: bool,
@@ -418,6 +420,7 @@ impl AppCore {
             stamps: HashMap::new(),
             own_writes: HashMap::new(),
             total: 0,
+            unknown: 0,
             missing: Vec::new(),
             loaded: false,
             last_scan: Instant::now(),
@@ -585,9 +588,7 @@ impl AppCore {
         };
         match command {
             LibraryCommand::LeaveOutFolder => {
-                let selection = self.library.as_ref().map(|l| &l.selection);
-                let left_out = selection.and_then(|s| s.left_out(&folder)).cloned();
-                self.choose_in_library(&Facet::Without(left_out.unwrap_or(folder)));
+                self.leave_out_folder(folder);
                 PopupOutcome::Redraw
             }
             LibraryCommand::LocateFolder => ask("Where is this folder now?", FolderQuestion::Locate),
@@ -623,6 +624,7 @@ impl AppCore {
         library.nodes = view.nodes;
         library.all_tags = view.all_tags;
         library.total = view.total;
+        library.unknown = view.unknown;
         library.missing = view.missing;
         library.unverified = view.unverified;
         library.stamps = view.stamps;
@@ -1125,14 +1127,38 @@ impl AppCore {
 
     /// Adds a choice or takes it back. `false` if the library isn't open.
     pub(crate) fn choose_in_library(&mut self, facet: &Facet) -> bool {
+        self.change_selection(|selection| selection.toggle(facet))
+    }
+
+    /// `false` if the library isn't open.
+    pub(crate) fn change_selection(&mut self, change: impl FnOnce(&mut Selection)) -> bool {
         if self.library.is_none() {
             return false;
         }
         self.forget_selected_images();
         if let Some(library) = &mut self.library {
-            library.selection.toggle(facet);
+            change(&mut library.selection);
             library.query(&self.config, &self.albums);
         }
+        true
+    }
+
+    /// Shows everything but this folder, or that one again as well.
+    fn leave_out_folder(&mut self, folder: PathBuf) {
+        let selection = self.library.as_ref().map(|l| &l.selection);
+        let left_out = selection.and_then(|s| s.left_out(&folder)).cloned();
+        self.choose_in_library(&Facet::Without(left_out.unwrap_or(folder)));
+    }
+
+    /// See `AppCore::exclude_at`.
+    pub(crate) fn exclude_in_sidebar(&mut self, client_w_dip: f32, client_h_dip: f32, x: f32, y: f32) -> bool {
+        if !self.is_over_sidebar(client_w_dip, client_h_dip, x, y) {
+            return false;
+        }
+        let Some(SidebarHit::Node(Facet::Folder(folder))) = self.sidebar_hit(client_h_dip, x, y) else {
+            return false;
+        };
+        self.leave_out_folder(folder);
         true
     }
 
@@ -2306,6 +2332,20 @@ mod tests {
         assert_eq!(w.shown(), rest[..2]);
         let what = w.core.current_search();
         w.core.albums.save_search("Rest", what.clone()).unwrap();
+
+        // The same with a click.
+        let texts = w.sidebar_texts();
+        let rect = texts.iter().find(|(t, _)| t == "one").unwrap().1;
+        for left_out in [3, 2] {
+            assert!(w.core.exclude_at(W, H, rect.left + 2.0, rect.top + 12.0));
+            assert_eq!(without(&w).contains(&one), left_out == 3);
+            w.settle();
+        }
+        w.core.choose_in_library(&Facet::Folder(one.clone()));
+        for folder in [&day, &one.join("x")] {
+            w.core.choose_in_library(&Facet::Without(folder.clone()));
+        }
+        w.settle();
 
         // Clicking it in the bar takes it back, and so does choosing the folder or one in it.
         click_text(&mut w.core, false, "Not in x");
