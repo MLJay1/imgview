@@ -61,7 +61,7 @@ pub type TaskSender = Arc<dyn Fn(TaskMessage) + Send + Sync>;
 
 impl AppCore {
     pub fn is_popup_open(&self) -> bool {
-        self.browse.open
+        (self.browse.open && self.overview.is_none())
             || self.tag_picker.open
             || self.rename.is_some()
             || self.export.is_some()

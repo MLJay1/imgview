@@ -3,6 +3,7 @@
 
 use crate::core::app::AppCore;
 use crate::core::catalog::{choose_nested, tag_nodes, Excluded, Facet, FacetNode, Selection};
+use crate::core::config::{PanelId, PanelSide};
 use crate::core::dates::date_text;
 use crate::core::fit::{fit, fit_path, text_width};
 use crate::core::folder::{not_label, FilterOption};
@@ -10,6 +11,7 @@ use crate::core::library::{section_of, visible_nodes, SidebarOutcome};
 use crate::core::metadata::MetadataWorker;
 use crate::core::overview::PAD;
 use crate::core::paint::{Ink, Panel, TextStyle};
+use crate::core::panels::{UiFocus, PANEL_TITLE_H};
 use crate::core::popup::PopupOutcome;
 use crate::core::shot::Setting;
 use crate::core::tag_edit::TagChange;
@@ -101,6 +103,14 @@ pub struct BrowseState {
     marked: Option<Vec<String>>,
     hovered: Option<BrowseHit>,
     bar_hovered: Option<BarHit>,
+    /// Scroll offset (DIPs) when Browse is docked as a side panel in grids.
+    panel_scroll: f32,
+    /// Last rendered list height of the docked Browse side panel.
+    panel_list_h: f32,
+    /// Section indices (`0` = Tags, `1` = Dates, `2` = Camera) collapsed in docked Browse.
+    panel_sections_folded: HashSet<usize>,
+    /// Keyboard-focused row index in the docked Browse flat row list.
+    panel_focused: Option<usize>,
 }
 
 impl BrowseState {
@@ -130,6 +140,8 @@ enum BrowseHit {
     Exclude(Facet),
     Expander(Facet),
     Heading(&'static str),
+    /// Collapsible top-level section header in docked Browse side panel (`0..3`).
+    Section(usize),
 }
 
 /// What an entry does to the images that are shown.
@@ -153,6 +165,26 @@ enum BarHit {
     Remove(Choice),
     ClearAll,
     ToggleRejected,
+}
+
+struct DockedBrowseLayout {
+    card: DipRect,
+    side: PanelSide,
+    close: DipRect,
+    clear: DipRect,
+    edit: Option<DipRect>,
+    all_tags: Option<DipRect>,
+    buttons: Option<[DipRect; 2]>,
+    list: DipRect,
+    footer: DipRect,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum DockedBrowseRow<'a> {
+    Section(usize, &'static str),
+    Empty(&'static str),
+    Heading(&'static str),
+    Node(&'a FacetNode),
 }
 
 struct Layout {
@@ -205,20 +237,13 @@ struct ContextBar {
 }
 
 impl AppCore {
-    /// Opens or closes the panel.
-    pub fn toggle_browse(&mut self, meta_worker: &MetadataWorker) {
-        if self.browse.open {
-            return self.browse.close();
-        }
-        self.close_menus();
-        self.close_popups();
-        self.browse.open = true;
-        self.browse.column = 0;
-        if self.library.is_none() {
-            // The list fills up as the files are read.
-            self.prefetch_missing_folder_metadata(meta_worker);
-        }
-        self.refresh_browse();
+    /// Whether Browse is currently shown as a docked side panel (in Library or Folder Overview).
+    pub fn is_browse_docked(&self) -> bool {
+        self.overview.is_some() && self.is_panel_visible(PanelId::Browse)
+    }
+
+    /// Initializes expanded facets (newest year + parents of active choices) when Browse opens.
+    fn init_browse_expansion(&mut self) {
         let newest_year = self
             .browse_nodes()
             .iter()
@@ -238,6 +263,39 @@ impl AppCore {
         }
     }
 
+    /// Opens or closes Browse: docked side panel in grids, floating popover in single-image view.
+    pub fn toggle_browse(&mut self, meta_worker: &MetadataWorker) {
+        if self.overview.is_some() {
+            let show = !self.is_panel_visible(PanelId::Browse);
+            self.set_panel_shown(PanelId::Browse, show);
+            if show {
+                self.browse.marked = None;
+                if self.library.is_none() {
+                    self.prefetch_missing_folder_metadata(meta_worker);
+                }
+                self.refresh_browse();
+                self.init_browse_expansion();
+            } else {
+                self.browse.marked = None;
+                self.browse.hovered = None;
+            }
+            return;
+        }
+        if self.browse.open {
+            return self.browse.close();
+        }
+        self.close_menus();
+        self.close_popups();
+        self.browse.open = true;
+        self.browse.column = 0;
+        if self.library.is_none() {
+            // The list fills up as the files are read.
+            self.prefetch_missing_folder_metadata(meta_worker);
+        }
+        self.refresh_browse();
+        self.init_browse_expansion();
+    }
+
     /// Whether the entries below `facet` are shown. Tags that would be out of sight look as if they
     /// were missing, so they are only folded if there are many.
     fn is_expanded(&self, facet: &Facet, few_tags: bool) -> bool {
@@ -253,7 +311,11 @@ impl AppCore {
     /// Shows the tags to choose which ones to rename, merge or delete.
     pub(crate) fn edit_tags(&mut self, marked: Vec<String>) {
         self.close_popups();
-        self.browse.open = true;
+        if self.overview.is_some() {
+            self.set_panel_shown(PanelId::Browse, true);
+        } else {
+            self.browse.open = true;
+        }
         self.browse.marked = Some(marked);
         self.browse.column = 0;
         self.refresh_browse();
@@ -267,8 +329,8 @@ impl AppCore {
     }
 
     /// Counts the tags of the folder and the colour labels again.
-    fn refresh_browse(&mut self) {
-        if !self.browse.open {
+    pub(crate) fn refresh_browse(&mut self) {
+        if !self.browse.open && !self.is_browse_docked() {
             return;
         }
         let index = &self.folder_index;
@@ -626,6 +688,7 @@ impl AppCore {
                 self.browse_scroll(w, h, 0);
                 PopupOutcome::Redraw
             }
+            Some(BrowseHit::Section(_)) => PopupOutcome::Redraw,
             None => {
                 if !self.browse_layout(w, h).card.contains(x, y) {
                     self.browse.close();
@@ -637,13 +700,27 @@ impl AppCore {
 
     /// See `AppCore::exclude_at`.
     pub(crate) fn exclude_in_browse(&mut self, w: f32, h: f32, x: f32, y: f32) -> bool {
-        let is_on_top = self.browse.open
-            && self.browse.marked.is_none()
-            && self.album_popup.is_none()
-            && self.rename.is_none()
-            && self.export.is_none()
-            && self.import.is_none();
-        match self.browse_hit(w, h, x, y).filter(|_| is_on_top) {
+        if self.browse.marked.is_some()
+            || self.album_popup.is_some()
+            || self.rename.is_none() == false
+            || self.export.is_some()
+            || self.import.is_some()
+        {
+            return false;
+        }
+        if self.is_browse_docked() {
+            if let Some(BrowseHit::Node(facet) | BrowseHit::Exclude(facet)) =
+                self.browse_docked_hit(w, h, x, y)
+            {
+                self.choose(&facet, true);
+                return true;
+            }
+            return false;
+        }
+        if !self.browse.open {
+            return false;
+        }
+        match self.browse_hit(w, h, x, y) {
             Some(BrowseHit::Node(facet) | BrowseHit::Exclude(facet)) => {
                 self.browse.min_rows = self.browse_layout(w, h).rows;
                 self.choose(&facet, true);
@@ -853,6 +930,517 @@ impl AppCore {
         }
         let number = DipRect::new(entry.right, r.top, NUMBER_W, ROW_H);
         p.text(number, node.count.to_string(), TextStyle::SmallCenter, Ink::Dim);
+    }
+
+    // ------------------------------------------------------------------------
+    // Docked Browse side panel (Library & Folder Overview)
+    // ------------------------------------------------------------------------
+
+    fn browse_docked_layout(&self, client_w_dip: f32, client_h_dip: f32) -> Option<DockedBrowseLayout> {
+        if !self.is_browse_docked() {
+            return None;
+        }
+        let docked = self.panel_layout(client_w_dip, client_h_dip).get(PanelId::Browse)?.clone();
+        let r = docked.rect;
+        let is_editing = self.browse.marked.is_some();
+        let tags = self.library.as_ref().map_or(&self.browse.nodes, |l| &l.all_tags);
+        let has_tags = tags.iter().any(|n| !is_untagged(n));
+        let show_all_tags = self.chosen().tags.len() > 1 && !is_editing;
+        let show_sub_bar = is_editing || has_tags || show_all_tags;
+        let clear_w = 50.0;
+        let clear = DipRect::new(docked.close_rect.left - clear_w - 4.0, r.top + 7.0, clear_w, 22.0);
+        let sub_top = r.top + PANEL_TITLE_H;
+        let sub_h = if show_sub_bar { 28.0 } else { 0.0 };
+        let edit = (has_tags && !is_editing).then(|| DipRect::new(r.right - 52.0, sub_top + 4.0, 44.0, 20.0));
+        let all_tags = show_all_tags.then(|| {
+            let right = edit.map_or(r.right - 8.0, |e| e.left - 6.0);
+            let w = (right - (r.left + 8.0)).min(84.0).max(40.0);
+            DipRect::new(r.left + 8.0, sub_top + 4.0, w, 20.0)
+        });
+        let buttons = is_editing.then(|| {
+            let bw = ((r.width() - 22.0) * 0.5).max(30.0);
+            [
+                DipRect::new(r.left + 8.0, sub_top + 2.0, bw, 24.0),
+                DipRect::new(r.left + 14.0 + bw, sub_top + 2.0, bw, 24.0),
+            ]
+        });
+        let foot_h = 24.0;
+        let list_top = sub_top + sub_h;
+        let list_h = (r.bottom - foot_h - list_top).max(0.0);
+        let list = DipRect::new(r.left + 6.0, list_top, (r.width() - 12.0).max(20.0), list_h);
+        let footer = DipRect::new(r.left + 10.0, r.bottom - foot_h, (r.width() - 20.0).max(20.0), foot_h);
+        Some(DockedBrowseLayout {
+            card: r,
+            side: docked.side,
+            close: docked.close_rect,
+            clear,
+            edit,
+            all_tags,
+            buttons,
+            list,
+            footer,
+        })
+    }
+
+    pub(crate) fn is_browse_title_button(&self, w: f32, h: f32, x: f32, y: f32) -> bool {
+        self.browse_docked_layout(w, h)
+            .is_some_and(|l| l.clear.contains(x, y))
+    }
+
+    pub fn is_over_browse_panel(&self, w: f32, h: f32, x: f32, y: f32) -> bool {
+        self.browse_docked_layout(w, h).is_some_and(|l| l.card.contains(x, y))
+    }
+
+    fn browse_docked_rows(&self) -> Vec<DockedBrowseRow<'_>> {
+        let cols = self.browse_columns();
+        let mut out = Vec::new();
+        for col in 0..cols {
+            let (caption, empty) = COLUMNS[col];
+            out.push(DockedBrowseRow::Section(col, caption));
+            if self.browse.panel_sections_folded.contains(&col) {
+                continue;
+            }
+            let rows = self.browse_rows(col);
+            if rows.is_empty() {
+                out.push(DockedBrowseRow::Empty(empty));
+            } else {
+                for row in rows {
+                    match row {
+                        BrowseRow::Heading(h) => out.push(DockedBrowseRow::Heading(h)),
+                        BrowseRow::Node(n) => out.push(DockedBrowseRow::Node(n)),
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn browse_docked_scroll_clamped(&self, layout: &DockedBrowseLayout, row_count: usize) -> f32 {
+        let max = (row_count as f32 * ROW_H + 8.0 - layout.list.height()).max(0.0);
+        self.browse.panel_scroll.clamp(0.0, max)
+    }
+
+    fn browse_docked_hit(&self, w: f32, h: f32, x: f32, y: f32) -> Option<BrowseHit> {
+        let layout = self.browse_docked_layout(w, h)?;
+        if !layout.card.contains(x, y) {
+            return None;
+        }
+        if layout.clear.contains(x, y) {
+            return Some(BrowseHit::Clear);
+        }
+        if layout.edit.is_some_and(|r| r.contains(x, y)) {
+            return Some(BrowseHit::EditTags);
+        }
+        if layout.all_tags.is_some_and(|r| r.contains(x, y)) {
+            return Some(BrowseHit::AllTags);
+        }
+        if let Some([rename, delete]) = layout.buttons {
+            if rename.contains(x, y) {
+                return Some(BrowseHit::RenameTags);
+            }
+            if delete.contains(x, y) {
+                return Some(BrowseHit::DeleteTags);
+            }
+        }
+        if !layout.list.contains(x, y) {
+            return None;
+        }
+        let rows = self.browse_docked_rows();
+        let scroll = self.browse_docked_scroll_clamped(&layout, rows.len());
+        let idx = ((y - layout.list.top + scroll) / ROW_H).floor() as usize;
+        let row_rect = DipRect::new(
+            layout.list.left,
+            layout.list.top + idx as f32 * ROW_H - scroll,
+            layout.list.width(),
+            ROW_H,
+        );
+        match *rows.get(idx)? {
+            DockedBrowseRow::Section(col, _) => Some(BrowseHit::Section(col)),
+            DockedBrowseRow::Empty(_) => None,
+            DockedBrowseRow::Heading(heading) => Some(BrowseHit::Heading(heading)),
+            DockedBrowseRow::Node(node) => {
+                let on_arrow = x < check_left(row_rect, node.depth) - 2.0;
+                Some(if node.has_children && on_arrow {
+                    BrowseHit::Expander(node.facet.clone())
+                } else if self.browse.marked.is_none() && not_button(entry_part(row_rect)).contains(x, y) {
+                    BrowseHit::Exclude(node.facet.clone())
+                } else {
+                    BrowseHit::Node(node.facet.clone())
+                })
+            }
+        }
+    }
+
+    pub fn browse_docked_hover(&mut self, w: f32, h: f32, x: f32, y: f32) -> bool {
+        if !self.is_browse_docked() {
+            return false;
+        }
+        let hit = self.browse_docked_hit(w, h, x, y);
+        std::mem::replace(&mut self.browse.hovered, hit.clone()) != hit
+    }
+
+    pub fn browse_docked_scroll(&mut self, w: f32, h: f32, lines: f32) -> bool {
+        let Some(layout) = self.browse_docked_layout(w, h) else {
+            return false;
+        };
+        let count = self.browse_docked_rows().len();
+        self.browse.panel_list_h = layout.list.height();
+        let max = (count as f32 * ROW_H + 8.0 - layout.list.height()).max(0.0);
+        let before = self.browse.panel_scroll;
+        self.browse.panel_scroll = (self.browse.panel_scroll + lines * ROW_H).clamp(0.0, max);
+        (self.browse.panel_scroll - before).abs() > 0.1
+    }
+
+    pub fn browse_docked_click(&mut self, w: f32, h: f32, x: f32, y: f32) -> Option<PopupOutcome> {
+        let layout = self.browse_docked_layout(w, h)?;
+        if !layout.card.contains(x, y) {
+            return None;
+        }
+        self.panels.focus = UiFocus::Panel(PanelId::Browse);
+        let outcome = match self.browse_docked_hit(w, h, x, y) {
+            Some(BrowseHit::Clear) if self.browse.marked.is_some() => {
+                self.browse.marked = None;
+                PopupOutcome::Redraw
+            }
+            Some(BrowseHit::Clear) => {
+                self.folder_index.filter.clear_tags_and_labels();
+                self.clear_library_choices();
+                self.refresh_browse();
+                PopupOutcome::RebuildFilter
+            }
+            Some(BrowseHit::EditTags) => {
+                self.browse.marked = Some(Vec::new());
+                PopupOutcome::Redraw
+            }
+            Some(BrowseHit::RenameTags) => {
+                let tags = self.browse.marked.clone().unwrap_or_default();
+                if !tags.is_empty() {
+                    self.ask_for_tag_name(tags);
+                }
+                PopupOutcome::Redraw
+            }
+            Some(BrowseHit::DeleteTags) => match self.browse.marked.clone() {
+                Some(tags) if !tags.is_empty() => self.look_for_tags(TagChange::new(tags, None)),
+                _ => PopupOutcome::Redraw,
+            },
+            Some(BrowseHit::AllTags) => {
+                if self.change_selection(|selection| selection.all_tags = !selection.all_tags) {
+                    PopupOutcome::Redraw
+                } else {
+                    let filter = &mut self.folder_index.filter;
+                    filter.all_tags = !filter.all_tags;
+                    self.refresh_browse();
+                    PopupOutcome::RebuildFilter
+                }
+            }
+            Some(BrowseHit::Node(facet)) => self.choose(&facet, false),
+            Some(BrowseHit::Exclude(facet)) => self.choose(&facet, true),
+            Some(BrowseHit::Expander(facet)) => {
+                if self.is_expanded(&facet, self.has_few_tags()) {
+                    self.browse.expanded.remove(&facet);
+                    self.browse.collapsed.insert(facet);
+                } else {
+                    self.browse.collapsed.remove(&facet);
+                    self.browse.expanded.insert(facet);
+                }
+                self.browse_docked_scroll(w, h, 0.0);
+                PopupOutcome::Redraw
+            }
+            Some(BrowseHit::Heading(heading)) => {
+                if !self.browse.folded.remove(heading) {
+                    self.browse.folded.insert(heading);
+                }
+                self.browse_docked_scroll(w, h, 0.0);
+                PopupOutcome::Redraw
+            }
+            Some(BrowseHit::Section(col)) => {
+                if !self.browse.panel_sections_folded.remove(&col) {
+                    self.browse.panel_sections_folded.insert(col);
+                }
+                self.browse_docked_scroll(w, h, 0.0);
+                PopupOutcome::Redraw
+            }
+            None => PopupOutcome::Redraw,
+        };
+        Some(outcome)
+    }
+
+    /// Keyboard navigation while the docked Browse panel has focus.
+    pub fn browse_docked_key(&mut self, key: &TextKey, w: f32, h: f32) -> PopupOutcome {
+        let Some(layout) = self.browse_docked_layout(w, h) else {
+            self.panels.focus = UiFocus::Grid;
+            return PopupOutcome::Redraw;
+        };
+        let actionable: Vec<usize> = self
+            .browse_docked_rows()
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, row)| match row {
+                DockedBrowseRow::Empty(_) => None,
+                _ => Some(i),
+            })
+            .collect();
+        let total = self.browse_docked_rows().len();
+        let reveal = |browse: &mut BrowseState, idx: usize| {
+            browse.panel_list_h = layout.list.height();
+            let top = idx as f32 * ROW_H;
+            let bottom = top + ROW_H;
+            let max = (total as f32 * ROW_H + 8.0 - layout.list.height()).max(0.0);
+            if top < browse.panel_scroll {
+                browse.panel_scroll = top.clamp(0.0, max);
+            } else if bottom > browse.panel_scroll + layout.list.height() {
+                browse.panel_scroll = (bottom - layout.list.height()).clamp(0.0, max);
+            }
+        };
+        match key {
+            TextKey::Escape => {
+                if self.browse.marked.take().is_none() {
+                    self.panels.focus = UiFocus::Grid;
+                }
+            }
+            TextKey::Down | TextKey::Up | TextKey::Home | TextKey::End => {
+                if actionable.is_empty() {
+                    self.browse.panel_focused = None;
+                    return PopupOutcome::Redraw;
+                }
+                let cur = self
+                    .browse
+                    .panel_focused
+                    .and_then(|r| actionable.iter().position(|&i| i == r));
+                let next = match key {
+                    TextKey::Home => actionable[0],
+                    TextKey::End => actionable[actionable.len() - 1],
+                    TextKey::Down => match cur {
+                        Some(p) => actionable[(p + 1).min(actionable.len() - 1)],
+                        None => actionable[0],
+                    },
+                    TextKey::Up => match cur {
+                        Some(p) => actionable[p.saturating_sub(1)],
+                        None => actionable[0],
+                    },
+                    _ => unreachable!(),
+                };
+                self.browse.panel_focused = Some(next);
+                reveal(&mut self.browse, next);
+            }
+            TextKey::Enter => {
+                if let Some(idx) = self.browse.panel_focused {
+                    enum Target {
+                        Section(usize),
+                        Heading(&'static str),
+                        Node(Facet),
+                    }
+                    let target = self.browse_docked_rows().get(idx).and_then(|r| match r {
+                        DockedBrowseRow::Section(c, _) => Some(Target::Section(*c)),
+                        DockedBrowseRow::Heading(h) => Some(Target::Heading(h)),
+                        DockedBrowseRow::Node(n) => Some(Target::Node(n.facet.clone())),
+                        DockedBrowseRow::Empty(_) => None,
+                    });
+                    match target {
+                        Some(Target::Section(c)) => {
+                            if !self.browse.panel_sections_folded.remove(&c) {
+                                self.browse.panel_sections_folded.insert(c);
+                            }
+                        }
+                        Some(Target::Heading(h)) => {
+                            if !self.browse.folded.remove(h) {
+                                self.browse.folded.insert(h);
+                            }
+                        }
+                        Some(Target::Node(facet)) => return self.choose(&facet, false),
+                        None => {}
+                    }
+                }
+            }
+            TextKey::Delete => {
+                if let Some(idx) = self.browse.panel_focused
+                    && self.browse.marked.is_none()
+                {
+                    let facet = match self.browse_docked_rows().get(idx) {
+                        Some(DockedBrowseRow::Node(n)) => Some(n.facet.clone()),
+                        _ => None,
+                    };
+                    if let Some(facet) = facet {
+                        return self.choose(&facet, true);
+                    }
+                }
+            }
+            TextKey::Insert(s) if s == "-" => {
+                if let Some(idx) = self.browse.panel_focused
+                    && self.browse.marked.is_none()
+                {
+                    let facet = match self.browse_docked_rows().get(idx) {
+                        Some(DockedBrowseRow::Node(n)) => Some(n.facet.clone()),
+                        _ => None,
+                    };
+                    if let Some(facet) = facet {
+                        return self.choose(&facet, true);
+                    }
+                }
+            }
+            _ => {}
+        }
+        PopupOutcome::Redraw
+    }
+
+    pub fn browse_docked_panel(&self, client_w_dip: f32, client_h_dip: f32) -> Option<Panel> {
+        let layout = self.browse_docked_layout(client_w_dip, client_h_dip)?;
+        let focused_panel = self.panels.focus == UiFocus::Panel(PanelId::Browse);
+        let mut p = Panel { card: layout.card, shapes: Vec::with_capacity(140) };
+        p.boxed(layout.card, 0.0, Some(Ink::Card), None);
+        let is_hovered = |hit: BrowseHit| self.browse.hovered == Some(hit);
+        let marked = self.browse.marked.as_ref();
+        let chosen = match marked {
+            Some(tags) => Selection { tags: tags.clone(), ..Default::default() },
+            None => self.chosen(),
+        };
+        let few_tags = self.has_few_tags();
+        let rows = self.browse_docked_rows();
+        let scroll = self.browse_docked_scroll_clamped(&layout, rows.len());
+        for (idx, row) in rows.iter().enumerate() {
+            let r = DipRect::new(
+                layout.list.left,
+                layout.list.top + idx as f32 * ROW_H - scroll,
+                layout.list.width(),
+                ROW_H,
+            );
+            if r.bottom < layout.list.top || r.top > layout.list.bottom {
+                continue;
+            }
+            let is_focused = focused_panel && self.browse.panel_focused == Some(idx);
+            match row {
+                DockedBrowseRow::Section(col, caption) => {
+                    let hovered = is_hovered(BrowseHit::Section(*col));
+                    if hovered || is_focused {
+                        let fill = hovered.then_some(Ink::Hover);
+                        let stroke = is_focused.then_some((Ink::AccentBorder, 1.0));
+                        p.boxed(DipRect::new(r.left, r.top + 1.0, r.width(), ROW_H - 2.0), 4.0, fill, stroke);
+                    }
+                    let arrow = if self.browse.panel_sections_folded.contains(col) { "▸" } else { "▾" };
+                    p.text(DipRect::new(r.left + 2.0, r.top, 14.0, ROW_H), arrow, TextStyle::SmallCenter, Ink::Muted);
+                    p.text(DipRect::new(r.left + 16.0, r.top, r.width() - 20.0, ROW_H), *caption, TextStyle::Small, Ink::Dim);
+                }
+                DockedBrowseRow::Empty(msg) => {
+                    p.text(DipRect::new(r.left + 16.0, r.top, r.width() - 20.0, ROW_H), *msg, TextStyle::Small, Ink::Dim);
+                }
+                DockedBrowseRow::Heading(heading) => {
+                    self.browse_heading(&mut p, r, heading, is_focused);
+                }
+                DockedBrowseRow::Node(node) => {
+                    let filter = &self.folder_index.filter;
+                    let state = match &node.facet {
+                        Facet::Label(n) if filter.is_checked(FilterOption::Label(*n)) => Mark::Included,
+                        Facet::Label(n) if filter.not.contains(&FilterOption::Label(*n)) => Mark::Excluded,
+                        facet if chosen.contains(facet) => Mark::Included,
+                        facet if chosen.excludes(facet) => Mark::Excluded,
+                        _ => Mark::Off,
+                    };
+                    self.browse_entry(
+                        &mut p,
+                        r,
+                        node,
+                        state,
+                        self.is_expanded(&node.facet, few_tags),
+                        is_focused,
+                    );
+                }
+            }
+        }
+        // Scrollbar inside list
+        let content_h = rows.len() as f32 * ROW_H + 8.0;
+        if content_h > layout.list.height() && layout.list.height() > 20.0 {
+            let max_s = (content_h - layout.list.height()).max(1.0);
+            let share = (layout.list.height() / content_h).clamp(0.1, 1.0);
+            let thumb_h = (layout.list.height() * share).max(20.0);
+            let part = (scroll / max_s).clamp(0.0, 1.0);
+            let ty = layout.list.top + (layout.list.height() - thumb_h) * part;
+            p.boxed(DipRect::new(layout.card.right - 5.0, ty, 3.0, thumb_h), 1.5, Some(Ink::Border), None);
+        }
+        // Cover scrolled rows under title & sub-header & footer
+        let head_h = layout.list.top - layout.card.top;
+        p.boxed(DipRect::new(layout.card.left, layout.card.top, layout.card.width(), head_h), 0.0, Some(Ink::Card), None);
+        let title_left = layout.card.left + 12.0;
+        let title_w = (layout.clear.left - title_left - 6.0).max(20.0);
+        let place = self.library.as_ref().and_then(|l| {
+            let folder = l.selection.folder.as_ref().map(|f| folder_name(f));
+            folder.or_else(|| l.selection.album.clone())
+        });
+        let title_text = match place {
+            _ if marked.is_some() => "Edit tags".to_string(),
+            Some(place) => format!("Browse: {place}"),
+            None => "Browse".to_string(),
+        };
+        p.text(
+            DipRect::new(title_left, layout.card.top + 6.0, title_w, 24.0),
+            fit(&title_text, TextStyle::Title, title_w, self.config.long_names),
+            TextStyle::Title,
+            Ink::Text,
+        );
+        if marked.is_some() {
+            p.pill(layout.clear, false, is_hovered(BrowseHit::Clear));
+            p.text(layout.clear, "Done", TextStyle::SmallCenter, Ink::Text);
+        } else {
+            p.clear_button(layout.clear, self.is_browse_active(), is_hovered(BrowseHit::Clear));
+        }
+        let close_hov = self.panels.close_hovered == Some(PanelId::Browse);
+        if close_hov {
+            p.boxed(layout.close, 4.0, Some(Ink::Hover), None);
+        }
+        p.text(layout.close, "✕", TextStyle::SmallCenter, if close_hov { Ink::Text } else { Ink::Muted });
+        if let Some(r) = layout.edit {
+            let hovered = is_hovered(BrowseHit::EditTags);
+            p.pill(r, false, hovered);
+            p.text(r, "Edit", TextStyle::SmallCenter, if hovered { Ink::Text } else { Ink::Muted });
+        }
+        if let Some(r) = layout.all_tags {
+            let hovered = is_hovered(BrowseHit::AllTags);
+            let all = self.chosen().all_tags;
+            p.pill(r, all, hovered);
+            let ink = if all || hovered { Ink::Text } else { Ink::Muted };
+            p.text(r, if all { "All of these" } else { "Any of these" }, TextStyle::SmallCenter, ink);
+        }
+        if let (Some([rename, delete]), Some(marked)) = (layout.buttons, marked) {
+            let label = if marked.len() > 1 { "Merge…" } else { "Rename…" };
+            for (r, label, hit) in [
+                (rename, label, BrowseHit::RenameTags),
+                (delete, "Delete…", BrowseHit::DeleteTags),
+            ] {
+                let is_on = !marked.is_empty();
+                p.pill(r, false, is_on && is_hovered(hit));
+                p.text(r, label, TextStyle::SmallCenter, if is_on { Ink::Text } else { Ink::Dim });
+            }
+        }
+        p.boxed(
+            DipRect::new(layout.card.left, layout.list.bottom, layout.card.width(), layout.card.bottom - layout.list.bottom),
+            0.0,
+            Some(Ink::Card),
+            None,
+        );
+        let unknown = self.library.as_ref().map_or(0, |l| l.unknown);
+        let hint = match &self.browse.hovered {
+            _ if marked.is_some() => "Mark tags to rename, merge, or delete".to_string(),
+            Some(BrowseHit::Node(facet) | BrowseHit::Exclude(facet)) if !chosen.excludes(facet) => {
+                format!("{} or “not” excludes", self.config.exclude_click.label())
+            }
+            _ if unknown == 1 => "1 unreadable file left out".to_string(),
+            _ if unknown > 1 => format!("{unknown} unreadable files left out"),
+            _ => format!("{} excludes", self.config.exclude_click.label()),
+        };
+        p.text(
+            layout.footer,
+            fit(&hint, TextStyle::Small, layout.footer.width(), self.config.long_names),
+            TextStyle::Small,
+            Ink::Dim,
+        );
+        let edge_x = match layout.side {
+            PanelSide::Left => layout.card.right - 1.0,
+            PanelSide::Right => layout.card.left,
+        };
+        p.boxed(DipRect::new(edge_x, layout.card.top, 1.0, layout.card.height()), 0.0, Some(Ink::Border), None);
+        if focused_panel {
+            p.boxed(DipRect::new(layout.card.left, layout.card.top, layout.card.width(), 2.0), 0.0, Some(Ink::AccentBorder), None);
+        }
+        Some(p)
     }
 
     // ------------------------------------------------------------------------
@@ -1179,5 +1767,56 @@ mod tests {
             s,
             crate::core::paint::Shape::Box { stroke: Some((Ink::AccentBorder, _)), .. }
         )));
+    }
+
+    #[test]
+    fn browse_docks_as_side_panel_in_grids_and_stays_open_for_filtering() {
+        let worker = MetadataWorker::new(RecentSelfWrite::default(), |_| {});
+        let mut core = AppCore::new(AppConfig::default(), RecentSelfWrite::default(), None, false);
+        let files = [("a.jpg", "Owl"), ("b.jpg", "Alps")];
+        for (name, tag) in files {
+            let tags = TagSet::new([tag.to_string()]);
+            core.rating_cache.insert(name.into(), ImageRatingMeta { tags, ..Default::default() });
+        }
+        let paths = files.map(|(name, _)| PathBuf::from(name)).to_vec();
+        core.folder_index.set_items(PathBuf::from("."), paths, None);
+        core.overview = Some(Box::new(crate::core::app::OverviewCore {
+            ui: crate::core::overview::OverviewState::default(),
+            thumbs: crate::core::thumbnails::ThumbnailScheduler::new(128, || {}),
+            thumb_dim: 128,
+            undo: Vec::new(),
+            ratings_left: 0,
+            rebuild_due: false,
+        }));
+        assert!(!core.is_browse_docked(), "Browse panel starts hidden by default");
+
+        // Toggling Browse in a grid docks it as a side panel instead of a modal popup.
+        core.toggle_browse(&worker);
+        assert!(core.is_browse_docked());
+        assert!(!core.is_popup_open(), "docked Browse does not block grid interactions");
+        assert!(core.browse_docked_panel(1200.0, 800.0).is_some());
+
+        // Keyboard navigation in docked Browse selects and excludes tags without closing the panel.
+        core.panels.focus = UiFocus::Panel(PanelId::Browse);
+        core.browse_docked_key(&TextKey::Down, 1200.0, 800.0); // TAGS section header
+        core.browse_docked_key(&TextKey::Down, 1200.0, 800.0); // Alps
+        assert_eq!(core.browse_docked_key(&TextKey::Enter, 1200.0, 800.0), PopupOutcome::RebuildFilter);
+        assert_eq!(core.folder_index.filter.tags, ["Alps"]);
+        assert!(core.is_browse_docked(), "stays docked after choosing a tag");
+
+        core.browse_docked_key(&TextKey::Down, 1200.0, 800.0); // Owl
+        assert_eq!(core.browse_docked_key(&TextKey::Delete, 1200.0, 800.0), PopupOutcome::RebuildFilter);
+        assert_eq!(core.folder_index.filter.not_tags, ["Owl"]);
+
+        // Esc returns focus to the grid without closing the docked panel.
+        core.browse_docked_key(&TextKey::Escape, 1200.0, 800.0);
+        assert_eq!(core.panels.focus, UiFocus::Grid);
+        assert!(core.is_browse_docked());
+
+        // Tab hides and restores Browse along with other panels.
+        assert!(core.toggle_all_panels());
+        assert!(!core.is_browse_docked());
+        assert!(core.toggle_all_panels());
+        assert!(core.is_browse_docked());
     }
 }

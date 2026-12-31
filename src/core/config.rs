@@ -28,22 +28,24 @@ pub enum PanelSide {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PanelId {
     Folders,
+    Browse,
     Properties,
 }
 
 impl PanelId {
-    pub const ALL: [Self; 2] = [Self::Folders, Self::Properties];
+    pub const ALL: [Self; 3] = [Self::Folders, Self::Browse, Self::Properties];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Folders => "Folders",
+            Self::Browse => "Browse",
             Self::Properties => "Properties",
         }
     }
 
     pub fn default_side(self) -> PanelSide {
         match self {
-            Self::Folders => PanelSide::Left,
+            Self::Folders | Self::Browse => PanelSide::Left,
             Self::Properties => PanelSide::Right,
         }
     }
@@ -51,8 +53,13 @@ impl PanelId {
     pub fn default_width(self) -> f32 {
         match self {
             Self::Folders => 236.0,
+            Self::Browse => 244.0,
             Self::Properties => 280.0,
         }
+    }
+
+    pub fn default_shown(self) -> bool {
+        !matches!(self, Self::Browse)
     }
 }
 
@@ -67,7 +74,7 @@ pub struct PanelSlot {
 
 impl PanelSlot {
     pub fn default_for(id: PanelId) -> Self {
-        Self { id, side: id.default_side(), width: id.default_width(), shown: true }
+        Self { id, side: id.default_side(), width: id.default_width(), shown: id.default_shown() }
     }
 }
 
@@ -1014,6 +1021,8 @@ pub struct AppConfig {
     pub library_remove_button: RemoveButton,
     /// Placement, width, and visibility of dockable side panels (list order is outside-in per side).
     pub panels: Vec<PanelSlot>,
+    /// Show the Properties side panel in single-image viewing mode (off by default).
+    pub viewer_properties_panel: bool,
     /// How folder names and paths are shortened in the views.
     pub long_names: LongNames,
     /// A click on the chosen folder or album takes the choice back.
@@ -1100,6 +1109,7 @@ impl Default for AppConfig {
             library_hidden_folders: Vec::new(),
             library_remove_button: RemoveButton::default(),
             panels: default_panels(),
+            viewer_properties_panel: false,
             long_names: LongNames::default(),
             library_click_deselects: false,
             ctrl_tab_skip_collapsed: true,

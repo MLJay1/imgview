@@ -1072,10 +1072,13 @@ impl AppCore {
         x: f32,
         y: f32,
     ) -> bool {
-        id == PanelId::Folders
-            && self
+        match id {
+            PanelId::Folders => self
                 .sidebar_layout(client_w_dip, client_h_dip)
-                .is_some_and(|l| l.add.contains(x, y))
+                .is_some_and(|l| l.add.contains(x, y)),
+            PanelId::Browse => self.is_browse_title_button(client_w_dip, client_h_dip, x, y),
+            PanelId::Properties => false,
+        }
     }
 
     fn sidebar_hit(&self, client_w_dip: f32, client_h_dip: f32, x: f32, y: f32) -> Option<SidebarHit> {
@@ -2140,7 +2143,7 @@ mod tests {
             (0..count).map(node).collect::<Vec<_>>()
         };
         let list = |core: &AppCore| {
-            let shapes = core.browse_panel(W, H).shapes.into_iter();
+            let shapes = core.browse_docked_panel(W, H).unwrap().shapes.into_iter();
             let texts = shapes.filter_map(|s| match s {
                 Shape::Text { rect, text, .. } if text.starts_with('L') && text != "Lens" => Some((text, rect)),
                 _ => None,
@@ -2148,16 +2151,14 @@ mod tests {
             texts.collect::<Vec<_>>()
         };
         w.core.library.as_mut().unwrap().nodes = lenses(40);
-        let (_, at) = list(&w.core)[0].clone();
-        w.core.browse_hover(W, H, at.left, at.top + 5.0);
-        w.core.browse_scroll(W, H, 30);
-        let height = w.core.browse_panel(W, H).card.height();
+        w.core.browse_docked_scroll(W, H, 30.0);
+        let height = w.core.browse_docked_panel(W, H).unwrap().card.height();
         for left in [20, 5] {
             w.core.library.as_mut().unwrap().nodes = lenses(left);
-            assert_eq!(w.core.browse_panel(W, H).card.height(), height, "it stays below the mouse");
+            assert_eq!(w.core.browse_docked_panel(W, H).unwrap().card.height(), height);
             for (label, rect) in list(&w.core) {
                 w.core.library.as_mut().unwrap().selection = Selection::default();
-                w.core.popup_click(W, H, rect.left + 2.0, rect.top + 5.0);
+                w.core.browse_docked_click(W, H, rect.left + 2.0, rect.top + 5.0);
                 assert_eq!(w.core.chosen().lenses, [label]);
             }
         }
@@ -2165,7 +2166,11 @@ mod tests {
 
     /// Clicks the entry with this text in the Browse panel or the bar above the images.
     fn click_text(core: &mut AppCore, in_panel: bool, label: &str) {
-        let panel = if in_panel { core.browse_panel(W, H) } else { core.context_panels(W, H).pop().unwrap() };
+        let panel = if in_panel {
+            core.browse_docked_panel(W, H).unwrap()
+        } else {
+            core.context_panels(W, H).pop().unwrap()
+        };
         let rect = panel.shapes.iter().find_map(|s| match s {
             Shape::Text { rect, text, .. } if text == label => Some(*rect),
             _ => None,
@@ -2173,7 +2178,7 @@ mod tests {
         let rect = rect.unwrap_or_else(|| panic!("no entry {label}: {panel:?}"));
         let (x, y) = (rect.left + 2.0, rect.top + 6.0);
         if in_panel {
-            core.popup_click(W, H, x, y);
+            core.browse_docked_click(W, H, x, y);
         } else {
             assert_eq!(core.sidebar_click(W, H, x, y, false), SidebarOutcome::RebuildFilter, "{label}");
             core.resort_shown();
@@ -2208,7 +2213,7 @@ mod tests {
         assert_eq!(bar_texts(&w.core), ["All photos"]);
         w.click("one");
         w.core.toggle_browse(&w.worker);
-        assert!(w.core.is_popup_open());
+        assert!(w.core.is_browse_docked());
         click_text(&mut w.core, true, "Animals");
         w.settle();
         assert_eq!(w.shown(), ["one/a.jpg"]);
@@ -2239,7 +2244,7 @@ mod tests {
         assert!(!w.core.is_list_narrowed());
         // Camera data is below headings that can be folded.
         let texts = |core: &AppCore| -> Vec<String> {
-            let shapes = core.browse_panel(W, H).shapes.into_iter();
+            let shapes = core.browse_docked_panel(W, H).unwrap().shapes.into_iter();
             shapes.filter_map(|s| if let Shape::Text { text, .. } = s { Some(text) } else { None }).collect()
         };
         assert!(!texts(&w.core).contains(&"Lens".to_string()));
@@ -2257,8 +2262,8 @@ mod tests {
         click_text(&mut w.core, true, "Lens");
         click_text(&mut w.core, true, "35 mm");
         assert_eq!(w.core.chosen().lenses, ["35 mm"]);
-        w.core.popup_click(W, H, 5.0, H - 100.0);
-        assert!(!w.core.is_popup_open());
+        w.core.toggle_browse(&w.worker);
+        assert!(!w.core.is_browse_docked());
     }
 
     #[test]

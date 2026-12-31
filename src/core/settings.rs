@@ -81,7 +81,9 @@ pub enum Switch {
     StackPairs,
     StackBursts,
     FoldersPanel,
+    BrowsePanel,
     PropertiesPanel,
+    ViewerPropertiesPanel,
     Toolbar,
     Sidecars,
     KeepFileDate,
@@ -115,7 +117,9 @@ impl Switch {
             Self::StackPairs => c.stack_pairs,
             Self::StackBursts => c.stack_bursts,
             Self::FoldersPanel => c.panels.iter().any(|s| s.id == PanelId::Folders && s.shown),
+            Self::BrowsePanel => c.panels.iter().any(|s| s.id == PanelId::Browse && s.shown),
             Self::PropertiesPanel => c.panels.iter().any(|s| s.id == PanelId::Properties && s.shown),
+            Self::ViewerPropertiesPanel => c.viewer_properties_panel,
             Self::Toolbar => c.toolbar_visible,
             Self::Sidecars => c.enable_xmp_sidecars,
             Self::KeepFileDate => c.preserve_mtime_on_rate,
@@ -158,11 +162,17 @@ impl Switch {
                     slot.shown = on;
                 }
             }
+            Self::BrowsePanel => {
+                if let Some(slot) = c.panels.iter_mut().find(|s| s.id == PanelId::Browse) {
+                    slot.shown = on;
+                }
+            }
             Self::PropertiesPanel => {
                 if let Some(slot) = c.panels.iter_mut().find(|s| s.id == PanelId::Properties) {
                     slot.shown = on;
                 }
             }
+            Self::ViewerPropertiesPanel => c.viewer_properties_panel = on,
             Self::Toolbar => c.toolbar_visible = on,
             Self::Sidecars => c.enable_xmp_sidecars = on,
             Self::KeepFileDate => c.preserve_mtime_on_rate = on,
@@ -193,9 +203,11 @@ pub enum SettingId {
     Slideshow,
     Checkerboard,
     HideRejectedViewing,
+    ViewerPropertiesPanel,
     // 4. Library & overview
     GridViews,
     FoldersPanel,
+    BrowsePanel,
     PropertiesPanel,
     Videos,
     StackPairs,
@@ -422,6 +434,16 @@ const SETTINGS: &[SettingSpec] = &[
         fields: &["checkerboard_transparency"],
         indented: false,
     },
+    SettingSpec {
+        id: SettingId::ViewerPropertiesPanel,
+        tab: SettingsTab::ImageView,
+        section: "Panels",
+        name: "Show Properties panel while viewing",
+        explanation: "Off by default; loads details only after stepping stops so stepping stays fast",
+        keywords: "properties inspector panel viewer exif tags sidebar",
+        fields: &["viewer_properties_panel"],
+        indented: false,
+    },
     // 4. Library & overview
     SettingSpec {
         id: SettingId::GridViews,
@@ -472,6 +494,16 @@ const SETTINGS: &[SettingSpec] = &[
         keywords: "sidebar folders panel dock left right",
         fields: &["panels"],
         indented: true,
+    },
+    SettingSpec {
+        id: SettingId::BrowsePanel,
+        tab: SettingsTab::LibraryOverview,
+        section: "Panels",
+        name: "Show Browse panel in grids",
+        explanation: "Filter by tags, dates, and camera data from a dockable side panel",
+        keywords: "browse tags dates camera sidebar panel dock left right",
+        fields: &[],
+        indented: false,
     },
     SettingSpec {
         id: SettingId::PropertiesPanel,
@@ -846,12 +878,16 @@ impl SettingId {
             Self::GalleryNames => c.gallery_filenames != d.gallery_filenames,
             Self::Slideshow => c.slideshow_interval_ms != d.slideshow_interval_ms,
             Self::Checkerboard => c.checkerboard_transparency != d.checkerboard_transparency,
+            Self::ViewerPropertiesPanel => c.viewer_properties_panel != d.viewer_properties_panel,
             Self::GridViews => c.grid_views != d.grid_views,
             Self::LibraryRemoveButton => c.library_remove_button != d.library_remove_button,
             Self::ClickDeselects => c.library_click_deselects != d.library_click_deselects,
             Self::CtrlTabSkipCollapsed => c.ctrl_tab_skip_collapsed != d.ctrl_tab_skip_collapsed,
             Self::FoldersPanel => {
                 Switch::FoldersPanel.is_on(c) != Switch::FoldersPanel.is_on(d)
+            }
+            Self::BrowsePanel => {
+                Switch::BrowsePanel.is_on(c) != Switch::BrowsePanel.is_on(d)
             }
             Self::PropertiesPanel => {
                 Switch::PropertiesPanel.is_on(c) != Switch::PropertiesPanel.is_on(d)
@@ -943,6 +979,10 @@ impl SettingId {
                 out.update_slideshow_timer = true;
             }
             Self::Checkerboard => c.checkerboard_transparency = d.checkerboard_transparency,
+            Self::ViewerPropertiesPanel => {
+                c.viewer_properties_panel = d.viewer_properties_panel;
+                out.refit = true;
+            }
             Self::GridViews => c.grid_views = d.grid_views,
             Self::LibraryRemoveButton => c.library_remove_button = d.library_remove_button,
             Self::ClickDeselects => c.library_click_deselects = d.library_click_deselects,
@@ -950,6 +990,12 @@ impl SettingId {
             Self::FoldersPanel => {
                 if let Some(slot) = c.panels.iter_mut().find(|s| s.id == PanelId::Folders) {
                     slot.shown = default_panels().iter().any(|s| s.id == PanelId::Folders && s.shown);
+                }
+                out.relayout_overview = true;
+            }
+            Self::BrowsePanel => {
+                if let Some(slot) = c.panels.iter_mut().find(|s| s.id == PanelId::Browse) {
+                    slot.shown = default_panels().iter().any(|s| s.id == PanelId::Browse && s.shown);
                 }
                 out.relayout_overview = true;
             }
@@ -1742,6 +1788,15 @@ impl Page<'_> {
             SettingId::Checkerboard => {
                 self.switch_row(c, Switch::Checkerboard, spec.name, spec.explanation, reset);
             }
+            SettingId::ViewerPropertiesPanel => {
+                self.switch_row(
+                    c,
+                    Switch::ViewerPropertiesPanel,
+                    spec.name,
+                    spec.explanation,
+                    reset,
+                );
+            }
             SettingId::GridViews => {
                 let views = [
                     ("Both", GridViews::Both),
@@ -1783,6 +1838,9 @@ impl Page<'_> {
             }
             SettingId::FoldersPanel => {
                 self.switch_row(c, Switch::FoldersPanel, spec.name, spec.explanation, reset);
+            }
+            SettingId::BrowsePanel => {
+                self.switch_row(c, Switch::BrowsePanel, spec.name, spec.explanation, reset);
             }
             SettingId::PropertiesPanel => {
                 self.switch_row(c, Switch::PropertiesPanel, spec.name, spec.explanation, reset);
@@ -2560,12 +2618,27 @@ impl AppCore {
                         self.resort_library();
                         out.relayout_overview = true;
                     }
-                    Switch::FoldersPanel | Switch::PropertiesPanel => {
+                    Switch::FoldersPanel | Switch::BrowsePanel | Switch::PropertiesPanel => {
                         if switch == Switch::PropertiesPanel {
                             self.properties.invalidate();
                             self.sync_properties();
+                        } else if switch == Switch::BrowsePanel && next {
+                            self.refresh_browse();
                         }
                         out.relayout_overview = true;
+                    }
+                    Switch::ViewerPropertiesPanel => {
+                        if next {
+                            if let Some(slot) =
+                                self.config.panels.iter_mut().find(|s| s.id == PanelId::Properties)
+                            {
+                                slot.shown = true;
+                            }
+                            self.properties.viewer_settled = true;
+                            self.properties.invalidate();
+                            self.sync_properties();
+                        }
+                        out.refit = true;
                     }
                     Switch::Sidecars => {
                         self.properties.invalidate();
@@ -2850,6 +2923,7 @@ mod tests {
                     Switch::GalleryStrip,
                     Switch::GalleryNames,
                     Switch::Checkerboard,
+                    Switch::ViewerPropertiesPanel,
                 ],
             ),
             (
@@ -2858,6 +2932,7 @@ mod tests {
                     Switch::ClickDeselects,
                     Switch::CtrlTabSkipCollapsed,
                     Switch::FoldersPanel,
+                    Switch::BrowsePanel,
                     Switch::PropertiesPanel,
                     Switch::StackPairs,
                     Switch::StackBursts,

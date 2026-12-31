@@ -6,7 +6,7 @@ use crate::core::config::{PanelId, PanelSide, PanelSlot, GRID_MIN_W, PANEL_MAX_W
 use crate::core::fit::text_width;
 use crate::core::overview::OVERVIEW_BAR_HEIGHT_DIP;
 use crate::core::paint::{Ink, Panel, TextStyle};
-use crate::core::ui::{DipRect, TOOLBAR_HEIGHT_DIP};
+use crate::core::ui::{DipRect, GALLERY_HEIGHT_DIP, TOOLBAR_HEIGHT_DIP};
 
 pub const PANEL_TITLE_H: f32 = 36.0;
 pub const PANEL_CLOSE_SIZE: f32 = 24.0;
@@ -127,7 +127,7 @@ pub fn compute_panel_layout(
 
     let max_total = (client_w - GRID_MIN_W).max(0.0);
     let total_w = |vs: &[&PanelSlot]| vs.iter().map(|s| s.width).sum::<f32>();
-    for drop_id in [PanelId::Properties, PanelId::Folders] {
+    for drop_id in [PanelId::Properties, PanelId::Browse, PanelId::Folders] {
         if total_w(&visible) <= max_total {
             break;
         }
@@ -239,7 +239,8 @@ impl AppCore {
     pub fn is_panel_available(&self, id: PanelId) -> bool {
         match id {
             PanelId::Folders => self.overview.is_some() && self.library.is_some(),
-            PanelId::Properties => self.overview.is_some(),
+            PanelId::Browse => self.overview.is_some(),
+            PanelId::Properties => self.overview.is_some() || self.config.viewer_properties_panel,
         }
     }
 
@@ -252,9 +253,13 @@ impl AppCore {
     }
 
     pub fn is_panel_visible(&self, id: PanelId) -> bool {
-        self.is_panel_available(id)
-            && !self.panels_hidden_by_tab()
-            && self.config.panels.iter().any(|s| s.id == id && s.shown)
+        if !self.is_panel_available(id) || self.panels_hidden_by_tab() {
+            return false;
+        }
+        if id == PanelId::Properties && self.overview.is_none() {
+            return self.config.viewer_properties_panel;
+        }
+        self.config.panels.iter().any(|s| s.id == id && s.shown)
     }
 
     pub fn is_dragging_panel(&self) -> bool {
@@ -267,18 +272,32 @@ impl AppCore {
 
     fn panel_bounds_y(&self, client_h_dip: f32) -> (f32, f32) {
         let top = if self.is_toolbar_shown() { TOOLBAR_HEIGHT_DIP } else { 0.0 };
-        let bottom = (client_h_dip - OVERVIEW_BAR_HEIGHT_DIP).max(top);
+        let bottom_bar = if self.overview.is_some() {
+            OVERVIEW_BAR_HEIGHT_DIP
+        } else if self.has_gallery_strip() {
+            GALLERY_HEIGHT_DIP
+        } else {
+            0.0
+        };
+        let bottom = (client_h_dip - bottom_bar).max(top);
         (top, bottom)
     }
 
     pub fn panel_layout(&self, client_w_dip: f32, client_h_dip: f32) -> PanelLayout {
         let (top, bottom) = self.panel_bounds_y(client_h_dip);
-        if self.overview.is_none() || self.compare.is_some() {
+        if self.compare.is_some() {
             return PanelLayout::empty(client_w_dip, top, bottom);
         }
+        let in_viewer = self.overview.is_none();
         compute_panel_layout(
             &self.config.panels,
-            |id| self.is_panel_available(id),
+            |id| {
+                if in_viewer {
+                    id == PanelId::Properties && self.config.viewer_properties_panel
+                } else {
+                    self.is_panel_available(id)
+                }
+            },
             self.panels_hidden_by_tab(),
             client_w_dip,
             client_h_dip,
@@ -293,7 +312,7 @@ impl AppCore {
 
     /// Free horizontal span `(left, right)` between docked panels.
     pub fn grid_center_bounds(&self, client_w_dip: f32, client_h_dip: f32) -> (f32, f32) {
-        if self.overview.is_some() && self.compare.is_none() {
+        if self.compare.is_none() {
             let layout = self.panel_layout(client_w_dip, client_h_dip);
             (layout.left_edge, layout.right_edge)
         } else {
@@ -303,6 +322,24 @@ impl AppCore {
 
     /// Explicit show/hide for one panel. Clears any Tab-hide snapshot so state stays consistent.
     pub fn set_panel_shown(&mut self, id: PanelId, shown: bool) {
+        if id == PanelId::Properties && self.overview.is_none() {
+            self.panels.tab_hidden = None;
+            self.config.viewer_properties_panel = shown;
+            if shown && let Some(slot) = self.panel_slot_mut(PanelId::Properties) {
+                slot.shown = true;
+            }
+            if !shown && self.panels.focus == UiFocus::Panel(PanelId::Properties) {
+                self.panels.focus = UiFocus::Grid;
+                self.properties.blur_tag_input();
+            }
+            self.save_config();
+            if shown {
+                self.properties.viewer_settled = true;
+                self.properties.invalidate();
+                self.sync_properties();
+            }
+            return;
+        }
         if let Some(saved) = self.panels.tab_hidden.take() {
             for slot in &mut self.config.panels {
                 if saved.contains(&slot.id) {
@@ -315,6 +352,9 @@ impl AppCore {
         }
         if !shown && self.panels.focus == UiFocus::Panel(id) {
             self.panels.focus = UiFocus::Grid;
+            if id == PanelId::Properties {
+                self.properties.blur_tag_input();
+            }
         }
         self.save_config();
         if id == PanelId::Properties && shown {
@@ -324,6 +364,15 @@ impl AppCore {
     }
 
     pub fn toggle_panel(&mut self, id: PanelId) {
+        if id == PanelId::Properties && self.overview.is_none() {
+            let show = if self.panels.tab_hidden.is_some() {
+                true
+            } else {
+                !self.config.viewer_properties_panel
+            };
+            self.set_panel_shown(id, show);
+            return;
+        }
         let show = if self.panels.tab_hidden.is_some() {
             true
         } else {
@@ -371,14 +420,13 @@ impl AppCore {
         y: f32,
         double: bool,
     ) -> PanelMouseOutcome {
-        if self.settings.open
-            || self.is_menu_open()
-            || self.compare.is_some()
-            || self.overview.is_none()
-        {
+        if self.settings.open || self.is_menu_open() || self.compare.is_some() {
             return PanelMouseOutcome::Outside;
         }
         let layout = self.panel_layout(client_w_dip, client_h_dip);
+        if layout.panels.is_empty() {
+            return PanelMouseOutcome::Outside;
+        }
 
         // Resize edges take priority because they straddle panel borders.
         if let Some(p) = layout.panels.iter().find(|p| p.resize_edge.contains(x, y)) {
@@ -403,7 +451,10 @@ impl AppCore {
             return PanelMouseOutcome::Handled;
         }
 
-        if let Some(p) = layout.panels.iter().find(|p| p.title_rect.contains(x, y)) {
+        if let Some(p) = layout.panels.iter().find(|p| {
+            p.title_rect.contains(x, y)
+                && !self.is_panel_title_button(p.id, client_w_dip, client_h_dip, x, y)
+        }) {
             self.panels.focus = UiFocus::Panel(p.id);
             self.panels.drag = Some(PanelDrag::Move {
                 id: p.id,
@@ -761,8 +812,8 @@ mod tests {
         let before = AppConfig { panels: default_panels(), ..Default::default() };
         let mut one = before.clone();
         let mut two = before.clone();
-        one.panels[0].width = 320.0;
-        two.panels[1].shown = false;
+        one.panels.iter_mut().find(|s| s.id == PanelId::Folders).unwrap().width = 320.0;
+        two.panels.iter_mut().find(|s| s.id == PanelId::Properties).unwrap().shown = false;
         let merged = two.merged_into(&one, &before);
         let folders = merged.panels.iter().find(|s| s.id == PanelId::Folders).unwrap();
         let props = merged.panels.iter().find(|s| s.id == PanelId::Properties).unwrap();

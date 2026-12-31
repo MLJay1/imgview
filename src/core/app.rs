@@ -33,7 +33,7 @@ use crate::core::overview::{
     status_text, FileOp, FileOpKind, OverviewBar, OverviewFrame, OverviewGrid, OverviewHit, OverviewState, RatingEdit,
     MAX_BLOCKING_RATING_READS, OVERVIEW_BAR_HEIGHT_DIP, OVERVIEW_CARD_WIDTHS,
 };
-use crate::core::paint::{filter_menu_panel, sort_menu_panel, Panel};
+use crate::core::paint::{filter_menu_panel, sort_menu_panel, Ink, Panel};
 use crate::core::panels::{PanelsState, UiFocus};
 use crate::core::popup::TaskSender;
 use crate::core::properties::PropertiesState;
@@ -809,10 +809,12 @@ impl AppCore {
     /// The open popups, described for the renderer.
     pub fn panels(&self, client_w_dip: f32, client_h_dip: f32) -> Vec<Panel> {
         let mut panels = self.context_panels(client_w_dip, client_h_dip);
+        panels.extend(self.marquee_panel(client_w_dip, client_h_dip));
         if let Some(compare) = self.compare_panel(client_w_dip, client_h_dip) {
             panels.push(compare);
         } else {
             panels.extend(self.sidebar_panel(client_w_dip, client_h_dip));
+            panels.extend(self.browse_docked_panel(client_w_dip, client_h_dip));
             panels.extend(self.properties_panel(client_w_dip, client_h_dip));
         }
         if self.filter_menu.open {
@@ -831,7 +833,7 @@ impl AppCore {
                 &self.config,
             ));
         }
-        if self.browse.open {
+        if self.browse.open && self.overview.is_none() {
             panels.push(self.browse_panel(client_w_dip, client_h_dip));
         }
         if self.tag_picker.open {
@@ -875,6 +877,7 @@ impl AppCore {
         let mut changed = self.toast_hover(client_w_dip, client_h_dip, x, y);
         changed |= self.empty_show_rejected_hover(client_w_dip, client_h_dip, x, y);
         changed |= self.properties_hover(client_w_dip, client_h_dip, x, y);
+        changed |= self.browse_docked_hover(client_w_dip, client_h_dip, x, y);
         if self.sort_menu.open {
             let hit = hit_test_sort_menu(&self.sort_menu_layout(client_w_dip, client_h_dip), x, y);
             changed |= std::mem::replace(&mut self.sort_menu.hovered_hit, hit) != hit;
@@ -884,7 +887,7 @@ impl AppCore {
                 hit_test_filter_menu(&self.filter_menu_layout(client_w_dip, client_h_dip), x, y);
             changed |= std::mem::replace(&mut self.filter_menu.hovered_hit, hit) != hit;
         }
-        if self.browse.open {
+        if self.browse.open && self.overview.is_none() {
             changed |= self.browse_hover(client_w_dip, client_h_dip, x, y);
         }
         if self.tag_picker.open {
@@ -935,7 +938,9 @@ impl AppCore {
             self.folder_index.filter.choose(option, true);
             return true;
         }
-        self.overview.is_some() && self.exclude_in_sidebar(client_w_dip, client_h_dip, x, y)
+        self.overview.is_some()
+            && (self.exclude_in_sidebar(client_w_dip, client_h_dip, x, y)
+                || self.exclude_in_browse(client_w_dip, client_h_dip, x, y))
     }
 
     /// Handles a click while the filter dropdown is open; `true` if the visible images change.
@@ -1002,6 +1007,70 @@ impl AppCore {
             self.folder_index.items.len(),
             self.config.overview_card_size,
         )
+    }
+
+    pub fn is_marquee_selecting(&self) -> bool {
+        self.overview.as_ref().is_some_and(|ov| ov.ui.marquee.is_some())
+    }
+
+    /// Updates an active rubber-band selection drag. Returns `(redraw, needs_auto_scroll)`.
+    pub fn update_marquee(
+        &mut self,
+        client_w_dip: f32,
+        client_h_dip: f32,
+        x_dip: f32,
+        y_dip: f32,
+    ) -> (bool, bool) {
+        let grid = self.overview_grid(client_w_dip, client_h_dip);
+        let items = &self.folder_index.items;
+        let Some(ov) = self.overview.as_mut() else {
+            return (false, false);
+        };
+        let res = ov.ui.update_marquee(items, &grid, x_dip, y_dip);
+        if res.0 {
+            self.sync_properties();
+        }
+        res
+    }
+
+    /// Advances marquee auto-scroll while pointer is held near the top or bottom edge.
+    pub fn marquee_tick(&mut self, client_w_dip: f32, client_h_dip: f32) -> bool {
+        let grid = self.overview_grid(client_w_dip, client_h_dip);
+        let items = &self.folder_index.items;
+        let Some(ov) = self.overview.as_mut() else {
+            return false;
+        };
+        let changed = ov.ui.tick_marquee(items, &grid);
+        if changed {
+            self.sync_properties();
+        }
+        changed
+    }
+
+    pub fn finish_marquee(&mut self) -> bool {
+        let finished = self.overview.as_mut().is_some_and(|ov| ov.ui.finish_marquee());
+        if finished {
+            self.sync_properties();
+        }
+        finished
+    }
+
+    pub fn cancel_marquee(&mut self) -> bool {
+        let cancelled = self.overview.as_mut().is_some_and(|ov| ov.ui.cancel_marquee());
+        if cancelled {
+            self.sync_properties();
+        }
+        cancelled
+    }
+
+    fn marquee_panel(&self, client_w_dip: f32, client_h_dip: f32) -> Option<Panel> {
+        let ov = self.overview.as_ref()?;
+        let marquee = ov.ui.marquee.as_ref()?;
+        let grid = self.overview_grid(client_w_dip, client_h_dip);
+        let rect = marquee.screen_rect(&grid, ov.ui.scroll_y_dip)?;
+        let mut p = Panel { card: grid.area, shapes: Vec::with_capacity(1) };
+        p.boxed(rect, 2.0, Some(Ink::Accent), Some((Ink::AccentBorder, 1.25)));
+        Some(p)
     }
 
     /// What the mouse points at in the grid.

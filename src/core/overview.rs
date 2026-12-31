@@ -183,15 +183,21 @@ impl OverviewGrid {
 
     /// Indices of all cards at least partly on screen.
     pub fn visible_range(&self, scroll_y: f32) -> Range<usize> {
-        let (stride, bottom) = (self.row_stride(), scroll_y + self.area.height());
+        self.indices_in_content_y(scroll_y, scroll_y + self.area.height())
+    }
+
+    /// Indices of all cards whose vertical span overlaps `[top_y, bottom_y]` in content coordinates
+    /// (`y - area.top + scroll_y`).
+    pub fn indices_in_content_y(&self, top_y: f32, bottom_y: f32) -> Range<usize> {
+        let (stride, top_y, bottom_y) = (self.row_stride(), top_y.min(bottom_y), top_y.max(bottom_y));
         // The last group whose cards begin above `y`, and how far it is from there to `y`.
         let group_at = |y: f32| {
             let at = self.groups.partition_point(|g| g.cards_top <= y).saturating_sub(1);
             (&self.groups[at], (y - self.groups[at].cards_top).max(0.0))
         };
-        let (group, below) = group_at(bottom);
+        let (group, below) = group_at(bottom_y);
         let end = (group.start + (below / stride).ceil() as usize * self.cols).min(group.end);
-        let (group, above) = group_at(scroll_y);
+        let (group, above) = group_at(top_y.max(0.0));
         let start = (group.start + (above / stride).floor() as usize * self.cols).min(group.end);
         start.min(end)..end
     }
@@ -422,6 +428,68 @@ pub struct OverviewFrame<'a> {
     pub dim_all_rejected: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarqueeMode {
+    Replace,
+    Add,
+    Toggle,
+}
+
+/// Active rubber-band (marquee) selection drag in a grid.
+#[derive(Debug, Clone)]
+pub struct MarqueeSelection {
+    /// Anchor in grid content coordinates: `(x_dip, y_dip - area.top + scroll_y_dip)`.
+    pub anchor_x: f32,
+    pub anchor_content_y: f32,
+    /// Current pointer position in window DIPs.
+    pub current_x: f32,
+    pub current_y: f32,
+    pub mode: MarqueeMode,
+    /// Becomes `true` once the pointer moves past the drag threshold.
+    pub active: bool,
+    /// Selection snapshot taken on mouse-down, so shrinking or cancelling restores it cleanly.
+    pub baseline: HashSet<PathBuf>,
+}
+
+impl MarqueeSelection {
+    const THRESHOLD: f32 = 4.0;
+    const EDGE_ZONE: f32 = 24.0;
+
+    /// Clamped screen-space rectangle of the selection box while active.
+    pub fn screen_rect(&self, grid: &OverviewGrid, scroll_y_dip: f32) -> Option<DipRect> {
+        if !self.active {
+            return None;
+        }
+        let y1 = grid.area.top + self.anchor_content_y - scroll_y_dip;
+        let y2 = self.current_y;
+        let left = self.anchor_x.min(self.current_x).clamp(grid.area.left, grid.area.right);
+        let right = self.anchor_x.max(self.current_x).clamp(grid.area.left, grid.area.right);
+        let top = y1.min(y2).clamp(grid.area.top, grid.area.bottom);
+        let bottom = y1.max(y2).clamp(grid.area.top, grid.area.bottom);
+        Some(DipRect::new(left, top, (right - left).max(1.0), (bottom - top).max(1.0)))
+    }
+
+    /// Auto-scroll step in DIPs per tick when pointer is near/outside the top or bottom edge.
+    pub fn edge_scroll_delta(&self, grid: &OverviewGrid) -> f32 {
+        if !self.active {
+            return 0.0;
+        }
+        if self.current_y < grid.area.top + Self::EDGE_ZONE {
+            let depth = (grid.area.top + Self::EDGE_ZONE - self.current_y).clamp(4.0, 80.0);
+            -depth * 0.45
+        } else if self.current_y > grid.area.bottom - Self::EDGE_ZONE {
+            let depth = (self.current_y - (grid.area.bottom - Self::EDGE_ZONE)).clamp(4.0, 80.0);
+            depth * 0.45
+        } else {
+            0.0
+        }
+    }
+}
+
+fn rects_intersect(a: DipRect, b: DipRect) -> bool {
+    a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
+}
+
 /// Selection, keyboard cursor and scroll position of the open overview.
 #[derive(Debug, Default)]
 pub struct OverviewState {
@@ -429,6 +497,8 @@ pub struct OverviewState {
     pub hovered: Option<OverviewHit>,
     /// Pointer offset inside the scrollbar thumb while it is being dragged.
     pub scrollbar_grab: Option<f32>,
+    /// Active rubber-band selection drag from empty grid space.
+    pub marquee: Option<MarqueeSelection>,
     /// Always a subset of the images the filter shows, so nothing hidden is ever acted on.
     selected: HashSet<PathBuf>,
     cursor: Option<(usize, PathBuf)>,
@@ -720,6 +790,150 @@ impl OverviewState {
         if let Some(grab) = self.scrollbar_grab {
             self.scroll_y_dip = grid.scroll_from_thumb_top(y - grab);
         }
+    }
+
+    /// Starts a rubber-band selection drag from empty space inside `grid.area`.
+    pub fn begin_marquee(
+        &mut self,
+        grid: &OverviewGrid,
+        x_dip: f32,
+        y_dip: f32,
+        ctrl: bool,
+        shift: bool,
+    ) -> bool {
+        if !grid.area.contains(x_dip, y_dip) {
+            return false;
+        }
+        let mode = if ctrl {
+            MarqueeMode::Toggle
+        } else if shift {
+            MarqueeMode::Add
+        } else {
+            MarqueeMode::Replace
+        };
+        if mode == MarqueeMode::Replace {
+            self.clear_selection();
+        }
+        self.marquee = Some(MarqueeSelection {
+            anchor_x: x_dip,
+            anchor_content_y: y_dip - grid.area.top + self.scroll_y_dip,
+            current_x: x_dip,
+            current_y: y_dip,
+            mode,
+            active: false,
+            baseline: self.selected.clone(),
+        });
+        true
+    }
+
+    /// Updates an active rubber-band selection drag. Returns `(redraw, needs_auto_scroll)`.
+    pub fn update_marquee(
+        &mut self,
+        items: &[PathBuf],
+        grid: &OverviewGrid,
+        x_dip: f32,
+        y_dip: f32,
+    ) -> (bool, bool) {
+        let Some(m) = self.marquee.as_mut() else {
+            return (false, false);
+        };
+        m.current_x = x_dip;
+        m.current_y = y_dip;
+        if !m.active {
+            let anchor_y = grid.area.top + m.anchor_content_y - self.scroll_y_dip;
+            if (x_dip - m.anchor_x).hypot(y_dip - anchor_y) < MarqueeSelection::THRESHOLD {
+                return (false, false);
+            }
+            m.active = true;
+        }
+        let needs_scroll = m.edge_scroll_delta(grid).abs() > 0.0;
+        self.apply_marquee_selection(items, grid);
+        (true, needs_scroll)
+    }
+
+    /// Advances marquee auto-scroll while the pointer is held near the top or bottom edge.
+    pub fn tick_marquee(&mut self, items: &[PathBuf], grid: &OverviewGrid) -> bool {
+        let delta = self.marquee.as_ref().map_or(0.0, |m| m.edge_scroll_delta(grid));
+        if delta == 0.0 {
+            return false;
+        }
+        let before = self.scroll_y_dip;
+        self.scroll_y_dip = (self.scroll_y_dip + delta).clamp(0.0, grid.max_scroll());
+        if (self.scroll_y_dip - before).abs() <= f32::EPSILON {
+            return false;
+        }
+        self.apply_marquee_selection(items, grid);
+        true
+    }
+
+    fn apply_marquee_selection(&mut self, items: &[PathBuf], grid: &OverviewGrid) {
+        let Some(m) = self.marquee.as_ref().filter(|m| m.active) else {
+            return;
+        };
+        let cur_content_y = (m.current_y - grid.area.top + self.scroll_y_dip).max(0.0);
+        let y_min = m.anchor_content_y.min(cur_content_y);
+        let y_max = m.anchor_content_y.max(cur_content_y);
+        let x_min = m.anchor_x.min(m.current_x);
+        let x_max = m.anchor_x.max(m.current_x);
+        let content_box = DipRect::new(x_min, y_min, (x_max - x_min).max(1.0), (y_max - y_min).max(1.0));
+        let mut hit = HashSet::new();
+        let mut last_hit = None;
+        for i in grid.indices_in_content_y(y_min, y_max) {
+            let card = grid.card(i, 0.0).card_rect;
+            let card_content = DipRect::new(
+                card.left,
+                card.top - grid.area.top,
+                card.width(),
+                card.height(),
+            );
+            if rects_intersect(card_content, content_box)
+                && let Some(path) = items.get(i)
+            {
+                hit.insert(path.clone());
+                last_hit = Some(i);
+            }
+        }
+        self.select_all_for = None;
+        self.selected = match m.mode {
+            MarqueeMode::Replace => hit,
+            MarqueeMode::Add => {
+                let mut next = m.baseline.clone();
+                next.extend(hit);
+                next
+            }
+            MarqueeMode::Toggle => {
+                let mut next = m.baseline.clone();
+                for path in hit {
+                    if !next.remove(&path) {
+                        next.insert(path);
+                    }
+                }
+                next
+            }
+        };
+        if let Some(idx) = last_hit {
+            self.set_cursor(items, idx);
+        } else {
+            self.bump_gen();
+        }
+    }
+
+    /// Finishes an active rubber-band drag, keeping the resulting selection.
+    pub fn finish_marquee(&mut self) -> bool {
+        self.marquee.take().is_some()
+    }
+
+    /// Cancels an active rubber-band drag (`Esc`), restoring the selection from before the drag.
+    pub fn cancel_marquee(&mut self) -> bool {
+        let Some(m) = self.marquee.take() else {
+            return false;
+        };
+        if m.active {
+            self.selected = m.baseline;
+            self.select_all_for = None;
+            self.bump_gen();
+        }
+        true
     }
 }
 
@@ -1400,6 +1614,43 @@ mod tests {
         s.set_cursor(&items, 7);
         s.go_to_awaited(&items, Some(250), &g);
         assert_eq!(s.cursor(), Some(7), "someone already moved");
+    }
+
+    #[test]
+    fn marquee_selection_handles_replace_add_toggle_scroll_and_cancel() {
+        let items: Vec<PathBuf> = (0..12).map(|i| PathBuf::from(format!("{i}.jpg"))).collect();
+        let grid = OverviewGrid::new(0.0, 800.0, 600.0, 0.0, 2, items.len(), false);
+        let mut s = OverviewState::default();
+        let c0 = grid.card(0, 0.0).card_rect;
+        let c1 = grid.card(1, 0.0).card_rect;
+
+        // Replace mode: drag from empty gap above card 0 across cards 0 and 1.
+        assert!(s.begin_marquee(&grid, 2.0, 2.0, false, false));
+        let (redraw, _) = s.update_marquee(&items, &grid, c1.left + 10.0, c1.top + 10.0);
+        assert!(redraw);
+        assert!(s.is_selected(&items[0]) && s.is_selected(&items[1]));
+        assert_eq!(s.selected_count(), 2);
+        assert!(s.marquee.as_ref().unwrap().screen_rect(&grid, 0.0).is_some());
+        assert!(s.finish_marquee());
+
+        // Shift+drag (Add): keeps existing selection and adds card 2.
+        let c2 = grid.card(2, 0.0).card_rect;
+        assert!(s.begin_marquee(&grid, c2.left - 4.0, c2.top - 4.0, false, true));
+        s.update_marquee(&items, &grid, c2.left + 10.0, c2.top + 10.0);
+        assert!(s.is_selected(&items[0]) && s.is_selected(&items[1]) && s.is_selected(&items[2]));
+        assert_eq!(s.selected_count(), 3);
+        assert!(s.finish_marquee());
+
+        // Ctrl+drag (Toggle): flips card 0 off and card 3 on.
+        let c3 = grid.card(3, 0.0).card_rect;
+        assert!(s.begin_marquee(&grid, c0.left - 2.0, c0.top - 2.0, true, false));
+        s.update_marquee(&items, &grid, c3.left + 10.0, c3.top + 10.0);
+        assert!(!s.is_selected(&items[0]));
+        assert!(s.is_selected(&items[3]));
+        // Esc cancels and restores prior 3-item selection.
+        assert!(s.cancel_marquee());
+        assert!(s.is_selected(&items[0]) && !s.is_selected(&items[3]));
+        assert_eq!(s.selected_count(), 3);
     }
 
     #[test]

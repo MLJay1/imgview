@@ -6,7 +6,7 @@
 use crate::core::app::AppCore;
 use crate::core::config::{PanelId, PanelSide};
 use crate::core::dates::file_date;
-use crate::core::decode::{read_capture_info, read_image_dimensions};
+use crate::core::decode::{read_capture_info, read_image_dimensions, ExifDetails};
 use crate::core::fit::{fit, text_width};
 use crate::core::metadata::{
     supports_embedded_metadata, ImageRatingMeta, PICK_ACCEPTED, PICK_REJECTED,
@@ -81,6 +81,8 @@ pub struct FileDetailsSummary {
     pub sized_count: usize,
     pub folder_name: FieldSum,
     pub single_folder_path: Option<PathBuf>,
+    /// Pre-formatted EXIF strings from `ImageMeta` in single-image viewer (zero disk I/O).
+    pub viewer_exif: Option<ExifDetails>,
 }
 
 /// Reply from `CatalogWorker::summarize` for a Library selection.
@@ -199,6 +201,7 @@ impl DetailsAccumulator {
             sized_count: self.sized_count,
             folder_name,
             single_folder_path,
+            viewer_exif: None,
         }
     }
 }
@@ -424,6 +427,10 @@ pub struct PropertiesState {
     suggestion_idx: usize,
     /// Cache key `(selection_gen, rating_gen, is_library, items_len, sidecars)` to avoid redundant rebuilds.
     cache_key: Option<(u64, u64, bool, usize, bool)>,
+    /// Cache key for single-image viewer Properties.
+    viewer_cache_key: Option<(Option<PathBuf>, u64, bool, bool)>,
+    /// True once stepping has stopped in the single-image viewer (or the user toggled Properties on).
+    pub(crate) viewer_settled: bool,
     /// Latest Library `CatalogWorker::summarize` query ID (older replies are discarded).
     library_query_id: u64,
     /// In-memory header cache for Folder Overview, cleared when the folder changes/closes.
@@ -443,8 +450,13 @@ impl PropertiesState {
         self.blur_tag_input();
     }
 
+    pub(crate) fn viewer_settled(&self) -> bool {
+        self.viewer_settled
+    }
+
     pub fn invalidate(&mut self) {
         self.cache_key = None;
+        self.viewer_cache_key = None;
     }
 
     pub fn blur_tag_input(&mut self) {
@@ -554,34 +566,55 @@ fn detail_rows(d: &FileDetailsSummary, target_count: usize) -> Vec<(&'static str
     if let Some(date) = format_date_range(d.date_min.as_deref(), d.date_max.as_deref()) {
         rows.push(("Date", date, None));
     }
-    match &d.camera {
-        FieldSum::Single(c) => rows.push(("Camera", c.clone(), None)),
-        FieldSum::Many(n) => rows.push(("Camera", format!("{n} cameras"), None)),
-        FieldSum::None => {}
-    }
-    match &d.lens {
-        FieldSum::Single(l) => rows.push(("Lens", l.clone(), None)),
-        FieldSum::Many(n) => rows.push(("Lens", format!("{n} lenses"), None)),
-        FieldSum::None => {}
-    }
-    if let Some((lo, hi)) = d.iso {
-        let s = if lo == hi { format!("{lo}") } else { format!("{lo}–{hi}") };
-        rows.push(("ISO", s, None));
-    }
-    if let Some((lo, hi)) = d.aperture {
-        let s = if lo == hi {
-            format_aperture_tenths(lo)
-        } else {
-            format!("{}–{}", format_aperture_tenths(lo), format_aperture_tenths(hi))
-        };
-        rows.push(("Aperture", s, None));
-    }
-    if let Some((lo, hi)) = d.shutter {
-        rows.push(("Shutter", format_shutter_range(lo, hi), None));
-    }
-    if let Some((lo, hi)) = d.focal_length {
-        let s = if lo == hi { format!("{lo} mm") } else { format!("{lo}–{hi} mm") };
-        rows.push(("Focal", s, None));
+    if let Some(ve) = &d.viewer_exif {
+        if let Some(c) = &ve.camera {
+            rows.push(("Camera", c.clone(), None));
+        }
+        if let Some(l) = &ve.lens {
+            rows.push(("Lens", l.clone(), None));
+        }
+        if let Some(iso) = &ve.iso {
+            rows.push(("ISO", iso.clone(), None));
+        }
+        if let Some(ap) = &ve.aperture {
+            rows.push(("Aperture", ap.clone(), None));
+        }
+        if let Some(sh) = &ve.shutter {
+            rows.push(("Shutter", sh.clone(), None));
+        }
+        if let Some(fl) = &ve.focal_length {
+            rows.push(("Focal", fl.clone(), None));
+        }
+    } else {
+        match &d.camera {
+            FieldSum::Single(c) => rows.push(("Camera", c.clone(), None)),
+            FieldSum::Many(n) => rows.push(("Camera", format!("{n} cameras"), None)),
+            FieldSum::None => {}
+        }
+        match &d.lens {
+            FieldSum::Single(l) => rows.push(("Lens", l.clone(), None)),
+            FieldSum::Many(n) => rows.push(("Lens", format!("{n} lenses"), None)),
+            FieldSum::None => {}
+        }
+        if let Some((lo, hi)) = d.iso {
+            let s = if lo == hi { format!("{lo}") } else { format!("{lo}–{hi}") };
+            rows.push(("ISO", s, None));
+        }
+        if let Some((lo, hi)) = d.aperture {
+            let s = if lo == hi {
+                format_aperture_tenths(lo)
+            } else {
+                format!("{}–{}", format_aperture_tenths(lo), format_aperture_tenths(hi))
+            };
+            rows.push(("Aperture", s, None));
+        }
+        if let Some((lo, hi)) = d.shutter {
+            rows.push(("Shutter", format_shutter_range(lo, hi), None));
+        }
+        if let Some((lo, hi)) = d.focal_length {
+            let s = if lo == hi { format!("{lo} mm") } else { format!("{lo}–{hi} mm") };
+            rows.push(("Focal", s, None));
+        }
     }
     match &d.dims {
         Some(DimsSum::Single(w, h)) => rows.push(("Dimensions", format!("{w} × {h}"), None)),
@@ -633,6 +666,26 @@ struct BuiltContent {
 }
 
 impl AppCore {
+    /// Marks that the user just stepped to another image in the single-image viewer, deferring
+    /// Properties updates until stepping stops so ~2 ms stepping stays untouched.
+    pub fn mark_viewer_stepping(&mut self) {
+        if self.overview.is_none() {
+            self.properties.viewer_settled = false;
+        }
+    }
+
+    /// Called once stepping settles in the single-image viewer (`TIMER_PREFETCH_PROMOTE`).
+    /// Returns `true` if Properties is visible and was refreshed.
+    pub fn settle_viewer_properties(&mut self) -> bool {
+        self.properties.viewer_settled = true;
+        if self.overview.is_none() && self.is_panel_visible(PanelId::Properties) {
+            self.sync_properties();
+            true
+        } else {
+            false
+        }
+    }
+
     /// Recalculates Properties summary only when selection, cursor, or ratings have changed.
     /// Never called inside `render()` / `panels()`.
     pub fn sync_properties(&mut self) {
@@ -640,6 +693,7 @@ impl AppCore {
             return;
         }
         let Some(ov) = self.overview.as_ref() else {
+            self.sync_viewer_properties_inner();
             return;
         };
         let is_library = self.library.is_some();
@@ -772,6 +826,78 @@ impl AppCore {
             }
         }
         self.properties.details = acc.finish();
+    }
+
+    /// Fills Properties for the viewed image purely from already-loaded in-memory state
+    /// (`current_meta` + `rating_cache`), performing zero disk I/O. Only runs once stepping stops.
+    fn sync_viewer_properties_inner(&mut self) {
+        if !self.properties.viewer_settled() {
+            return;
+        }
+        let sidecars = self.config.enable_xmp_sidecars;
+        let has_meta = self.current_meta.is_some();
+        let key = (self.current_path.clone(), self.rating_gen, has_meta, sidecars);
+        if self.properties.viewer_cache_key == Some(key.clone()) {
+            return;
+        }
+        self.properties.viewer_cache_key = Some(key);
+        self.properties.cancel_overview_worker();
+
+        let targets: Vec<PathBuf> = self.current_path.iter().cloned().collect();
+        let target_changed = targets != self.properties.targets;
+        self.properties.ratings = summarize_ratings(
+            &targets,
+            !targets.is_empty(),
+            &self.rating_cache,
+            &self.unreadable_ratings,
+            false,
+            sidecars,
+        );
+        self.properties.targets = targets.clone();
+        if target_changed {
+            self.properties.scroll = 0.0;
+            self.properties.hovered = None;
+            if targets.is_empty() {
+                self.properties.blur_tag_input();
+            } else if self.properties.tag_input_focused {
+                self.refresh_properties_suggestions();
+            }
+        } else if self.properties.tag_input_focused {
+            self.refresh_properties_suggestions();
+        }
+
+        let Some(path) = targets.first() else {
+            self.properties.details = FileDetailsSummary::default();
+            self.properties.loading_details = false;
+            return;
+        };
+        let mut details = FileDetailsSummary {
+            count: 1,
+            folder_name: path
+                .parent()
+                .and_then(|p| p.file_name())
+                .map(|n| FieldSum::Single(n.to_string_lossy().into_owned()))
+                .unwrap_or(FieldSum::None),
+            single_folder_path: path.parent().map(Path::to_path_buf),
+            ..Default::default()
+        };
+        if let Some(meta) = self.current_meta.as_ref() {
+            let (w, h) = meta.base_orientation.effective_dimensions(meta.natural_width, meta.natural_height);
+            if w > 0 && h > 0 {
+                details.dims = Some(DimsSum::Single(w, h));
+            }
+            if meta.file_size_bytes > 0 {
+                details.total_bytes = meta.file_size_bytes;
+                details.sized_count = 1;
+            }
+            if let Some(date) = meta.date_label.as_ref() {
+                details.date_min = Some(date.clone());
+                details.date_max = Some(date.clone());
+            }
+            details.viewer_exif = Some(meta.exif_details.clone());
+        }
+        self.properties.details = details;
+        self.properties.loading_details = false;
     }
 
     /// Applies an answer from `CatalogWorker::summarize`, discarding stale responses.
@@ -2081,5 +2207,74 @@ mod tests {
         c2.resort_shown();
         assert_eq!(c2.folder_index.items, vec![img]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn viewer_properties_is_off_by_default_and_fills_only_when_stepping_stops() {
+        let mut core = AppCore::new(AppConfig::default(), RecentSelfWrite::default(), None, false);
+        let p1 = PathBuf::from("/trip/a.jpg");
+        let p2 = PathBuf::from("/trip/b.jpg");
+        core.current_path = Some(p1.clone());
+        core.rating_cache.insert(
+            p1.clone(),
+            ImageRatingMeta { rating: 4, tags: crate::core::tags::TagSet::new(["Owl".into()]), ..Default::default() },
+        );
+        core.rating_cache.insert(
+            p2.clone(),
+            ImageRatingMeta { rating: 2, tags: crate::core::tags::TagSet::new(["Alps".into()]), ..Default::default() },
+        );
+        core.current_meta = Some(crate::core::decode::ImageMeta {
+            texture_width: 4000,
+            texture_height: 3000,
+            natural_width: 4000,
+            natural_height: 3000,
+            base_orientation: crate::core::canvas::ViewTransform::IDENTITY,
+            has_alpha: false,
+            is_raw: false,
+            is_raw_demosaiced: false,
+            is_progressive_preview: false,
+            is_animated: false,
+            file_size_bytes: 2_500_000,
+            format_name: "JPEG",
+            color_space: "sRGB".into(),
+            date_label: Some("2026/05/01 12:30:00".into()),
+            exif_details: ExifDetails {
+                camera: Some("Fujifilm X100V".into()),
+                iso: Some("ISO 200".into()),
+                ..Default::default()
+            },
+        });
+
+        // Off by default in single-image viewer.
+        assert!(!core.config.viewer_properties_panel);
+        assert!(!core.is_panel_visible(PanelId::Properties));
+        assert!(core.properties_panel(1200.0, 800.0).is_none());
+
+        // Toggling Properties on in viewer fills it immediately from in-memory metadata.
+        core.toggle_panel(PanelId::Properties);
+        assert!(core.config.viewer_properties_panel);
+        assert!(core.is_panel_visible(PanelId::Properties));
+        assert_eq!(core.properties.ratings.single_name.as_deref(), Some("a.jpg"));
+        assert_eq!(core.properties.details.dims, Some(DimsSum::Single(4000, 3000)));
+        assert_eq!(
+            core.properties.details.viewer_exif.as_ref().and_then(|e| e.camera.as_deref()),
+            Some("Fujifilm X100V")
+        );
+
+        // Rapid stepping does NOT recompute Properties until stepping settles.
+        core.mark_viewer_stepping();
+        core.current_path = Some(p2.clone());
+        core.sync_properties();
+        assert_eq!(core.properties.ratings.single_name.as_deref(), Some("a.jpg"));
+
+        // Once stepping stops, Properties updates to the landed photo.
+        assert!(core.settle_viewer_properties());
+        assert_eq!(core.properties.ratings.single_name.as_deref(), Some("b.jpg"));
+        assert_eq!(core.properties.ratings.stars, StarsSum::Single(2));
+
+        // Closing Properties in viewer leaves grid Properties enabled.
+        core.toggle_panel(PanelId::Properties);
+        assert!(!core.config.viewer_properties_panel);
+        assert!(core.config.panels.iter().any(|s| s.id == PanelId::Properties && s.shown));
     }
 }

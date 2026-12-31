@@ -460,8 +460,21 @@ impl WindowState {
     }
 
     fn viewport_px(&self) -> ViewportRect {
-        self.renderer
-            .canvas_viewport_px(self.is_toolbar_shown(), self.has_gallery_strip())
+        let mut vp = self
+            .renderer
+            .canvas_viewport_px(self.is_toolbar_shown(), self.has_gallery_strip());
+        if self.overview.is_none() && self.compare.is_none() {
+            let (cw_dip, ch_dip) = self.renderer.client_size_dip();
+            let layout = self.core.panel_layout(cw_dip, ch_dip);
+            if !layout.panels.is_empty() {
+                let scale = self.dpi.max(1.0) / 96.0;
+                let left_inset = layout.left_edge * scale;
+                let right_inset = (cw_dip - layout.right_edge).max(0.0) * scale;
+                vp.x += left_inset;
+                vp.width = (vp.width - left_inset - right_inset).max(1.0);
+            }
+        }
+        vp
     }
 
     fn stop_anim_timer(&mut self) {
@@ -980,6 +993,7 @@ impl WindowState {
     /// 2. **RAM Decoded Cache HIT** (`< 0.5 ms` for compact CR3 `PRVW`, `~3–10 ms` for full!)
     /// 3. **Dedicated Interactive Worker** (Lane 0a fast / Lane 0b demosaic, never blocked behind prefetches!)
     fn open_path(&mut self, path: PathBuf, preserve_camera_for_same_path: bool) -> String {
+        self.core.mark_viewer_stepping();
         let rapid_scrub = self.core.note_step() && !preserve_camera_for_same_path;
 
         self.decode_generation = self.decode_generation.wrapping_add(1);
@@ -1808,12 +1822,22 @@ impl WindowState {
             }
             Action::TogglePropertiesPanel => {
                 self.core.toggle_panel(PanelId::Properties);
-                self.relayout_overview();
+                if self.overview.is_some() {
+                    self.relayout_overview();
+                } else {
+                    self.refit_if_needed();
+                    self.invalidate();
+                }
                 DeferredOp::None
             }
             Action::ToggleAllPanels => {
                 if self.core.toggle_all_panels() {
-                    self.relayout_overview();
+                    if self.overview.is_some() {
+                        self.relayout_overview();
+                    } else {
+                        self.refit_if_needed();
+                        self.invalidate();
+                    }
                 }
                 DeferredOp::None
             }
@@ -2059,7 +2083,11 @@ impl WindowState {
             }
             Action::ToggleBrowse => {
                 self.core.toggle_browse(&self.meta_worker);
-                self.invalidate();
+                if self.overview.is_some() {
+                    self.relayout_overview();
+                } else {
+                    self.invalidate();
+                }
                 DeferredOp::None
             }
             Action::ToggleFilterMenu => {
@@ -2893,6 +2921,24 @@ impl WindowState {
                 return Some(op);
             }
         }
+        if self.core.panels.focus == UiFocus::Panel(PanelId::Browse) {
+            let key = match vk {
+                0x26 => Some(TextKey::Up),
+                0x28 => Some(TextKey::Down),
+                0x23 => Some(TextKey::End),
+                0x24 => Some(TextKey::Home),
+                0x0D => Some(TextKey::Enter),
+                0x2E => Some(TextKey::Delete),
+                0xBD => Some(TextKey::Insert("-".into())),
+                0x1B => Some(TextKey::Escape),
+                _ => None,
+            };
+            if let Some(key) = key {
+                let (cw, ch) = self.renderer.client_size_dip();
+                let outcome = self.core.browse_docked_key(&key, cw, ch);
+                return Some(self.apply_popup_outcome(outcome));
+            }
+        }
         if self.core.panels.focus == UiFocus::Panel(PanelId::Properties) {
             let key = match vk {
                 0x26 => Some(TextKey::Up),
@@ -3000,6 +3046,9 @@ impl WindowState {
         if handled {
             return op;
         }
+        if let Some(outcome) = self.core.browse_docked_click(client_w_dip, client_h_dip, x_dip, y_dip) {
+            return self.apply_popup_outcome(outcome);
+        }
         let alt = unsafe { GetKeyState(VK_MENU.0 as i32) < 0 };
         if let Some(outcome) = self.core.properties_click(client_w_dip, client_h_dip, x_dip, y_dip, alt) {
             self.ignore_alt_release |= alt;
@@ -3032,9 +3081,12 @@ impl WindowState {
                 return DeferredOp::CaptureMouse;
             }
             Some(OverviewHit::Button(button)) => return self.press_overview_button(button),
-            None if y_dip < grid.area.bottom && !ctrl && !shift => {
-                ov.ui.clear_selection();
-                c.sync_properties();
+            None if grid.area.contains(x_dip, y_dip) => {
+                if ov.ui.begin_marquee(&grid, x_dip, y_dip, ctrl, shift) {
+                    c.sync_properties();
+                    self.invalidate();
+                    return DeferredOp::CaptureMouse;
+                }
             }
             None => {}
         }
@@ -4201,10 +4253,15 @@ unsafe extern "system" fn wnd_proc(
         WM_TIMER if wparam.0 == TIMER_DRAG => {
             let (w_dip, h_dip) = state.renderer.client_size_dip();
             let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 };
-            if state.core.drag_tick(w_dip, h_dip, ctrl) {
+            let mut redraw = state.core.drag_tick(w_dip, h_dip, ctrl);
+            if state.core.marquee_tick(w_dip, h_dip) {
+                state.request_visible_thumbnails();
+                redraw = true;
+            }
+            if redraw {
                 state.invalidate();
             }
-            if !state.core.is_dragging_images() {
+            if !state.core.is_dragging_images() && !state.core.is_marquee_selecting() {
                 unsafe {
                     let _ = KillTimer(Some(hwnd), TIMER_DRAG);
                 }
@@ -4387,6 +4444,9 @@ unsafe extern "system" fn wnd_proc(
                             .request_target_full(key, state.decode_generation);
                     }
                     state.schedule_neighbor_prefetch(true, false);
+                    if state.core.settle_viewer_properties() {
+                        state.invalidate();
+                    }
                     if state.renderer.needs_gpu_trim() {
                         state.renderer.trim_gpu_memory();
                     }
@@ -4480,6 +4540,32 @@ unsafe extern "system" fn wnd_proc(
                 state.search_bar.select_all = false;
                 let op = state.overview_mouse_down(x_dip, y_dip, wparam, false);
                 (Some(LRESULT(0)), op)
+            } else if let Some(op) = {
+                match state.core.panel_mouse_down(client_w_dip, client_h_dip, x_dip, y_dip, false) {
+                    PanelMouseOutcome::CaptureMouse => {
+                        state.update_cursor(x_dip, y_dip);
+                        state.invalidate();
+                        Some(DeferredOp::CaptureMouse)
+                    }
+                    PanelMouseOutcome::Handled => {
+                        state.refit_if_needed();
+                        state.update_cursor(x_dip, y_dip);
+                        state.invalidate();
+                        Some(DeferredOp::None)
+                    }
+                    PanelMouseOutcome::Outside => {
+                        let alt = unsafe { GetKeyState(VK_MENU.0 as i32) < 0 };
+                        state
+                            .core
+                            .properties_click(client_w_dip, client_h_dip, x_dip, y_dip, alt)
+                            .map(|outcome| {
+                                state.ignore_alt_release |= alt;
+                                state.apply_popup_outcome(outcome)
+                            })
+                    }
+                }
+            } {
+                (Some(LRESULT(0)), op)
             } else if state.is_gallery_shown() && y_dip >= client_h_dip - GALLERY_HEIGHT_DIP {
                 if state.search_bar.focused {
                     state.search_bar.focused = false;
@@ -4565,6 +4651,15 @@ unsafe extern "system" fn wnd_proc(
             } else if state.overview.is_some() {
                 let op = state.overview_mouse_down(x_dip, y_dip, wparam, true);
                 (Some(LRESULT(0)), op)
+            } else if state.core.panel_mouse_down(client_w_dip, client_h_dip, x_dip, y_dip, true)
+                != PanelMouseOutcome::Outside
+            {
+                state.refit_if_needed();
+                state.update_cursor(x_dip, y_dip);
+                state.invalidate();
+                (Some(LRESULT(0)), DeferredOp::None)
+            } else if state.core.is_over_properties(client_w_dip, client_h_dip, x_dip, y_dip) {
+                (Some(LRESULT(0)), DeferredOp::None)
             } else if in_gallery {
                 let count = state.folder_index.items.len();
                 let clicked_idx = state
@@ -4703,7 +4798,12 @@ unsafe extern "system" fn wnd_proc(
                 let (x_dip, y_dip) = state.px_to_dip(pt.0, pt.1);
                 let (client_w_dip, client_h_dip) = state.renderer.client_size_dip();
                 if state.core.panel_mouse_move(client_w_dip, client_h_dip, x_dip, y_dip) {
-                    state.relayout_overview();
+                    if state.overview.is_some() {
+                        state.relayout_overview();
+                    } else {
+                        state.refit_if_needed();
+                        state.invalidate();
+                    }
                 }
                 state.update_cursor(x_dip, y_dip);
             } else if state.core.drag.is_some() {
@@ -4712,6 +4812,18 @@ unsafe extern "system" fn wnd_proc(
                 drop(state);
                 execute_deferred(hwnd, &cell, op);
                 return LRESULT(0);
+            } else if state.core.is_marquee_selecting() {
+                let (x_dip, y_dip) = state.px_to_dip(pt.0, pt.1);
+                let (w_dip, h_dip) = state.renderer.client_size_dip();
+                let (redraw, needs_scroll) = state.core.update_marquee(w_dip, h_dip, x_dip, y_dip);
+                if needs_scroll {
+                    unsafe {
+                        SetTimer(Some(hwnd), TIMER_DRAG, drag::TICK.as_millis() as u32, None);
+                    }
+                }
+                if redraw {
+                    state.invalidate();
+                }
             } else if state.overview.as_ref().is_some_and(|ov| ov.ui.scrollbar_grab.is_some()) {
                 let (_, y_dip) = state.px_to_dip(pt.0, pt.1);
                 let grid = state.overview_grid();
@@ -4934,9 +5046,20 @@ unsafe extern "system" fn wnd_proc(
             let (w_dip, h_dip) = state.renderer.client_size_dip();
             let outcome = state.core.panel_mouse_up(w_dip, h_dip, x_dip, y_dip);
             let op = match outcome {
-                PanelReleaseOutcome::ClickThrough => state.dispatch_sidebar_click(x_dip, y_dip, false).1,
+                PanelReleaseOutcome::ClickThrough => {
+                    if let Some(out) = state.core.browse_docked_click(w_dip, h_dip, x_dip, y_dip) {
+                        state.apply_popup_outcome(out)
+                    } else {
+                        state.dispatch_sidebar_click(x_dip, y_dip, false).1
+                    }
+                }
                 PanelReleaseOutcome::Handled => {
-                    state.relayout_overview();
+                    if state.overview.is_some() {
+                        state.relayout_overview();
+                    } else {
+                        state.refit_if_needed();
+                        state.invalidate();
+                    }
                     DeferredOp::None
                 }
                 PanelReleaseOutcome::None => DeferredOp::None,
@@ -4955,6 +5078,14 @@ unsafe extern "system" fn wnd_proc(
             execute_deferred(hwnd, &cell, DeferredOp::ReleaseMouse);
             execute_deferred(hwnd, &cell, op);
             return LRESULT(0);
+        }
+        WM_LBUTTONUP if state.core.is_marquee_selecting() => {
+            state.core.finish_marquee();
+            unsafe {
+                let _ = KillTimer(Some(hwnd), TIMER_DRAG);
+            }
+            state.invalidate();
+            (Some(LRESULT(0)), DeferredOp::ReleaseMouse)
         }
         WM_LBUTTONUP => {
             if let Some(ov) = state.overview.as_mut()
@@ -5061,6 +5192,12 @@ unsafe extern "system" fn wnd_proc(
             if state.core.cancel_drag() {
                 state.invalidate();
             }
+            if state.core.finish_marquee() {
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), TIMER_DRAG);
+                }
+                state.invalidate();
+            }
             if let Some(ov) = state.overview.as_mut()
                 && ov.ui.scrollbar_grab.take().is_some()
             {
@@ -5111,6 +5248,9 @@ unsafe extern "system" fn wnd_proc(
                     // Scrolling must not change what is behind the open menu.
                 } else if state.core.is_over_sidebar(client_w_dip, client_h_dip, x_dip, y_dip) {
                     state.core.sidebar_scroll(client_w_dip, client_h_dip, -(delta as f32) * 3.0);
+                    state.invalidate();
+                } else if state.core.is_over_browse_panel(client_w_dip, client_h_dip, x_dip, y_dip) {
+                    state.core.browse_docked_scroll(client_w_dip, client_h_dip, -(delta as f32) * 3.0);
                     state.invalidate();
                 } else if state.core.is_over_properties(client_w_dip, client_h_dip, x_dip, y_dip) {
                     state.core.properties_scroll(client_w_dip, client_h_dip, -(delta as f32) * 3.0);
@@ -5316,6 +5456,19 @@ unsafe extern "system" fn wnd_proc(
                 // Other keys must not change what is being dragged.
                 state.last_syskey_handled = msg == WM_SYSKEYDOWN;
                 let op = if vk == 0x1B { DeferredOp::ReleaseMouse } else { DeferredOp::None };
+                (Some(LRESULT(0)), op)
+            } else if state.core.is_marquee_selecting() {
+                state.last_syskey_handled = msg == WM_SYSKEYDOWN;
+                let op = if vk == 0x1B {
+                    state.core.cancel_marquee();
+                    unsafe {
+                        let _ = KillTimer(Some(hwnd), TIMER_DRAG);
+                    }
+                    state.invalidate();
+                    DeferredOp::ReleaseMouse
+                } else {
+                    DeferredOp::None
+                };
                 (Some(LRESULT(0)), op)
             } else if let Some(target_action) = state.settings.capturing_action {
                 if vk == 0x1B {

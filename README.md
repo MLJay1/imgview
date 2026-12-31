@@ -175,11 +175,11 @@ All shortcuts can be changed or assigned in Settings (`Ctrl+,`). Right-click for
 | Toggle gallery strip / search | `Shift+G` / `Ctrl+F` |
 | Toggle folders / properties panel / hide or show panels | `Ctrl+Shift+L` / `Ctrl+P` / `Tab` |
 | One step back | `Esc` |
-| Browse tags, dates, and cameras | `Ctrl+B` |
+| Browse tags, dates, and cameras (dockable side panel in grids) | `Ctrl+B` |
 | Exclude a tag, date, filter, or folder | `Alt`+click |
 | Compare side by side (the selection, or this and the next image) | `C` |
 | In the comparison: other image / next frame / close | `Left`, `Right` / `Tab` or click / `Esc` |
-| Select in the overview | Click, `Ctrl`/`Shift`+click, `Space`, `Ctrl+A` for all shown images |
+| Select in the overview / library | Click, drag a selection box from empty space, `Ctrl`/`Shift`+click or drag, `Space`, `Ctrl+A` for all shown images |
 | Move or copy the selection to a folder of the library | Drag it onto the folder in the sidebar; hold `Ctrl` to copy |
 | Reveal in file manager | `L` |
 | Move image or selection to a folder | `M` |

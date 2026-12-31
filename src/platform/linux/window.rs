@@ -271,8 +271,21 @@ impl DerefMut for LinuxState {
 
 impl LinuxState {
     fn viewport_px(&self) -> ViewportRect {
-        self.renderer
-            .canvas_viewport_px(self.is_toolbar_shown(), self.has_gallery_strip())
+        let mut vp = self
+            .renderer
+            .canvas_viewport_px(self.is_toolbar_shown(), self.has_gallery_strip());
+        if self.overview.is_none() && self.compare.is_none() {
+            let (cw_dip, ch_dip) = self.renderer.client_size_dip();
+            let layout = self.core.panel_layout(cw_dip, ch_dip);
+            if !layout.panels.is_empty() {
+                let scale = self.scale_factor.max(0.5);
+                let left_inset = layout.left_edge * scale;
+                let right_inset = (cw_dip - layout.right_edge).max(0.0) * scale;
+                vp.x += left_inset;
+                vp.width = (vp.width - left_inset - right_inset).max(1.0);
+            }
+        }
+        vp
     }
 
     fn px_to_dip(&self, x_px: f64, y_px: f64) -> (f32, f32) {
@@ -710,6 +723,7 @@ impl LinuxState {
     }
 
     fn open_path(&mut self, path: PathBuf, preserve_camera_for_same_path: bool) {
+        self.core.mark_viewer_stepping();
         let same_path = self.current_path.as_deref() == Some(path.as_path());
         if !same_path {
             self.stop_anim_timer();
@@ -1345,11 +1359,21 @@ impl LinuxState {
             }
             Action::TogglePropertiesPanel => {
                 self.core.toggle_panel(PanelId::Properties);
-                self.relayout_overview();
+                if self.overview.is_some() {
+                    self.relayout_overview();
+                } else {
+                    self.refit_if_needed();
+                    self.request_redraw();
+                }
             }
             Action::ToggleAllPanels => {
                 if self.core.toggle_all_panels() {
-                    self.relayout_overview();
+                    if self.overview.is_some() {
+                        self.relayout_overview();
+                    } else {
+                        self.refit_if_needed();
+                        self.request_redraw();
+                    }
                 }
             }
             Action::NextFolder | Action::PrevFolder => {
@@ -1557,7 +1581,11 @@ impl LinuxState {
             }
             Action::ToggleBrowse => {
                 self.core.toggle_browse(&self.meta_worker);
-                self.request_redraw();
+                if self.overview.is_some() {
+                    self.relayout_overview();
+                } else {
+                    self.request_redraw();
+                }
             }
             Action::ToggleFilterMenu => {
                 self.filter_menu.open = !self.filter_menu.open;
@@ -1796,10 +1824,16 @@ impl LinuxState {
         }
         if self.timer_drag.is_some_and(|t| now >= t) {
             let (w, h) = self.renderer.client_size_dip();
-            if self.core.drag_tick(w, h, self.modifiers.control_key()) {
+            let mut redraw = self.core.drag_tick(w, h, self.modifiers.control_key());
+            if self.core.marquee_tick(w, h) {
+                self.request_visible_thumbnails();
+                redraw = true;
+            }
+            if redraw {
                 self.request_redraw();
             }
-            self.timer_drag = self.core.is_dragging_images().then(|| now + drag::TICK);
+            self.timer_drag = (self.core.is_dragging_images() || self.core.is_marquee_selecting())
+                .then(|| now + drag::TICK);
         }
         if self.timer_prefetch_promote.is_some_and(|t| now >= t) {
             self.timer_prefetch_promote = None;
@@ -1813,6 +1847,9 @@ impl LinuxState {
                     .request_target_full(key, self.decode_generation);
             }
             self.schedule_neighbor_prefetch(true, false);
+            if self.core.settle_viewer_properties() {
+                self.request_redraw();
+            }
         }
         if self.timer_hide_rejected.is_some_and(|t| now >= t) {
             self.timer_hide_rejected = None;
@@ -2294,6 +2331,10 @@ impl LinuxState {
         if self.apply_sidebar_outcome(outcome) {
             return true;
         }
+        if let Some(outcome) = self.core.browse_docked_click(cw_dip, ch_dip, x_dip, y_dip) {
+            self.apply_popup_outcome(outcome);
+            return true;
+        }
         let alt = self.modifiers.alt_key();
         if let Some(outcome) = self.core.properties_click(cw_dip, ch_dip, x_dip, y_dip, alt) {
             self.apply_popup_outcome(outcome);
@@ -2533,6 +2574,25 @@ impl LinuxState {
                 return true;
             }
         }
+        if self.core.panels.focus == UiFocus::Panel(PanelId::Browse) {
+            let key = match code {
+                KeyCode::ArrowUp => Some(TextKey::Up),
+                KeyCode::ArrowDown => Some(TextKey::Down),
+                KeyCode::End => Some(TextKey::End),
+                KeyCode::Home => Some(TextKey::Home),
+                KeyCode::Enter | KeyCode::NumpadEnter => Some(TextKey::Enter),
+                KeyCode::Delete => Some(TextKey::Delete),
+                KeyCode::Minus => Some(TextKey::Insert("-".into())),
+                KeyCode::Escape => Some(TextKey::Escape),
+                _ => None,
+            };
+            if let Some(key) = key {
+                let (cw, ch) = self.renderer.client_size_dip();
+                let outcome = self.core.browse_docked_key(&key, cw, ch);
+                self.apply_popup_outcome(outcome);
+                return true;
+            }
+        }
         if self.core.panels.focus == UiFocus::Panel(PanelId::Properties) {
             let key = match code {
                 KeyCode::ArrowUp => Some(TextKey::Up),
@@ -2642,8 +2702,8 @@ impl LinuxState {
                 self.request_visible_thumbnails();
             }
             Some(OverviewHit::Button(button)) => self.press_overview_button(button),
-            None if y_dip < grid.area.bottom && !ctrl && !shift => {
-                ov.ui.clear_selection();
+            None if grid.area.contains(x_dip, y_dip) => {
+                ov.ui.begin_marquee(&grid, x_dip, y_dip, ctrl, shift);
                 c.sync_properties();
             }
             None => {}
@@ -3444,6 +3504,8 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                 st.core.flush_deferred_library_query();
                 st.dragging = false;
                 st.core.cancel_drag();
+                st.core.finish_marquee();
+                st.timer_drag = None;
                 st.gallery_drag = None;
                 st.gallery_state.scrollbar_dragging = false;
                 st.core.settings_cancel_drag();
@@ -3534,6 +3596,14 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                     // Other keys must not change what is being dragged.
                     if code == KeyCode::Escape {
                         st.core.cancel_drag();
+                        st.request_redraw();
+                    }
+                    return;
+                }
+                if st.core.is_marquee_selecting() {
+                    if code == KeyCode::Escape {
+                        st.core.cancel_marquee();
+                        st.timer_drag = None;
                         st.request_redraw();
                     }
                     return;
@@ -3697,7 +3767,12 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                 if st.core.is_dragging_panel() {
                     let (cw_dip, ch_dip) = st.renderer.client_size_dip();
                     if st.core.panel_mouse_move(cw_dip, ch_dip, x_dip, y_dip) {
-                        st.relayout_overview();
+                        if st.overview.is_some() {
+                            st.relayout_overview();
+                        } else {
+                            st.refit_if_needed();
+                            st.request_redraw();
+                        }
                     }
                     st.update_cursor(x_dip, y_dip);
                     return;
@@ -3705,6 +3780,19 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
 
                 if st.core.drag.is_some() {
                     st.drag_images(x_dip, y_dip);
+                    return;
+                }
+
+                if st.core.is_marquee_selecting() {
+                    let (cw_dip, ch_dip) = st.renderer.client_size_dip();
+                    let (redraw, needs_scroll) =
+                        st.core.update_marquee(cw_dip, ch_dip, x_dip, y_dip);
+                    if needs_scroll && st.timer_drag.is_none() {
+                        st.timer_drag = Some(Instant::now() + drag::TICK);
+                    }
+                    if redraw {
+                        st.request_redraw();
+                    }
                     return;
                 }
 
@@ -3983,6 +4071,35 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                             st.overview_mouse_down(x_dip, y_dip);
                             return;
                         }
+                        if st.core.panel_layout(cw_dip, ch_dip).panels.iter().any(|p| {
+                            p.rect.contains(x_dip, y_dip) || p.resize_edge.contains(x_dip, y_dip)
+                        }) {
+                            let double = st.take_double_click();
+                            if !double {
+                                st.last_left_click = Some((Instant::now(), st.last_mouse_px));
+                            }
+                            match st.core.panel_mouse_down(cw_dip, ch_dip, x_dip, y_dip, double) {
+                                PanelMouseOutcome::CaptureMouse => {
+                                    st.update_cursor(x_dip, y_dip);
+                                    st.request_redraw();
+                                    return;
+                                }
+                                PanelMouseOutcome::Handled => {
+                                    st.refit_if_needed();
+                                    st.update_cursor(x_dip, y_dip);
+                                    st.request_redraw();
+                                    return;
+                                }
+                                PanelMouseOutcome::Outside => {}
+                            }
+                            let alt = st.modifiers.alt_key();
+                            if let Some(outcome) =
+                                st.core.properties_click(cw_dip, ch_dip, x_dip, y_dip, alt)
+                            {
+                                st.apply_popup_outcome(outcome);
+                                return;
+                            }
+                        }
                         if st.is_gallery_shown() && y_dip >= (ch_dip - GALLERY_HEIGHT_DIP).max(0.0) {
                             let count = st.folder_index.items.len();
                             if let Some((track, thumb)) =
@@ -4049,12 +4166,23 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                     (MouseButton::Left, ElementState::Released) if st.core.is_dragging_panel() => {
                         match st.core.panel_mouse_up(cw_dip, ch_dip, x_dip, y_dip) {
                             PanelReleaseOutcome::ClickThrough => {
-                                let outcome =
-                                    st.core.sidebar_click(cw_dip, ch_dip, x_dip, y_dip, false);
-                                st.apply_sidebar_outcome(outcome);
+                                if let Some(out) =
+                                    st.core.browse_docked_click(cw_dip, ch_dip, x_dip, y_dip)
+                                {
+                                    st.apply_popup_outcome(out);
+                                } else {
+                                    let outcome =
+                                        st.core.sidebar_click(cw_dip, ch_dip, x_dip, y_dip, false);
+                                    st.apply_sidebar_outcome(outcome);
+                                }
                             }
                             PanelReleaseOutcome::Handled => {
-                                st.relayout_overview();
+                                if st.overview.is_some() {
+                                    st.relayout_overview();
+                                } else {
+                                    st.refit_if_needed();
+                                    st.request_redraw();
+                                }
                             }
                             PanelReleaseOutcome::None => {}
                         }
@@ -4064,6 +4192,11 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                         let copy = st.modifiers.control_key();
                         let outcome = st.core.drop_images(cw_dip, ch_dip, copy);
                         st.apply_popup_outcome(outcome);
+                    }
+                    (MouseButton::Left, ElementState::Released) if st.core.is_marquee_selecting() => {
+                        st.core.finish_marquee();
+                        st.timer_drag = None;
+                        st.request_redraw();
                     }
                     (MouseButton::Left, ElementState::Released) => {
                         st.dragging = false;
@@ -4145,6 +4278,11 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                 }
                 if st.core.is_over_sidebar(cw_dip, ch_dip, x_dip, y_dip) {
                     st.core.sidebar_scroll(cw_dip, ch_dip, -dy_lines * 3.0);
+                    st.request_redraw();
+                    return;
+                }
+                if st.core.is_over_browse_panel(cw_dip, ch_dip, x_dip, y_dip) {
+                    st.core.browse_docked_scroll(cw_dip, ch_dip, -dy_lines * 3.0);
                     st.request_redraw();
                     return;
                 }
