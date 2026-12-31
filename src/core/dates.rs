@@ -33,6 +33,86 @@ pub fn is_date(text: &str) -> bool {
         && !text.starts_with("0000")
 }
 
+/// Parses an EXIF/ISO-8601 UTC offset such as `"+02:00"`, `"-05:30"`, `"+0000"`, or `"Z"`,
+/// returning the offset from UTC in seconds.
+pub fn parse_utc_offset(raw: &str) -> Option<i32> {
+    let s = raw.trim().trim_matches('"').trim();
+    if s.eq_ignore_ascii_case("z") {
+        return Some(0);
+    }
+    let (sign, rest) = match s.as_bytes().first()? {
+        b'+' => (1i32, &s[1..]),
+        b'-' => (-1i32, &s[1..]),
+        _ => return None,
+    };
+    let (h, m) = if let Some((h, m)) = rest.split_once(':') {
+        (h, m)
+    } else if rest.len() == 4 {
+        (&rest[..2], &rest[2..])
+    } else {
+        return None;
+    };
+    if h.len() != 2
+        || m.len() != 2
+        || !h.bytes().all(|b| b.is_ascii_digit())
+        || !m.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let hours: i32 = h.parse().ok()?;
+    let mins: i32 = m.parse().ok()?;
+    if hours > 23 || mins > 59 {
+        return None;
+    }
+    Some(sign * (hours * 3_600 + mins * 60))
+}
+
+/// Converts a civil date/time (`YYYY/MM/DD HH:MM:SS` or `YYYY/MM/DD`) to seconds since 1970-01-01
+/// without applying any timezone offset. Inverse of `civil_time`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn parse_civil_seconds(date: &str) -> Option<i64> {
+    if !is_date(date) {
+        return None;
+    }
+    let year: i64 = date.get(0..4)?.parse().ok()?;
+    let month: i64 = date.get(5..7)?.parse().ok()?;
+    let day: i64 = date.get(8..10)?.parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let (hour, minute, second) = if date.len() >= 19 {
+        let h: i64 = date.get(11..13)?.parse().ok()?;
+        let m: i64 = date.get(14..16)?.parse().ok()?;
+        let s: i64 = date.get(17..19)?.parse().ok()?;
+        if h > 23 || m > 59 || s > 60 {
+            return None;
+        }
+        (h, m, s.min(59))
+    } else {
+        (0, 0, 0)
+    };
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let mp = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + hour * 3_600 + minute * 60 + second)
+}
+
+/// Converts a capture date (`YYYY/MM/DD HH:MM:SS`) and optional EXIF UTC offset (`OffsetTimeOriginal`)
+/// into exact UTC seconds since 1970-01-01, falling back to the local timezone offset when absent.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn capture_utc_seconds(date: &str, offset_secs: Option<i32>) -> Option<i64> {
+    let civil = parse_civil_seconds(date)?;
+    let offset = match offset_secs {
+        Some(secs) => i64::from(secs),
+        None => local_offset(u64::try_from(civil).unwrap_or(0)),
+    };
+    Some(civil - offset)
+}
+
 /// `20260501` for `2026/05/01 12:30:00`, or 0.
 pub fn day_number(date: &str) -> u32 {
     let digits = || Some(format!("{}{}{}", date.get(..4)?, date.get(5..7)?, date.get(8..10)?));
@@ -252,5 +332,30 @@ mod tests {
         assert_eq!(titles(DateHeadings::Month)[1], (2, "April 2026".to_string()));
         assert!(titles(DateHeadings::Off).is_empty());
         assert!(is_date("2026/05/01 08:00:00") && !is_date("0000/00/00") && !is_date("2026-05-01"));
+    }
+
+    #[test]
+    fn utc_offset_and_civil_seconds_round_trip() {
+        assert_eq!(parse_utc_offset("+02:00"), Some(7200));
+        assert_eq!(parse_utc_offset("-05:30"), Some(-19800));
+        assert_eq!(parse_utc_offset("+0000"), Some(0));
+        assert_eq!(parse_utc_offset("Z"), Some(0));
+        assert_eq!(parse_utc_offset("   :  "), None);
+        assert_eq!(parse_utc_offset("+25:00"), None);
+
+        let secs = parse_civil_seconds("2026/05/01 12:30:00").unwrap();
+        assert_eq!(civil_time(secs), "2026/05/01 12:30:00");
+        assert_eq!(
+            capture_utc_seconds("2026/05/01 12:30:00", Some(7200))
+                .map(civil_time)
+                .as_deref(),
+            Some("2026/05/01 10:30:00")
+        );
+        assert_eq!(
+            capture_utc_seconds("2026/05/01 01:00:00", Some(7200))
+                .map(civil_time)
+                .as_deref(),
+            Some("2026/04/30 23:00:00")
+        );
     }
 }

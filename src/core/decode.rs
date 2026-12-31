@@ -39,7 +39,7 @@ pub enum DecodeMode {
 }
 
 /// Rich camera EXIF details displayed lazily in the Info HUD (`I`).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExifDetails {
     pub camera: Option<String>,
     pub lens: Option<String>,
@@ -275,6 +275,7 @@ pub fn is_supported_extension(path: &Path) -> bool {
 struct ExifSummary {
     orientation: u16,
     date_taken: Option<String>,
+    date_offset_secs: Option<i32>,
     exif_color_space: Option<String>,
     details: ExifDetails,
     /// As in `Shot`.
@@ -363,14 +364,24 @@ fn extract_exif_fields(exif: &exif::Exif) -> ExifSummary {
         summary.orientation = v as u16;
     }
 
-    if let Some(field) = exif
-        .get_field(exif::Tag::DateTimeOriginal, exif::In::PRIMARY)
-        .or_else(|| exif.get_field(exif::Tag::DateTime, exif::In::PRIMARY))
-    {
-        let raw = field.display_value().to_string();
-        let normalized = normalize_exif_date(&raw);
-        if !normalized.is_empty() {
-            summary.date_taken = Some(normalized);
+    let date_candidates = [
+        (exif::Tag::DateTimeOriginal, exif::Tag::OffsetTimeOriginal),
+        (exif::Tag::DateTimeDigitized, exif::Tag::OffsetTimeDigitized),
+        (exif::Tag::DateTime, exif::Tag::OffsetTime),
+    ];
+    for (date_tag, offset_tag) in date_candidates {
+        if let Some(field) = exif.get_field(date_tag, exif::In::PRIMARY) {
+            let raw = field.display_value().to_string();
+            let (normalized, inline_offset) = normalize_exif_date(&raw);
+            if crate::core::dates::is_date(&normalized) {
+                let tag_offset = exif
+                    .get_field(offset_tag, exif::In::PRIMARY)
+                    .or_else(|| exif.get_field(exif::Tag::OffsetTimeOriginal, exif::In::PRIMARY))
+                    .and_then(|f| crate::core::dates::parse_utc_offset(&f.display_value().to_string()));
+                summary.date_taken = Some(normalized);
+                summary.date_offset_secs = tag_offset.or(inline_offset);
+                break;
+            }
         }
     }
 
@@ -504,11 +515,11 @@ fn read_exif_blocks(path: &Path, embedded: Option<&[u8]>) -> Vec<exif::Exif> {
     block.into_iter().collect()
 }
 
-/// Capture date (`2026/05/01 12:30:00`) and camera data, read from the header of the file only.
-/// `embedded` is the EXIF block if the caller has it already.
-pub fn read_capture_info(path: &Path, embedded: Option<&[u8]>) -> (Option<String>, Shot) {
+/// Capture date (`2026/05/01 12:30:00`), optional EXIF UTC offset in seconds (`OffsetTimeOriginal`),
+/// and camera data, read from the header of the file only.
+pub fn read_capture_timestamp(path: &Path, embedded: Option<&[u8]>) -> (Option<String>, Option<i32>, Shot) {
     if crate::core::video::is_video(path) {
-        return (crate::core::video::date_taken(path), Shot::default());
+        return (crate::core::video::date_taken(path), None, Shot::default());
     }
     let is_cr3 = embedded.is_none() && is_cr3_extension(path);
     let summary = if is_cr3 {
@@ -528,7 +539,14 @@ pub fn read_capture_info(path: &Path, embedded: Option<&[u8]>) -> (Option<String
         shutter: summary.shutter,
         focal_length: summary.focal_length,
     };
-    (summary.date_taken, shot)
+    (summary.date_taken, summary.date_offset_secs, shot)
+}
+
+/// Capture date (`2026/05/01 12:30:00`) and camera data, read from the header of the file only.
+/// `embedded` is the EXIF block if the caller has it already.
+pub fn read_capture_info(path: &Path, embedded: Option<&[u8]>) -> (Option<String>, Shot) {
+    let (date, _, shot) = read_capture_timestamp(path, embedded);
+    (date, shot)
 }
 
 /// Pixel dimensions `(width, height)` after EXIF orientation, read from file headers only.
@@ -666,13 +684,33 @@ pub fn read_exif_fields(path: &Path, embedded: Option<&[u8]>) -> Vec<exif::Field
         .collect()
 }
 
-fn normalize_exif_date(raw: &str) -> String {
-    let trimmed = raw.trim().trim_matches('"');
-    let mut parts = trimmed.splitn(2, ' ');
-    let date_part = parts.next().unwrap_or("").replace([':', '-'], "/");
-    match parts.next() {
-        Some(time_part) if !date_part.is_empty() => format!("{date_part} {time_part}"),
-        _ => date_part,
+fn normalize_exif_date(raw: &str) -> (String, Option<i32>) {
+    let trimmed = raw.trim().trim_matches('"').trim();
+    let sep = trimmed.find([' ', 'T', 't']);
+    let (raw_date, raw_time) = match sep {
+        Some(idx) => (&trimmed[..idx], Some(trimmed[idx + 1..].trim())),
+        None => (trimmed, None),
+    };
+    let date_part = raw_date.replace([':', '-'], "/");
+    let Some(time_raw) = raw_time.filter(|t| !t.is_empty() && !date_part.is_empty()) else {
+        return (date_part, None);
+    };
+    // Split off any trailing ISO-8601 timezone offset (`Z`, `+02:00`, `-05:00`) and fractional secs.
+    let (time_no_tz, offset) = if let Some(base) = time_raw.strip_suffix(['Z', 'z']) {
+        (base, Some(0))
+    } else if let Some(pos) = time_raw.rfind(['+', '-']) {
+        match crate::core::dates::parse_utc_offset(&time_raw[pos..]) {
+            Some(secs) => (&time_raw[..pos], Some(secs)),
+            None => (time_raw, None),
+        }
+    } else {
+        (time_raw, None)
+    };
+    let time_part = time_no_tz.split('.').next().unwrap_or(time_no_tz).trim();
+    if time_part.is_empty() {
+        (date_part, offset)
+    } else {
+        (format!("{date_part} {time_part}"), offset)
     }
 }
 
@@ -1386,6 +1424,7 @@ fn merge_exif_summaries(primary: ExifSummary, secondary: ExifSummary) -> ExifSum
             secondary.orientation
         },
         date_taken: secondary.date_taken.or(primary.date_taken),
+        date_offset_secs: secondary.date_offset_secs.or(primary.date_offset_secs),
         exif_color_space: primary.exif_color_space.or(secondary.exif_color_space),
         details: ExifDetails {
             camera: primary.details.camera.or(secondary.details.camera),
@@ -1690,8 +1729,8 @@ fn try_decode_tiff_raw_fast_preview(path: &Path) -> Option<DecodedImage> {
     let date_label = extracted
         .date_time
         .as_deref()
-        .map(normalize_exif_date)
-        .filter(|s| !s.is_empty())
+        .map(|s| normalize_exif_date(s).0)
+        .filter(|s| crate::core::dates::is_date(s))
         .or_else(|| format_file_mtime(path));
     let exif_details = ExifDetails {
         camera: combine_camera_name(extracted.make.as_deref(), extracted.model.as_deref()),
@@ -2174,13 +2213,15 @@ fn decode_raw_file(path: &Path, mode: DecodeMode) -> Result<DecodedImage, String
     let date_label = md
         .as_ref()
         .and_then(|m| {
-            m.exif
-                .create_date
-                .as_deref()
-                .or(m.exif.date_time_original.as_deref())
-                .or(m.exif.modify_date.as_deref())
-                .map(normalize_exif_date)
-                .filter(|s| !s.is_empty())
+            [
+                m.exif.date_time_original.as_deref(),
+                m.exif.create_date.as_deref(),
+                m.exif.modify_date.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            .map(|s| normalize_exif_date(s).0)
+            .find(|s| crate::core::dates::is_date(s))
         })
         .or_else(|| format_file_mtime(path));
 
@@ -4357,5 +4398,52 @@ mod tests {
         let completed = decode_animation_while(&tmp, &|| true);
         let _ = fs::remove_file(&tmp);
         assert_eq!(completed.expect("uncancelled animation").frames.len(), 2);
+    }
+
+    #[test]
+    fn capture_date_falls_back_to_digitized_and_reads_offset_time() {
+        let make_tiff = |fields: &[(exif::Tag, &[u8])]| -> Vec<u8> {
+            let mut writer = exif::experimental::Writer::new();
+            let owned: Vec<exif::Field> = fields
+                .iter()
+                .map(|&(tag, bytes)| exif::Field {
+                    tag,
+                    ifd_num: exif::In::PRIMARY,
+                    value: exif::Value::Ascii(vec![bytes.to_vec()]),
+                })
+                .collect();
+            for f in &owned {
+                writer.push_field(f);
+            }
+            let mut cur = Cursor::new(Vec::new());
+            writer.write(&mut cur, false).unwrap();
+            cur.into_inner()
+        };
+
+        // DateTimeOriginal missing -> falls back to DateTimeDigitized before DateTime, reading OffsetTimeDigitized.
+        let tiff = make_tiff(&[
+            (exif::Tag::DateTimeDigitized, b"2026:05:01 12:30:00"),
+            (exif::Tag::OffsetTimeDigitized, b"+02:00"),
+            (exif::Tag::DateTime, b"2026:06:01 00:00:00"),
+        ]);
+        let (date, offset, _) = read_capture_timestamp(Path::new("a.jpg"), Some(&tiff));
+        assert_eq!(date.as_deref(), Some("2026/05/01 12:30:00"));
+        assert_eq!(offset, Some(7200));
+
+        // Zeroed DateTimeOriginal is skipped in favor of DateTimeDigitized + OffsetTimeOriginal.
+        let tiff_zero = make_tiff(&[
+            (exif::Tag::DateTimeOriginal, b"0000:00:00 00:00:00"),
+            (exif::Tag::DateTimeDigitized, b"2025:11:09 18:45:10"),
+            (exif::Tag::OffsetTimeOriginal, b"-05:00"),
+        ]);
+        let (date, offset, _) = read_capture_timestamp(Path::new("a.jpg"), Some(&tiff_zero));
+        assert_eq!(date.as_deref(), Some("2025/11/09 18:45:10"));
+        assert_eq!(offset, Some(-18000));
+
+        // ISO-8601 date with T separator and inline offset.
+        assert_eq!(
+            normalize_exif_date("2026-05-01T12:30:00.250+02:00"),
+            ("2026/05/01 12:30:00".to_string(), Some(7200))
+        );
     }
 }
