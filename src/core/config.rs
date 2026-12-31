@@ -13,6 +13,89 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 /// A config file exists but could not be read, so the settings in memory are not the user's.
 static CONFIG_UNREAD: AtomicBool = AtomicBool::new(false);
 
+pub const PANEL_MIN_W: f32 = 180.0;
+pub const PANEL_MAX_W: f32 = 480.0;
+pub const GRID_MIN_W: f32 = 380.0;
+
+/// Side of the window a dockable panel sits on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PanelSide {
+    Left,
+    Right,
+}
+
+/// Dockable side panels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PanelId {
+    Folders,
+    Properties,
+}
+
+impl PanelId {
+    pub const ALL: [Self; 2] = [Self::Folders, Self::Properties];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Folders => "Folders",
+            Self::Properties => "Properties",
+        }
+    }
+
+    pub fn default_side(self) -> PanelSide {
+        match self {
+            Self::Folders => PanelSide::Left,
+            Self::Properties => PanelSide::Right,
+        }
+    }
+
+    pub fn default_width(self) -> f32 {
+        match self {
+            Self::Folders => 236.0,
+            Self::Properties => 280.0,
+        }
+    }
+}
+
+/// Saved placement and visibility of one dockable panel.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PanelSlot {
+    pub id: PanelId,
+    pub side: PanelSide,
+    pub width: f32,
+    pub shown: bool,
+}
+
+impl PanelSlot {
+    pub fn default_for(id: PanelId) -> Self {
+        Self { id, side: id.default_side(), width: id.default_width(), shown: true }
+    }
+}
+
+pub fn default_panels() -> Vec<PanelSlot> {
+    PanelId::ALL.into_iter().map(PanelSlot::default_for).collect()
+}
+
+pub fn normalize_panels(panels: &mut Vec<PanelSlot>) {
+    let mut kept: Vec<PanelSlot> = Vec::with_capacity(PanelId::ALL.len());
+    for mut slot in panels.drain(..) {
+        if kept.iter().any(|s| s.id == slot.id) {
+            continue;
+        }
+        slot.width = if slot.width.is_finite() {
+            slot.width.clamp(PANEL_MIN_W, PANEL_MAX_W)
+        } else {
+            slot.id.default_width()
+        };
+        kept.push(slot);
+    }
+    for id in PanelId::ALL {
+        if !kept.iter().any(|s| s.id == id) {
+            kept.push(PanelSlot::default_for(id));
+        }
+    }
+    *panels = kept;
+}
+
 /// Ordered metadata fields that can appear in the Windows 11 titlebar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TitlebarField {
@@ -203,6 +286,8 @@ pub enum Action {
     ToggleStack,
     SaveRotations,
     ToggleShowRejected,
+    ToggleFoldersPanel,
+    ToggleAllPanels,
 }
 
 impl Action {
@@ -276,6 +361,8 @@ impl Action {
             Self::ToggleStack => "Open / Close Burst Stack",
             Self::SaveRotations => "Save Rotations into the Files",
             Self::ToggleShowRejected => "Show Rejected",
+            Self::ToggleFoldersPanel => "Folders Panel",
+            Self::ToggleAllPanels => "Hide/Show Panels",
         }
     }
 }
@@ -300,8 +387,9 @@ impl Action {
             | UndoMetadata => Self::GROUPS[2],
             CopyImage | CopyPath | DeleteToRecycleBin | FileProperties | RevealInExplorer
             | OpenFile | MoveToFolder | RenameFiles | Export | ImportPhotos => Self::GROUPS[3],
-            ToggleGallery | ToggleToolbar | ToggleOverview | ToggleLibrary | Compare
-            | ToggleFullscreen | ToggleAlwaysOnTop | OpenSettings | CloseWindow => Self::GROUPS[4],
+            ToggleGallery | ToggleToolbar | ToggleOverview | ToggleLibrary | ToggleFoldersPanel
+            | ToggleAllPanels | Compare | ToggleFullscreen | ToggleAlwaysOnTop | OpenSettings
+            | CloseWindow => Self::GROUPS[4],
         }
     }
 }
@@ -849,6 +937,8 @@ pub struct AppConfig {
     /// Folders inside them that were taken out of the library.
     pub library_hidden_folders: Vec<PathBuf>,
     pub library_remove_button: RemoveButton,
+    /// Placement, width, and visibility of dockable side panels (list order is outside-in per side).
+    pub panels: Vec<PanelSlot>,
     /// How folder names and paths are shortened in the views.
     pub long_names: LongNames,
     /// A click on the chosen folder or album takes the choice back.
@@ -929,6 +1019,7 @@ impl Default for AppConfig {
             library_folders: Vec::new(),
             library_hidden_folders: Vec::new(),
             library_remove_button: RemoveButton::default(),
+            panels: default_panels(),
             long_names: LongNames::default(),
             library_click_deselects: false,
             ask_to_save_rotations: true,
@@ -1054,6 +1145,8 @@ pub fn default_keybinds() -> BTreeMap<Action, KeyChord> {
     map.insert(Action::ToggleToolbar, KeyChord::ctrl("T"));
     map.insert(Action::ToggleSearch, KeyChord::ctrl("F"));
     map.insert(Action::ToggleLibrary, KeyChord::ctrl("L"));
+    map.insert(Action::ToggleFoldersPanel, KeyChord::ctrl_shift("L"));
+    map.insert(Action::ToggleAllPanels, KeyChord::new("Tab"));
     map.insert(Action::ToggleBrowse, KeyChord::ctrl("B"));
     map.insert(Action::ToggleFilterMenu, KeyChord::ctrl_shift("F"));
     map.insert(Action::ClearFilters, KeyChord::ctrl_shift("X"));
@@ -1368,6 +1461,7 @@ impl AppConfig {
         }
         remove_repeated(&mut self.hidden_toolbar_items);
         remove_repeated(&mut self.hidden_menu_items);
+        normalize_panels(&mut self.panels);
         self.normalize_titlebar_order();
     }
 
@@ -1408,6 +1502,7 @@ impl AppConfig {
 
         keep_known(map.get("hidden_toolbar_items"), &mut cfg.hidden_toolbar_items);
         keep_known(map.get("hidden_menu_items"), &mut cfg.hidden_menu_items);
+        keep_known(map.get("panels"), &mut cfg.panels);
         keep_known(map.get("titlebar_fields"), &mut cfg.titlebar_fields);
         keep_known(map.get("titlebar_field_order"), &mut cfg.titlebar_field_order);
         if let Some(obj) = map.get("keybinds").and_then(|v| v.as_object()) {
@@ -1478,6 +1573,35 @@ impl AppConfig {
             &self.library_hidden_folders,
             &before.library_hidden_folders,
         );
+        if self.panels != before.panels {
+            let mut panels = latest.panels.clone();
+            normalize_panels(&mut panels);
+            for slot in &self.panels {
+                let prev = before.panels.iter().find(|s| s.id == slot.id);
+                if prev != Some(slot) {
+                    if let Some(target) = panels.iter_mut().find(|s| s.id == slot.id) {
+                        *target = slot.clone();
+                    } else {
+                        panels.push(slot.clone());
+                    }
+                }
+            }
+            let self_order: Vec<PanelId> = self.panels.iter().map(|s| s.id).collect();
+            let before_order: Vec<PanelId> = before.panels.iter().map(|s| s.id).collect();
+            if self_order != before_order {
+                let mut reordered = Vec::with_capacity(panels.len());
+                for id in self_order {
+                    if let Some(pos) = panels.iter().position(|s| s.id == id) {
+                        reordered.push(panels.remove(pos));
+                    }
+                }
+                reordered.extend(panels);
+                panels = reordered;
+            }
+            merged.panels = panels;
+        } else {
+            merged.panels = latest.panels.clone();
+        }
         merged
     }
 

@@ -9,8 +9,8 @@ use crate::core::canvas::{ViewTransform, ViewportRect};
 use crate::core::compare::{CompareOutcome, WindowSize};
 use crate::core::catalog::Selection;
 use crate::core::config::{
-    Action, AppConfig, DoubleClickAction, ExcludeClick, KeyChord, ShowVideos, SortOrder, StartView, TrackpadZoomModifier,
-    WheelBehavior,
+    Action, AppConfig, DoubleClickAction, ExcludeClick, KeyChord, PanelId, ShowVideos, SortOrder,
+    StartView, TrackpadZoomModifier, WheelBehavior,
 };
 use crate::core::decode::{
     decode_animation_while, decode_file_progressive, has_fast_scrub_preview,
@@ -31,6 +31,7 @@ use crate::core::overview::{
 use crate::core::album_popup::FileOpStart;
 use crate::core::library::{LibraryMessage, SidebarOutcome, ViewChange};
 use crate::core::menu::{MenuCommand, MenuEntry};
+use crate::core::panels::{CursorKind, PanelMouseOutcome, PanelReleaseOutcome, UiFocus};
 use crate::core::popup::{PopupOutcome, TaskMessage};
 use crate::core::toast::ToastState;
 use crate::core::video::is_video;
@@ -59,8 +60,8 @@ use crate::platform::windows::shell_ops::{
     run_file_op, show_file_properties,
 };
 use crate::core::ui::{
-    compute_search_bar_layout, directional_scrub_thumb_indices, hit_test_sort_menu,
-    overview_tooltip, prioritize_thumbnail_indices, toolbar_tooltip, GalleryDragState, SearchBarState,
+    directional_scrub_thumb_indices, hit_test_sort_menu, overview_tooltip,
+    prioritize_thumbnail_indices, toolbar_tooltip, GalleryDragState, SearchBarState,
     SortMenuLayout, TextKey, ToolbarIcon, ToolbarLayout, TooltipState, TrackpadScrollDetector,
     GALLERY_HEIGHT_DIP, TOOLBAR_HEIGHT_DIP,
 };
@@ -102,16 +103,17 @@ use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDR
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, GetWindowLongPtrW,
     GetWindowPlacement, GetWindowTextW, IsIconic, KillTimer, LoadCursorW, LoadIconW, PostMessageW, PostQuitMessage,
-    RegisterClassW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPlacement,
+    RegisterClassW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPlacement,
     SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, CS_DBLCLKS, CW_USEDEFAULT,
-    GWLP_USERDATA, GWL_STYLE, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IDC_ARROW, MSG,
+    GWLP_USERDATA, GWL_STYLE, HTCLIENT, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IDC_ARROW,
+    IDC_SIZEALL, IDC_SIZEWE, MSG,
     SIZE_MINIMIZED, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
     SWP_NOZORDER, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, WINDOWPLACEMENT, WM_APP,
     WM_CAPTURECHANGED, WM_CHAR, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ENTERSIZEMOVE, WM_ERASEBKGND,
     WM_EXITSIZEMOVE, WM_INPUT,
     SW_HIDE, WM_CLOSE, WM_ENDSESSION, WM_QUERYENDSESSION, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL,
     WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_RBUTTONUP,
-    WM_SETFOCUS, WM_SIZE, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN, SC_KEYMENU, WM_TIMER, WM_XBUTTONUP, WNDCLASSW, WPF_RESTORETOMAXIMIZED, WS_EX_APPWINDOW, WS_MAXIMIZE,
+    WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN, SC_KEYMENU, WM_TIMER, WM_XBUTTONUP, WNDCLASSW, WPF_RESTORETOMAXIMIZED, WS_EX_APPWINDOW, WS_MAXIMIZE,
     WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{w, PCWSTR};
@@ -431,6 +433,7 @@ struct WindowState {
     closing: bool,
     placement_saved: bool,
     title_bar_look: TitleBarLook,
+    cursor: CursorKind,
 }
 
 impl Deref for WindowState {
@@ -1787,6 +1790,17 @@ impl WindowState {
         }
         match action {
             Action::ToggleOverview | Action::ToggleLibrary => self.change_view(action),
+            Action::ToggleFoldersPanel => {
+                self.core.toggle_panel(PanelId::Folders);
+                self.relayout_overview();
+                DeferredOp::None
+            }
+            Action::ToggleAllPanels => {
+                if self.core.toggle_all_panels() {
+                    self.relayout_overview();
+                }
+                DeferredOp::None
+            }
             Action::Compare => self.open_compare(),
             Action::FindIdentical | Action::FindSimilar => {
                 let op =
@@ -2795,6 +2809,42 @@ impl WindowState {
         Some(DeferredOp::None)
     }
 
+    fn update_cursor(&mut self, x_dip: f32, y_dip: f32) {
+        let (cw, ch) = self.renderer.client_size_dip();
+        let next = self.core.cursor_at(cw, ch, x_dip, y_dip);
+        if next != self.cursor {
+            self.cursor = next;
+            unsafe {
+                apply_cursor(next);
+            }
+        }
+    }
+
+    fn dispatch_sidebar_click(&mut self, x_dip: f32, y_dip: f32, double: bool) -> (bool, DeferredOp) {
+        let (client_w_dip, client_h_dip) = self.renderer.client_size_dip();
+        match self.core.sidebar_click(client_w_dip, client_h_dip, x_dip, y_dip, double) {
+            SidebarOutcome::Outside => (false, DeferredOp::None),
+            SidebarOutcome::Redraw => {
+                self.invalidate();
+                (true, DeferredOp::None)
+            }
+            SidebarOutcome::RebuildFilter => {
+                self.rebuild_gallery_filter_and_search();
+                (true, DeferredOp::SetTitle(self.format_current_title()))
+            }
+            SidebarOutcome::PickFolder => (true, DeferredOp::PickLibraryFolder),
+            SidebarOutcome::Import => (true, self.handle_action(Action::ImportPhotos)),
+            SidebarOutcome::Toast(message) => {
+                self.show_toast(message);
+                (true, DeferredOp::None)
+            }
+            SidebarOutcome::UndoToast(message) => {
+                self.set_toast(ToastState::with_undo(message));
+                (true, DeferredOp::None)
+            }
+        }
+    }
+
     /// Fixed keys of the grid. They need the state of Shift and Ctrl, unlike bindable actions.
     fn handle_overview_key(&mut self, vk: u16) -> Option<DeferredOp> {
         let down = |key: i32| unsafe { GetKeyState(key) < 0 };
@@ -2802,6 +2852,44 @@ impl WindowState {
         let shift = down(VK_SHIFT.0 as i32);
         if down(VK_MENU.0 as i32) {
             return None;
+        }
+        if self.core.panels.focus == UiFocus::Panel(PanelId::Folders) {
+            let key = match vk {
+                0x25 => Some(TextKey::Left),
+                0x26 => Some(TextKey::Up),
+                0x27 => Some(TextKey::Right),
+                0x28 => Some(TextKey::Down),
+                0x23 => Some(TextKey::End),
+                0x24 => Some(TextKey::Home),
+                0x0D => Some(TextKey::Enter),
+                0x1B => Some(TextKey::Escape),
+                _ => None,
+            };
+            if let Some(key) = key {
+                let (cw, ch) = self.renderer.client_size_dip();
+                let outcome = self.core.sidebar_key(&key, cw, ch);
+                let op = match outcome {
+                    SidebarOutcome::Outside | SidebarOutcome::Redraw => {
+                        self.invalidate();
+                        DeferredOp::None
+                    }
+                    SidebarOutcome::RebuildFilter => {
+                        self.rebuild_gallery_filter_and_search();
+                        DeferredOp::SetTitle(self.format_current_title())
+                    }
+                    SidebarOutcome::PickFolder => DeferredOp::PickLibraryFolder,
+                    SidebarOutcome::Import => self.handle_action(Action::ImportPhotos),
+                    SidebarOutcome::Toast(message) => {
+                        self.show_toast(message);
+                        DeferredOp::None
+                    }
+                    SidebarOutcome::UndoToast(message) => {
+                        self.set_toast(ToastState::with_undo(message));
+                        DeferredOp::None
+                    }
+                };
+                return Some(op);
+            }
         }
         let step = match vk {
             0x25 => CursorMove::Left,
@@ -2874,26 +2962,22 @@ impl WindowState {
     fn overview_mouse_down(&mut self, x_dip: f32, y_dip: f32, wparam: WPARAM, double: bool) -> DeferredOp {
         let (ctrl, shift) = ((wparam.0 & 0x0008) != 0, (wparam.0 & 0x0004) != 0);
         let (client_w_dip, client_h_dip) = self.renderer.client_size_dip();
-        match self.core.sidebar_click(client_w_dip, client_h_dip, x_dip, y_dip, double) {
-            SidebarOutcome::Outside => {}
-            SidebarOutcome::Redraw => {
+        match self.core.panel_mouse_down(client_w_dip, client_h_dip, x_dip, y_dip, double) {
+            PanelMouseOutcome::CaptureMouse => {
+                self.update_cursor(x_dip, y_dip);
                 self.invalidate();
+                return DeferredOp::CaptureMouse;
+            }
+            PanelMouseOutcome::Handled => {
+                self.relayout_overview();
+                self.update_cursor(x_dip, y_dip);
                 return DeferredOp::None;
             }
-            SidebarOutcome::RebuildFilter => {
-                self.rebuild_gallery_filter_and_search();
-                return DeferredOp::SetTitle(self.format_current_title());
-            }
-            SidebarOutcome::PickFolder => return DeferredOp::PickLibraryFolder,
-            SidebarOutcome::Import => return self.handle_action(Action::ImportPhotos),
-            SidebarOutcome::Toast(message) => {
-                self.show_toast(message);
-                return DeferredOp::None;
-            }
-            SidebarOutcome::UndoToast(message) => {
-                self.set_toast(ToastState::with_undo(message));
-                return DeferredOp::None;
-            }
+            PanelMouseOutcome::Outside => {}
+        }
+        let (handled, op) = self.dispatch_sidebar_click(x_dip, y_dip, double);
+        if handled {
+            return op;
         }
         let hit = self.overview_hit(x_dip, y_dip);
         let grid = self.overview_grid();
@@ -2930,8 +3014,8 @@ impl WindowState {
 
     /// The mouse was moved with the button down on an image.
     fn drag_images(&mut self, x_dip: f32, y_dip: f32) -> DeferredOp {
-        let (client_w_dip, _) = self.renderer.client_size_dip();
-        match self.core.drag_moved(client_w_dip, (x_dip, y_dip)) {
+        let (client_w_dip, client_h_dip) = self.renderer.client_size_dip();
+        match self.core.drag_moved(client_w_dip, client_h_dip, (x_dip, y_dip)) {
             DragStep::Nothing => return DeferredOp::None,
             DragStep::Redraw => {}
             DragStep::Begin => match self.overview_targets() {
@@ -2985,7 +3069,7 @@ impl WindowState {
     fn overview_context_menu(&mut self, x_dip: f32, y_dip: f32, screen: POINT) -> DeferredOp {
         let (client_w_dip, client_h_dip) = self.renderer.client_size_dip();
         if self.core.is_over_sidebar(client_w_dip, client_h_dip, x_dip, y_dip) {
-            let entries = self.core.sidebar_menu(client_h_dip, x_dip, y_dip);
+            let entries = self.core.sidebar_menu(client_w_dip, client_h_dip, x_dip, y_dip);
             if entries.is_empty() {
                 return DeferredOp::None;
             }
@@ -3536,6 +3620,7 @@ pub fn run(
             closing: false,
             placement_saved: false,
             title_bar_look,
+            cursor: CursorKind::Default,
         };
 
         let (hwnd_raw, alive_tasks) = (hwnd.0 as isize, Arc::clone(&alive));
@@ -4310,15 +4395,13 @@ unsafe extern "system" fn wnd_proc(
                     (Some(LRESULT(0)), DeferredOp::None)
                 }
             } else if state.search_bar.open
-                && compute_search_bar_layout(client_w_dip, client_h_dip, state.bottom_bar_h_dip())
+                && state
+                    .core
+                    .search_bar_layout(client_w_dip, client_h_dip)
                     .bar_rect
                     .contains(x_dip, y_dip)
             {
-                let sb_layout = compute_search_bar_layout(
-                    client_w_dip,
-                    client_h_dip,
-                    state.bottom_bar_h_dip(),
-                );
+                let sb_layout = state.core.search_bar_layout(client_w_dip, client_h_dip);
                 if sb_layout.close_rect.contains(x_dip, y_dip) {
                     state.search_bar.close_and_clear();
                     state.folder_index.search_query.clear();
@@ -4552,6 +4635,9 @@ unsafe extern "system" fn wnd_proc(
             {
                 changed = true;
             }
+            if state.core.panels.close_hovered.take().is_some() {
+                changed = true;
+            }
             state.clear_tooltip();
             if changed {
                 state.invalidate();
@@ -4577,6 +4663,13 @@ unsafe extern "system" fn wnd_proc(
                 if state.core.settings_mouse_move(client_w_dip, client_h_dip, x_dip, y_dip) {
                     state.invalidate();
                 }
+            } else if state.core.is_dragging_panel() {
+                let (x_dip, y_dip) = state.px_to_dip(pt.0, pt.1);
+                let (client_w_dip, client_h_dip) = state.renderer.client_size_dip();
+                if state.core.panel_mouse_move(client_w_dip, client_h_dip, x_dip, y_dip) {
+                    state.relayout_overview();
+                }
+                state.update_cursor(x_dip, y_dip);
             } else if state.core.drag.is_some() {
                 let (x_dip, y_dip) = state.px_to_dip(pt.0, pt.1);
                 let op = state.drag_images(x_dip, y_dip);
@@ -4647,7 +4740,9 @@ unsafe extern "system" fn wnd_proc(
                 let (client_w_dip, client_h_dip) = state.renderer.client_size_dip();
                 let mut changed =
                     state.core.hover_popups(client_w_dip, client_h_dip, x_dip, y_dip)
-                        | state.core.sidebar_hover(client_w_dip, client_h_dip, x_dip, y_dip);
+                        | state.core.sidebar_hover(client_w_dip, client_h_dip, x_dip, y_dip)
+                        | state.core.panel_mouse_move(client_w_dip, client_h_dip, x_dip, y_dip);
+                state.update_cursor(x_dip, y_dip);
                 let mut next_tip = None;
 
                 let next_tb = if state.is_toolbar_shown() && y_dip < TOOLBAR_HEIGHT_DIP {
@@ -4797,6 +4892,25 @@ unsafe extern "system" fn wnd_proc(
             }
             (Some(LRESULT(0)), DeferredOp::None)
         }
+        WM_LBUTTONUP if state.core.is_dragging_panel() => {
+            let pt = signed_point(lparam);
+            let (x_dip, y_dip) = state.px_to_dip(pt.0, pt.1);
+            let (w_dip, h_dip) = state.renderer.client_size_dip();
+            let outcome = state.core.panel_mouse_up(w_dip, h_dip, x_dip, y_dip);
+            let op = match outcome {
+                PanelReleaseOutcome::ClickThrough => state.dispatch_sidebar_click(x_dip, y_dip, false).1,
+                PanelReleaseOutcome::Handled => {
+                    state.relayout_overview();
+                    DeferredOp::None
+                }
+                PanelReleaseOutcome::None => DeferredOp::None,
+            };
+            state.update_cursor(x_dip, y_dip);
+            drop(state);
+            execute_deferred(hwnd, &cell, DeferredOp::ReleaseMouse);
+            execute_deferred(hwnd, &cell, op);
+            return LRESULT(0);
+        }
         WM_LBUTTONUP if state.core.drag.is_some() => {
             let (w_dip, h_dip) = state.renderer.client_size_dip();
             let outcome = state.core.drop_images(w_dip, h_dip, (wparam.0 & 0x0008) != 0);
@@ -4904,6 +5018,10 @@ unsafe extern "system" fn wnd_proc(
             }
         }
         WM_CAPTURECHANGED => {
+            if state.core.cancel_panel_drag() {
+                state.relayout_overview();
+                state.invalidate();
+            }
             if state.core.cancel_drag() {
                 state.invalidate();
             }
@@ -4956,7 +5074,7 @@ unsafe extern "system" fn wnd_proc(
                 } else if state.core.is_menu_open() {
                     // Scrolling must not change what is behind the open menu.
                 } else if state.core.is_over_sidebar(client_w_dip, client_h_dip, x_dip, y_dip) {
-                    state.core.sidebar_scroll(client_h_dip, -(delta as f32) * 3.0);
+                    state.core.sidebar_scroll(client_w_dip, client_h_dip, -(delta as f32) * 3.0);
                     state.invalidate();
                 } else if state.overview.is_some() {
                     if (wparam.0 & 0x0008) != 0 {
@@ -5118,13 +5236,37 @@ unsafe extern "system" fn wnd_proc(
                 (None, DeferredOp::None)
             }
         }
+        WM_SETCURSOR => {
+            if (lparam.0 & 0xFFFF) as u32 == HTCLIENT {
+                unsafe {
+                    apply_cursor(state.cursor);
+                }
+                (Some(LRESULT(1)), DeferredOp::None)
+            } else {
+                (None, DeferredOp::None)
+            }
+        }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             state.clear_tooltip();
             state.last_syskey_handled = false;
             // Bit 30: the key was already down, so its characters are still not wanted.
             state.ignore_char &= (lparam.0 >> 30) & 1 != 0;
             let vk = wparam.0 as u16;
-            if state.core.is_dragging_images() {
+            if state.core.is_dragging_panel() {
+                state.last_syskey_handled = msg == WM_SYSKEYDOWN;
+                let op = if vk == 0x1B {
+                    state.core.cancel_panel_drag();
+                    state.relayout_overview();
+                    state.cursor = CursorKind::Default;
+                    unsafe {
+                        apply_cursor(state.cursor);
+                    }
+                    DeferredOp::ReleaseMouse
+                } else {
+                    DeferredOp::None
+                };
+                (Some(LRESULT(0)), op)
+            } else if state.core.is_dragging_images() {
                 // Other keys must not change what is being dragged.
                 state.last_syskey_handled = msg == WM_SYSKEYDOWN;
                 let op = if vk == 0x1B { DeferredOp::ReleaseMouse } else { DeferredOp::None };
@@ -5664,6 +5806,19 @@ fn signed_point(lparam: LPARAM) -> (i32, i32) {
     let x = (lparam.0 & 0xFFFF) as i16 as i32;
     let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
     (x, y)
+}
+
+unsafe fn apply_cursor(kind: CursorKind) {
+    let idc = match kind {
+        CursorKind::Default => IDC_ARROW,
+        CursorKind::ResizeEw => IDC_SIZEWE,
+        CursorKind::Grab | CursorKind::Grabbing => IDC_SIZEALL,
+    };
+    if let Ok(handle) = unsafe { LoadCursorW(None, idc) } {
+        unsafe {
+            let _ = SetCursor(Some(handle));
+        }
+    }
 }
 
 /// The editing key `vk` stands for in a text field. Characters arrive as `WM_CHAR` instead.

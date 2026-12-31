@@ -62,7 +62,7 @@ pub struct OverviewGrid {
 impl OverviewGrid {
     pub fn new(
         left_dip: f32,
-        client_w_dip: f32,
+        right_dip: f32,
         client_h_dip: f32,
         toolbar_h_dip: f32,
         size_step: u8,
@@ -70,7 +70,7 @@ impl OverviewGrid {
         search_open: bool,
     ) -> Self {
         let height = (client_h_dip - toolbar_h_dip - OVERVIEW_BAR_HEIGHT_DIP).max(1.0);
-        let width = client_w_dip - left_dip;
+        let width = right_dip - left_dip;
         let area = DipRect::new(left_dip, toolbar_h_dip, width.max(1.0), height);
         let min_w = OVERVIEW_CARD_WIDTHS[usize::from(size_step).min(OVERVIEW_CARD_WIDTHS.len() - 1)];
         let usable = (width - PAD * 2.0 - SCROLLBAR_W).max(40.0);

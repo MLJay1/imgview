@@ -91,8 +91,12 @@ pub struct BrowseState {
     /// The panel doesn't get smaller while it is open: choices make entries of other columns
     /// disappear, and it would shrink away from below the mouse.
     min_rows: usize,
-    /// Column the mouse is over.
+    /// Column the mouse is over (or keyboard-focused column).
     column: usize,
+    /// Keyboard-focused row index within `self.column`.
+    pub focused: Option<usize>,
+    /// Last computed visible rows per column, used to keep keyboard focus scrolled into view.
+    visible_rows: usize,
     /// Tags to be renamed, merged or deleted. `Some` while the panel is there for that.
     marked: Option<Vec<String>>,
     hovered: Option<BrowseHit>,
@@ -106,6 +110,7 @@ impl BrowseState {
         self.labels.clear();
         self.marked = None;
         self.hovered = None;
+        self.focused = None;
         self.min_rows = 0;
     }
 }
@@ -434,6 +439,7 @@ impl AppCore {
     pub fn browse_hover(&mut self, w: f32, h: f32, x: f32, y: f32) -> bool {
         let layout = self.browse_layout(w, h);
         self.browse.min_rows = layout.rows;
+        self.browse.visible_rows = layout.rows;
         if let Some(column) = layout.lists.iter().position(|list| x < list.right + PAD * 0.5) {
             self.browse.column = column;
         }
@@ -444,21 +450,126 @@ impl AppCore {
     /// Scrolls the column below the mouse.
     pub fn browse_scroll(&mut self, w: f32, h: f32, rows: isize) {
         let visible = self.browse_layout(w, h).rows;
+        self.browse.visible_rows = visible;
         let column = self.browse.column.min(self.browse_columns() - 1);
         let max = self.browse_rows(column).len().saturating_sub(visible);
         let first = self.browse_first_row(column, visible);
         self.browse.first_rows[column] = first.saturating_add_signed(rows).min(max);
     }
 
+    fn browse_reveal_focused(&mut self, column: usize, row: usize) {
+        let visible = self.browse.visible_rows.max(MIN_ROWS);
+        let total = self.browse_rows(column).len();
+        let max = total.saturating_sub(visible);
+        let mut first = self.browse.first_rows[column].min(max);
+        if row < first {
+            first = row;
+        } else if row >= first + visible {
+            first = row + 1 - visible;
+        }
+        self.browse.first_rows[column] = first.min(max);
+    }
+
     pub fn browse_key(&mut self, key: &TextKey) -> PopupOutcome {
-        if *key == TextKey::Escape && self.browse.marked.take().is_none() {
-            self.browse.close();
+        let cols = self.browse_columns();
+        let col = self.browse.column.min(cols.saturating_sub(1));
+        self.browse.column = col;
+        let len = self.browse_rows(col).len();
+        match key {
+            TextKey::Escape => {
+                if self.browse.marked.take().is_none() {
+                    self.browse.close();
+                }
+            }
+            TextKey::Down => {
+                if len > 0 {
+                    let next = self.browse.focused.map_or(0, |i| (i + 1).min(len - 1));
+                    self.browse.focused = Some(next);
+                    self.browse_reveal_focused(col, next);
+                }
+            }
+            TextKey::Up => {
+                if len > 0 {
+                    let next = self.browse.focused.map_or(0, |i| i.saturating_sub(1));
+                    self.browse.focused = Some(next);
+                    self.browse_reveal_focused(col, next);
+                }
+            }
+            TextKey::Home => {
+                if len > 0 {
+                    self.browse.focused = Some(0);
+                    self.browse_reveal_focused(col, 0);
+                }
+            }
+            TextKey::End => {
+                if len > 0 {
+                    self.browse.focused = Some(len - 1);
+                    self.browse_reveal_focused(col, len - 1);
+                }
+            }
+            TextKey::Left if cols > 1 => {
+                let next_col = col.saturating_sub(1);
+                self.browse.column = next_col;
+                let next_len = self.browse_rows(next_col).len();
+                let next_row = self.browse.focused.unwrap_or(0).min(next_len.saturating_sub(1));
+                self.browse.focused = (next_len > 0).then_some(next_row);
+                if next_len > 0 {
+                    self.browse_reveal_focused(next_col, next_row);
+                }
+            }
+            TextKey::Right if cols > 1 => {
+                let next_col = (col + 1).min(cols - 1);
+                self.browse.column = next_col;
+                let next_len = self.browse_rows(next_col).len();
+                let next_row = self.browse.focused.unwrap_or(0).min(next_len.saturating_sub(1));
+                self.browse.focused = (next_len > 0).then_some(next_row);
+                if next_len > 0 {
+                    self.browse_reveal_focused(next_col, next_row);
+                }
+            }
+            TextKey::Enter => {
+                if let Some(idx) = self.browse.focused {
+                    enum Target { Node(Facet), Heading(&'static str) }
+                    let target = self.browse_rows(col).get(idx).map(|r| match r {
+                        BrowseRow::Node(n) => Target::Node(n.facet.clone()),
+                        BrowseRow::Heading(h) => Target::Heading(h),
+                    });
+                    match target {
+                        Some(Target::Node(facet)) => return self.choose(&facet, false),
+                        Some(Target::Heading(heading)) => {
+                            if !self.browse.folded.remove(heading) {
+                                self.browse.folded.insert(heading);
+                            }
+                            let new_len = self.browse_rows(col).len();
+                            self.browse.focused = (new_len > 0).then_some(idx.min(new_len - 1));
+                        }
+                        None => {}
+                    }
+                }
+            }
+            TextKey::Delete => return self.exclude_focused_in_browse(col),
+            TextKey::Insert(s) if s == "-" => return self.exclude_focused_in_browse(col),
+            _ => {}
         }
         PopupOutcome::Redraw
     }
 
+    fn exclude_focused_in_browse(&mut self, col: usize) -> PopupOutcome {
+        let Some(idx) = self.browse.focused else { return PopupOutcome::Redraw };
+        let facet = match self.browse_rows(col).get(idx) {
+            Some(BrowseRow::Node(n)) => n.facet.clone(),
+            _ => return PopupOutcome::Redraw,
+        };
+        if self.browse.marked.is_some() {
+            return PopupOutcome::Redraw;
+        }
+        self.choose(&facet, true)
+    }
+
     pub fn browse_click(&mut self, w: f32, h: f32, x: f32, y: f32) -> PopupOutcome {
-        self.browse.min_rows = self.browse_layout(w, h).rows;
+        let layout = self.browse_layout(w, h);
+        self.browse.min_rows = layout.rows;
+        self.browse.visible_rows = layout.rows;
         match self.browse_hit(w, h, x, y) {
             Some(BrowseHit::Clear) if self.browse.marked.is_some() => {
                 self.browse.marked = None;
@@ -631,8 +742,12 @@ impl AppCore {
             let first = self.browse_first_row(column, layout.rows);
             for (slot, row) in rows.iter().skip(first).take(layout.rows).enumerate() {
                 let r = layout.row(column, slot);
+                let is_focused =
+                    column == self.browse.column && self.browse.focused == Some(first + slot);
                 match row {
-                    BrowseRow::Heading(heading) => self.browse_heading(&mut p, r, heading),
+                    BrowseRow::Heading(heading) => {
+                        self.browse_heading(&mut p, r, heading, is_focused);
+                    }
                     BrowseRow::Node(node) => {
                         let filter = &self.folder_index.filter;
                         let state = match &node.facet {
@@ -642,7 +757,14 @@ impl AppCore {
                             facet if chosen.excludes(facet) => Mark::Excluded,
                             _ => Mark::Off,
                         };
-                        self.browse_entry(&mut p, r, node, state, self.is_expanded(&node.facet, few_tags));
+                        self.browse_entry(
+                            &mut p,
+                            r,
+                            node,
+                            state,
+                            self.is_expanded(&node.facet, few_tags),
+                            is_focused,
+                        );
                     }
                 }
             }
@@ -672,24 +794,36 @@ impl AppCore {
         p
     }
 
-    fn browse_heading(&self, p: &mut Panel, r: DipRect, heading: &'static str) {
+    fn browse_heading(&self, p: &mut Panel, r: DipRect, heading: &'static str, is_focused: bool) {
         let is_hovered = self.browse.hovered == Some(BrowseHit::Heading(heading));
-        if is_hovered {
-            p.boxed(DipRect::new(r.left, r.top + 1.0, r.width(), ROW_H - 2.0), 5.0, Some(Ink::Hover), None);
+        if is_hovered || is_focused {
+            let fill = is_hovered.then_some(Ink::Hover);
+            let stroke = is_focused.then_some((Ink::AccentBorder, 1.25));
+            p.boxed(DipRect::new(r.left, r.top + 1.0, r.width(), ROW_H - 2.0), 5.0, fill, stroke);
         }
         let arrow = if self.browse.folded.contains(heading) { "▸" } else { "▾" };
-        let ink = if is_hovered { Ink::Text } else { Ink::Muted };
+        let ink = if is_hovered || is_focused { Ink::Text } else { Ink::Muted };
         p.text(DipRect::new(r.left + 2.0, r.top, 14.0, ROW_H), arrow, TextStyle::SmallCenter, ink);
         let text = DipRect::new(check_left(r, 0), r.top, r.width() - 18.0, ROW_H);
         p.text(text, heading, TextStyle::Small, Ink::Text);
     }
 
-    fn browse_entry(&self, p: &mut Panel, r: DipRect, node: &FacetNode, mark: Mark, is_expanded: bool) {
+    fn browse_entry(
+        &self,
+        p: &mut Panel,
+        r: DipRect,
+        node: &FacetNode,
+        mark: Mark,
+        is_expanded: bool,
+        is_focused: bool,
+    ) {
         let hovered = &self.browse.hovered;
         let on_button = *hovered == Some(BrowseHit::Exclude(node.facet.clone()));
         let is_hovered = on_button || *hovered == Some(BrowseHit::Node(node.facet.clone()));
-        if is_hovered {
-            p.boxed(DipRect::new(r.left, r.top + 1.0, r.width(), ROW_H - 2.0), 5.0, Some(Ink::Hover), None);
+        if is_hovered || is_focused {
+            let fill = is_hovered.then_some(Ink::Hover);
+            let stroke = is_focused.then_some((Ink::AccentBorder, 1.25));
+            p.boxed(DipRect::new(r.left, r.top + 1.0, r.width(), ROW_H - 2.0), 5.0, fill, stroke);
         }
         let left = check_left(r, node.depth);
         if node.has_children {
@@ -788,7 +922,7 @@ impl AppCore {
         out
     }
 
-    fn context_bar(&self, client_w_dip: f32) -> Option<ContextBar> {
+    fn context_bar(&self, client_w_dip: f32, client_h_dip: f32) -> Option<ContextBar> {
         const CHIP_H: f32 = 22.0;
         const GAP: f32 = 6.0;
         const CLEAR_W: f32 = 62.0;
@@ -796,9 +930,9 @@ impl AppCore {
         if self.overview.is_none() || self.compare.is_some() {
             return None;
         }
-        let left = self.library_sidebar_w(client_w_dip);
+        let (left, right) = self.grid_center_bounds(client_w_dip, client_h_dip);
         let top = if self.is_toolbar_shown() { TOOLBAR_HEIGHT_DIP } else { 0.0 };
-        let rect = DipRect::new(left, top, (client_w_dip - left).max(1.0), CONTEXT_BAR_H);
+        let rect = DipRect::new(left, top, (right - left).max(1.0), CONTEXT_BAR_H);
         let choices = self.choices();
         let any = !choices.is_empty();
         let rejected_label = self.rejected_bar_label();
@@ -841,14 +975,20 @@ impl AppCore {
     }
 
     /// The whole path, if the bar shows only a part of it at this place.
-    pub(crate) fn shortened_title(&self, client_w_dip: f32, x: f32, y: f32) -> Option<(Vec<String>, DipRect)> {
-        let (rect, shown) = self.context_bar(client_w_dip)?.title;
+    pub(crate) fn shortened_title(
+        &self,
+        client_w_dip: f32,
+        client_h_dip: f32,
+        x: f32,
+        y: f32,
+    ) -> Option<(Vec<String>, DipRect)> {
+        let (rect, shown) = self.context_bar(client_w_dip, client_h_dip)?.title;
         let folders = self.context_title();
         (rect.contains(x, y) && folders.join(" / ") != shown).then_some((folders, rect))
     }
 
-    fn bar_hit(&self, client_w_dip: f32, x: f32, y: f32) -> Option<BarHit> {
-        let bar = self.context_bar(client_w_dip)?;
+    fn bar_hit(&self, client_w_dip: f32, client_h_dip: f32, x: f32, y: f32) -> Option<BarHit> {
+        let bar = self.context_bar(client_w_dip, client_h_dip)?;
         if bar.clear.is_some_and(|r| r.contains(x, y)) {
             return Some(BarHit::ClearAll);
         }
@@ -860,13 +1000,13 @@ impl AppCore {
     }
 
     /// Updates what the mouse points at; `true` to redraw.
-    pub(crate) fn context_bar_hover(&mut self, client_w_dip: f32, x: f32, y: f32) -> bool {
-        let hit = self.bar_hit(client_w_dip, x, y);
+    pub(crate) fn context_bar_hover(&mut self, client_w_dip: f32, client_h_dip: f32, x: f32, y: f32) -> bool {
+        let hit = self.bar_hit(client_w_dip, client_h_dip, x, y);
         std::mem::replace(&mut self.browse.bar_hovered, hit.clone()) != hit
     }
 
-    pub(crate) fn context_bar_click(&mut self, client_w_dip: f32, x: f32, y: f32) -> SidebarOutcome {
-        match self.bar_hit(client_w_dip, x, y) {
+    pub(crate) fn context_bar_click(&mut self, client_w_dip: f32, client_h_dip: f32, x: f32, y: f32) -> SidebarOutcome {
+        match self.bar_hit(client_w_dip, client_h_dip, x, y) {
             Some(BarHit::ClearAll) => {
                 self.clear_filters();
             }
@@ -891,7 +1031,7 @@ impl AppCore {
                 }
             },
             None => {
-                let over = self.context_bar(client_w_dip).is_some_and(|b| b.rect.contains(x, y));
+                let over = self.context_bar(client_w_dip, client_h_dip).is_some_and(|b| b.rect.contains(x, y));
                 return if over { SidebarOutcome::Redraw } else { SidebarOutcome::Outside };
             }
         }
@@ -900,7 +1040,7 @@ impl AppCore {
 
     /// The bar and the date headings between the images.
     pub(crate) fn context_panels(&self, client_w_dip: f32, client_h_dip: f32) -> Vec<Panel> {
-        let (Some(bar), Some(ov)) = (self.context_bar(client_w_dip), &self.overview) else {
+        let (Some(bar), Some(ov)) = (self.context_bar(client_w_dip, client_h_dip), &self.overview) else {
             return Vec::new();
         };
         let mut panels = Vec::new();
@@ -995,5 +1135,48 @@ mod tests {
         assert_eq!(core.popup_key(&TextKey::Escape), PopupOutcome::Redraw);
         assert!(!core.is_popup_open());
         assert!(core.clear_filters() && !core.is_browse_active());
+    }
+
+    #[test]
+    fn browse_keyboard_navigation_includes_and_excludes() {
+        let worker = MetadataWorker::new(RecentSelfWrite::default(), |_| {});
+        let mut core = AppCore::new(AppConfig::default(), RecentSelfWrite::default(), None, false);
+        let files = [("a.jpg", "Owl"), ("b.jpg", "Alps")];
+        for (name, tag) in files {
+            let tags = TagSet::new([tag.to_string()]);
+            core.rating_cache.insert(name.into(), ImageRatingMeta { tags, ..Default::default() });
+        }
+        let paths = files.map(|(name, _)| PathBuf::from(name)).to_vec();
+        core.folder_index.set_items(PathBuf::from("."), paths, None);
+        core.toggle_browse(&worker);
+
+        // Down selects first row ("Alps"), Enter includes it.
+        assert_eq!(core.popup_key(&TextKey::Down), PopupOutcome::Redraw);
+        assert_eq!(core.browse.focused, Some(0));
+        assert_eq!(core.popup_key(&TextKey::Enter), PopupOutcome::RebuildFilter);
+        assert_eq!(core.folder_index.filter.tags, ["Alps"]);
+
+        // Down moves to second row ("Owl"), '-' excludes it.
+        assert_eq!(core.popup_key(&TextKey::Down), PopupOutcome::Redraw);
+        assert_eq!(core.browse.focused, Some(1));
+        assert_eq!(core.popup_key(&TextKey::Insert("-".into())), PopupOutcome::RebuildFilter);
+        assert_eq!(core.folder_index.filter.not_tags, ["Owl"]);
+
+        // Home/End jump cleanly.
+        core.popup_key(&TextKey::Home);
+        assert_eq!(core.browse.focused, Some(0));
+        core.popup_key(&TextKey::End);
+        assert_eq!(core.browse.focused, Some(1));
+
+        // Delete toggles exclusion back off.
+        assert_eq!(core.popup_key(&TextKey::Delete), PopupOutcome::RebuildFilter);
+        assert!(core.folder_index.filter.not_tags.is_empty());
+
+        // Focus highlight renders as an accented box.
+        let panel = core.browse_panel(900.0, 600.0);
+        assert!(panel.shapes.iter().any(|s| matches!(
+            s,
+            crate::core::paint::Shape::Box { stroke: Some((Ink::AccentBorder, _)), .. }
+        )));
     }
 }

@@ -1141,15 +1141,18 @@ pub struct SearchBarLayout {
     pub close_rect: DipRect,
 }
 
+/// Centers the floating search bar inside the horizontal range `left_dip..right_dip`.
 /// `bottom_bar_h_dip`: height of the gallery strip or overview action bar below it, or 0.
-pub fn compute_search_bar_layout(
-    client_w_dip: f32,
+pub fn compute_search_bar_layout_in(
+    left_dip: f32,
+    right_dip: f32,
     client_h_dip: f32,
     bottom_bar_h_dip: f32,
 ) -> SearchBarLayout {
-    let w = (client_w_dip - 24.0).clamp(220.0, 480.0);
+    let span = (right_dip - left_dip).max(0.0);
+    let w = (span - 24.0).clamp(220.0_f32.min(span.max(1.0)), 480.0);
     let h = SEARCH_BAR_HEIGHT_DIP;
-    let x = ((client_w_dip - w) * 0.5).max(8.0);
+    let x = left_dip + ((span - w) * 0.5).max(0.0);
     let bottom = if bottom_bar_h_dip > 0.0 {
         (client_h_dip - bottom_bar_h_dip - 6.0).max(TOOLBAR_HEIGHT_DIP + h + 6.0)
     } else {

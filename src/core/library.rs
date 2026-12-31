@@ -9,7 +9,7 @@ use crate::core::catalog::{
     cache_dir, is_as_shown, CatalogEvent, CatalogWorker, Facet, FacetNode, KnownPhoto, LibraryView,
     Selection,
 };
-use crate::core::config::{Action, AppConfig, RemoveButton};
+use crate::core::config::{Action, AppConfig, PanelId, PanelSide, RemoveButton};
 use crate::core::dates::date_text;
 use crate::core::drag::DropTarget;
 use crate::core::fit::{fit, fit_path, text_width};
@@ -18,11 +18,12 @@ use crate::core::library_folders::{Added, FolderMoves, LibraryFolders};
 use crate::core::menu::{MenuCommand, MenuEntry};
 use crate::core::metadata::MetadataWorker;
 use crate::core::paint::{Ink, Panel, Shape, TextStyle};
-use crate::core::overview::{FileOp, FileOpKind, OVERVIEW_BAR_HEIGHT_DIP};
+use crate::core::panels::UiFocus;
+use crate::core::overview::{FileOp, FileOpKind};
 use crate::core::popup::PopupOutcome;
 use crate::core::thumb_cache::decode_cached_thumbnail;
 use crate::core::thumbnails::{decode_overview_thumbnail, DecodedThumbnail};
-use crate::core::ui::{truncate_middle, DipRect, TooltipState, TOOLBAR_HEIGHT_DIP};
+use crate::core::ui::{truncate_middle, DipRect, TextKey, TooltipState};
 use crate::core::video::is_video;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -31,9 +32,6 @@ use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const SIDEBAR_W: f32 = 236.0;
-/// Narrower windows show the images only.
-const MIN_CLIENT_W: f32 = 620.0;
 const ROW_H: f32 = 24.0;
 const INDENT: f32 = 12.0;
 const TITLE_H: f32 = 36.0;
@@ -72,6 +70,8 @@ pub struct LibraryCore {
     scroll: f32,
     /// Height of the list when it was used last.
     list_h: f32,
+    /// Keyboard-focused sidebar row index when the Folders panel has focus.
+    pub focused_row: Option<usize>,
     hovered: Option<SidebarHit>,
     /// What the open context menu is about.
     menu_target: Option<MenuTarget>,
@@ -278,29 +278,39 @@ impl LibraryCore {
 
 struct Layout {
     card: DipRect,
+    side: PanelSide,
     add: DipRect,
+    close: DipRect,
     list: DipRect,
     status: DipRect,
     import: DipRect,
 }
 
 impl Layout {
-    fn new(client_h_dip: f32, toolbar_h: f32) -> Self {
-        let h = (client_h_dip - toolbar_h - OVERVIEW_BAR_HEIGHT_DIP).max(1.0);
-        let card = DipRect::new(0.0, toolbar_h, SIDEBAR_W, h);
-        let list_h = (h - TITLE_H - STATUS_H).max(0.0);
+    fn new(rect: DipRect, close: DipRect, side: PanelSide) -> Self {
+        let w = rect.width();
+        let add_w = if w < 220.0 { 52.0 } else { 86.0 };
+        let add_right = close.left - 4.0;
+        let list_h = (rect.height() - TITLE_H - STATUS_H).max(0.0);
         Self {
-            card,
-            add: DipRect::new(SIDEBAR_W - 108.0, card.top + 7.0, 98.0, 24.0),
-            list: DipRect::new(0.0, card.top + TITLE_H, SIDEBAR_W, list_h),
-            status: DipRect::new(12.0, card.bottom - STATUS_H, SIDEBAR_W - 84.0, STATUS_H),
-            import: DipRect::new(SIDEBAR_W - 68.0, card.bottom - STATUS_H + 2.0, 58.0, 21.0),
+            card: rect,
+            side,
+            add: DipRect::new(add_right - add_w, rect.top + 6.0, add_w, 24.0),
+            close,
+            list: DipRect::new(rect.left, rect.top + TITLE_H, w, list_h),
+            status: DipRect::new(
+                rect.left + 10.0,
+                rect.bottom - STATUS_H,
+                (w - 80.0).max(20.0),
+                STATUS_H,
+            ),
+            import: DipRect::new(rect.right - 66.0, rect.bottom - STATUS_H + 2.0, 58.0, 21.0),
         }
     }
 
     fn row(&self, index: usize, scroll: f32) -> DipRect {
         let y = self.list.top + index as f32 * ROW_H - scroll;
-        DipRect::new(6.0, y, SIDEBAR_W - 12.0, ROW_H)
+        DipRect::new(self.card.left + 6.0, y, (self.card.width() - 12.0).max(20.0), ROW_H)
     }
 
     fn max_scroll(&self, rows: usize) -> f32 {
@@ -375,6 +385,9 @@ impl AppCore {
     /// Afterwards no folder is loaded.
     pub fn leave_library(&mut self) {
         self.library = None;
+        self.panels.drag = None;
+        self.panels.focus = UiFocus::Grid;
+        self.panels.tab_hidden = None;
         self.rejected_hide.reset_for_view_change();
         self.folder_index.clear(PathBuf::new());
         self.folder_index.folder = None;
@@ -416,6 +429,7 @@ impl AppCore {
             all_tags: Vec::new(),
             scroll: 0.0,
             list_h: 0.0,
+            focused_row: None,
             hovered: None,
             menu_target: None,
             progress: None,
@@ -810,8 +824,8 @@ impl AppCore {
     }
 
     /// Context menu for the sidebar entry at this place; empty if there is none.
-    pub fn sidebar_menu(&mut self, client_h_dip: f32, x: f32, y: f32) -> Vec<MenuEntry> {
-        let folder = match self.sidebar_hit(client_h_dip, x, y) {
+    pub fn sidebar_menu(&mut self, client_w_dip: f32, client_h_dip: f32, x: f32, y: f32) -> Vec<MenuEntry> {
+        let folder = match self.sidebar_hit(client_w_dip, client_h_dip, x, y) {
             Some(
                 SidebarHit::Node(Facet::Folder(f))
                 | SidebarHit::Expander(Facet::Folder(f))
@@ -999,20 +1013,29 @@ impl AppCore {
     // Sidebar
     // ------------------------------------------------------------------------
 
-    /// Width taken from the overview, or 0.
-    pub fn library_sidebar_w(&self, client_w_dip: f32) -> f32 {
-        let shown =
-            self.library.is_some() && self.overview.is_some() && client_w_dip >= MIN_CLIENT_W;
-        if shown { SIDEBAR_W } else { 0.0 }
+    fn sidebar_layout(&self, client_w_dip: f32, client_h_dip: f32) -> Option<Layout> {
+        let layout = self.panel_layout(client_w_dip, client_h_dip);
+        let docked = layout.get(PanelId::Folders)?;
+        Some(Layout::new(docked.rect, docked.close_rect, docked.side))
     }
 
-    fn sidebar_layout(&self, client_h_dip: f32) -> Layout {
-        Layout::new(client_h_dip, if self.is_toolbar_shown() { TOOLBAR_HEIGHT_DIP } else { 0.0 })
+    pub(crate) fn is_panel_title_button(
+        &self,
+        id: PanelId,
+        client_w_dip: f32,
+        client_h_dip: f32,
+        x: f32,
+        y: f32,
+    ) -> bool {
+        id == PanelId::Folders
+            && self
+                .sidebar_layout(client_w_dip, client_h_dip)
+                .is_some_and(|l| l.add.contains(x, y))
     }
 
-    fn sidebar_hit(&self, client_h_dip: f32, x: f32, y: f32) -> Option<SidebarHit> {
+    fn sidebar_hit(&self, client_w_dip: f32, client_h_dip: f32, x: f32, y: f32) -> Option<SidebarHit> {
         let library = self.library.as_ref()?;
-        let layout = self.sidebar_layout(client_h_dip);
+        let layout = self.sidebar_layout(client_w_dip, client_h_dip)?;
         if layout.add.contains(x, y) {
             return Some(SidebarHit::AddFolder);
         }
@@ -1055,7 +1078,7 @@ impl AppCore {
             return None;
         }
         let library = self.library.as_ref()?;
-        let target = match self.sidebar_hit(h, x, y)? {
+        let target = match self.sidebar_hit(w, h, x, y)? {
             SidebarHit::Node(Facet::Folder(f)) | SidebarHit::Expander(Facet::Folder(f)) | SidebarHit::Remove(f) => {
                 let is_or_is_in = |n: &FacetNode| matches!(&n.facet, Facet::Folder(o) if f.starts_with(o));
                 let offline = library.nodes.iter().any(|n| n.offline && is_or_is_in(n));
@@ -1064,23 +1087,26 @@ impl AppCore {
             SidebarHit::Saved(Entry::Album(name)) => DropTarget::Album(name),
             _ => return None,
         };
-        let list = self.sidebar_layout(h).list;
+        let list = self.sidebar_layout(w, h)?.list;
         Some((((y - list.top + library.scroll) / ROW_H).floor() as usize, target))
     }
 
     /// Scrolls while something is dragged to the upper or lower end of the list; `true` to redraw.
     pub(crate) fn scroll_sidebar_at_edge(&mut self, w: f32, h: f32, (x, y): (f32, f32)) -> bool {
         const EDGE: f32 = 20.0;
-        let list = self.sidebar_layout(h).list;
+        let Some(layout) = self.sidebar_layout(w, h) else { return false };
+        if !layout.card.contains(x, y) {
+            return false;
+        }
+        let list = layout.list;
         let lines = match y {
-            _ if x >= self.library_sidebar_w(w) => return false,
             y if y < list.top + EDGE => -0.5,
             y if y > list.bottom - EDGE => 0.5,
             _ => return false,
         };
         let scroll = |core: &Self| core.library.as_ref().map(|l| l.scroll);
         let before = scroll(self);
-        self.sidebar_scroll(h, lines);
+        self.sidebar_scroll(w, h, lines);
         scroll(self) != before
     }
 
@@ -1098,7 +1124,8 @@ impl AppCore {
     }
 
     pub fn is_over_sidebar(&self, client_w_dip: f32, client_h_dip: f32, x: f32, y: f32) -> bool {
-        x < self.library_sidebar_w(client_w_dip) && self.sidebar_layout(client_h_dip).card.contains(x, y)
+        self.panel_rect(PanelId::Folders, client_w_dip, client_h_dip)
+            .is_some_and(|r| r.contains(x, y))
     }
 
     /// Updates what the mouse points at in the sidebar and the bar above the images; `true` to
@@ -1106,9 +1133,9 @@ impl AppCore {
     pub fn sidebar_hover(&mut self, client_w_dip: f32, client_h_dip: f32, x: f32, y: f32) -> bool {
         let over_popup = self.is_over_popup(client_w_dip, client_h_dip, x, y);
         let bar_y = if over_popup { f32::MIN } else { y };
-        let bar_changed = self.context_bar_hover(client_w_dip, x, bar_y);
+        let bar_changed = self.context_bar_hover(client_w_dip, client_h_dip, x, bar_y);
         let hit = if self.is_over_sidebar(client_w_dip, client_h_dip, x, y) {
-            self.sidebar_hit(client_h_dip, x, y)
+            self.sidebar_hit(client_w_dip, client_h_dip, x, y)
         } else {
             None
         };
@@ -1116,8 +1143,8 @@ impl AppCore {
         library.is_some_and(|l| std::mem::replace(&mut l.hovered, hit.clone()) != hit) || bar_changed
     }
 
-    pub fn sidebar_scroll(&mut self, client_h_dip: f32, lines: f32) {
-        let layout = self.sidebar_layout(client_h_dip);
+    pub fn sidebar_scroll(&mut self, client_w_dip: f32, client_h_dip: f32, lines: f32) {
+        let Some(layout) = self.sidebar_layout(client_w_dip, client_h_dip) else { return };
         let has_folders = !self.config.library_folders.is_empty();
         if let Some(library) = &mut self.library {
             library.list_h = layout.list.height();
@@ -1172,7 +1199,7 @@ impl AppCore {
         if !self.is_over_sidebar(client_w_dip, client_h_dip, x, y) {
             return false;
         }
-        let Some(SidebarHit::Node(Facet::Folder(folder))) = self.sidebar_hit(client_h_dip, x, y) else {
+        let Some(SidebarHit::Node(Facet::Folder(folder))) = self.sidebar_hit(client_w_dip, client_h_dip, x, y) else {
             return false;
         };
         self.leave_out_folder(folder);
@@ -1190,6 +1217,127 @@ impl AppCore {
         true
     }
 
+    /// Keyboard navigation while the Folders panel has focus.
+    pub fn sidebar_key(
+        &mut self,
+        key: &TextKey,
+        client_w_dip: f32,
+        client_h_dip: f32,
+    ) -> SidebarOutcome {
+        let Some(layout) = self.sidebar_layout(client_w_dip, client_h_dip) else {
+            self.panels.focus = UiFocus::Grid;
+            return SidebarOutcome::Redraw;
+        };
+        let has_folders = !self.config.library_folders.is_empty();
+        let actionable_indices = |lib: &LibraryCore, albums: &AlbumStore| -> Vec<usize> {
+            lib.rows(has_folders, albums)
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, row)| match row {
+                    Row::Hint(_) | Row::Caption(..) => None,
+                    Row::All | Row::Node(_) | Row::Album(_) | Row::Search(_) => Some(i),
+                })
+                .collect()
+        };
+        let reveal = |lib: &mut LibraryCore, row_idx: usize, total: usize| {
+            lib.list_h = layout.list.height();
+            let top = row_idx as f32 * ROW_H;
+            let bottom = top + ROW_H;
+            let max = layout.max_scroll(total);
+            if top < lib.scroll {
+                lib.scroll = top.clamp(0.0, max);
+            } else if bottom > lib.scroll + layout.list.height() {
+                lib.scroll = (bottom - layout.list.height()).clamp(0.0, max);
+            }
+        };
+        match key {
+            TextKey::Escape => {
+                self.panels.focus = UiFocus::Grid;
+                return SidebarOutcome::Redraw;
+            }
+            TextKey::Down | TextKey::Up | TextKey::Home | TextKey::End => {
+                if let Some(lib) = self.library.as_mut() {
+                    let indices = actionable_indices(lib, &self.albums);
+                    let total = lib.rows(has_folders, &self.albums).len();
+                    if indices.is_empty() {
+                        lib.focused_row = None;
+                        return SidebarOutcome::Redraw;
+                    }
+                    let cur_pos = lib
+                        .focused_row
+                        .and_then(|r| indices.iter().position(|&i| i == r));
+                    let next_idx = match key {
+                        TextKey::Home => indices[0],
+                        TextKey::End => indices[indices.len() - 1],
+                        TextKey::Down => match cur_pos {
+                            Some(p) => indices[(p + 1).min(indices.len() - 1)],
+                            None => indices[0],
+                        },
+                        TextKey::Up => match cur_pos {
+                            Some(p) => indices[p.saturating_sub(1)],
+                            None => indices[0],
+                        },
+                        _ => unreachable!(),
+                    };
+                    lib.focused_row = Some(next_idx);
+                    reveal(lib, next_idx, total);
+                }
+                return SidebarOutcome::Redraw;
+            }
+            TextKey::Right | TextKey::Left => {
+                if let Some(lib) = self.library.as_mut()
+                    && let Some(idx) = lib.focused_row
+                {
+                    let expand = *key == TextKey::Right;
+                    let facet = lib.rows(has_folders, &self.albums).get(idx).and_then(|row| {
+                        match row {
+                            Row::Node(n) if n.has_children => Some(n.facet.clone()),
+                            _ => None,
+                        }
+                    });
+                    if let Some(facet) = facet {
+                        if expand {
+                            lib.expanded.insert(facet);
+                        } else {
+                            lib.expanded.remove(&facet);
+                        }
+                        self.sidebar_scroll(client_w_dip, client_h_dip, 0.0);
+                    }
+                }
+                return SidebarOutcome::Redraw;
+            }
+            TextKey::Enter => {
+                enum Target { All, Facet(Facet), Search(String) }
+                let target = self.library.as_ref().and_then(|lib| {
+                    let idx = lib.focused_row?;
+                    match lib.rows(has_folders, &self.albums).get(idx)? {
+                        Row::All => Some(Target::All),
+                        Row::Node(n) => Some(Target::Facet(n.facet.clone())),
+                        Row::Album(a) => Some(Target::Facet(Facet::Album(a.name.clone()))),
+                        Row::Search(s) => Some(Target::Search(s.name.clone())),
+                        Row::Hint(_) | Row::Caption(..) => None,
+                    }
+                });
+                match target {
+                    Some(Target::All) => {
+                        let chosen = self.library.as_ref().and_then(|l| {
+                            let folder = l.selection.folder.clone().map(Facet::Folder);
+                            folder.or_else(|| l.selection.album.clone().map(Facet::Album))
+                        });
+                        if let Some(facet) = chosen {
+                            self.choose_in_library(&facet);
+                        }
+                    }
+                    Some(Target::Facet(facet)) => self.click_choice(&facet),
+                    Some(Target::Search(name)) => return self.open_search(&name),
+                    None => {}
+                }
+                return SidebarOutcome::Redraw;
+            }
+            _ => SidebarOutcome::Redraw,
+        }
+    }
+
     /// Handles a click into the sidebar or the bar above the images.
     pub fn sidebar_click(
         &mut self,
@@ -1200,9 +1348,10 @@ impl AppCore {
         double: bool,
     ) -> SidebarOutcome {
         if !self.is_over_sidebar(client_w_dip, client_h_dip, x, y) {
-            return self.context_bar_click(client_w_dip, x, y);
+            return self.context_bar_click(client_w_dip, client_h_dip, x, y);
         }
-        match self.sidebar_hit(client_h_dip, x, y) {
+        self.panels.focus = UiFocus::Panel(PanelId::Folders);
+        match self.sidebar_hit(client_w_dip, client_h_dip, x, y) {
             None => {}
             Some(SidebarHit::AddFolder) => return SidebarOutcome::PickFolder,
             Some(SidebarHit::Import) => return SidebarOutcome::Import,
@@ -1243,7 +1392,7 @@ impl AppCore {
             }
             Some(SidebarHit::Node(facet)) => self.click_choice(&facet),
         }
-        self.sidebar_scroll(client_h_dip, 0.0);
+        self.sidebar_scroll(client_w_dip, client_h_dip, 0.0);
         SidebarOutcome::Redraw
     }
 
@@ -1257,8 +1406,9 @@ impl AppCore {
     }
 
     pub fn sidebar_panel(&self, client_w_dip: f32, client_h_dip: f32) -> Option<Panel> {
-        let library = self.library.as_ref().filter(|_| self.library_sidebar_w(client_w_dip) > 0.0)?;
-        let layout = self.sidebar_layout(client_h_dip);
+        let library = self.library.as_ref()?;
+        let layout = self.sidebar_layout(client_w_dip, client_h_dip)?;
+        let focused = self.panels.focus == UiFocus::Panel(PanelId::Folders);
         let mut p = Panel { card: layout.card, shapes: Vec::with_capacity(160) };
         p.boxed(layout.card, 0.0, Some(Ink::Card), None);
         let rows = library.rows(!self.config.library_folders.is_empty(), &self.albums);
@@ -1272,6 +1422,9 @@ impl AppCore {
             if drop_on == Some(index) {
                 let target = DipRect::new(r.left, r.top + 1.0, r.width(), ROW_H - 2.0);
                 p.boxed(target, 5.0, Some(Ink::Hover), Some((Ink::AccentBorder, 1.5)));
+            } else if focused && library.focused_row == Some(index) {
+                let target = DipRect::new(r.left, r.top + 1.0, r.width(), ROW_H - 2.0);
+                p.boxed(target, 5.0, None, Some((Ink::AccentBorder, 1.0)));
             }
             match row {
                 Row::All => {
@@ -1330,9 +1483,15 @@ impl AppCore {
             }
         }
         // Covers list entries that are scrolled half out of sight.
-        let title = DipRect::new(0.0, layout.card.top, SIDEBAR_W, TITLE_H);
+        let title = DipRect::new(layout.card.left, layout.card.top, layout.card.width(), TITLE_H);
         p.boxed(title, 0.0, Some(Ink::Card), None);
-        p.text(DipRect::new(12.0, title.top, 110.0, TITLE_H), "Library", TextStyle::Title, Ink::Text);
+        let label_w = (layout.add.left - layout.card.left - 14.0).max(20.0);
+        p.text(
+            DipRect::new(layout.card.left + 10.0, title.top, label_w, TITLE_H),
+            "Library",
+            TextStyle::Title,
+            Ink::Text,
+        );
         let hovered = library.hovered == Some(SidebarHit::AddFolder);
         let urgent = self.config.library_folders.is_empty();
         let fill = match (hovered, urgent) {
@@ -1340,9 +1499,16 @@ impl AppCore {
             (false, true) => Ink::Accent,
             (false, false) => Ink::Pill,
         };
+        let add_label = if layout.card.width() < 220.0 { "+ Add" } else { "+ Add folder" };
         p.boxed(layout.add, 5.0, Some(fill), Some((Ink::Border, 1.0)));
-        p.text(layout.add, "+ Add folder", TextStyle::SmallCenter, Ink::Text);
-        let bottom = DipRect::new(0.0, layout.status.top, SIDEBAR_W, STATUS_H);
+        p.text(layout.add, add_label, TextStyle::SmallCenter, Ink::Text);
+        let close_hovered = self.panels.close_hovered == Some(PanelId::Folders);
+        if close_hovered {
+            p.boxed(layout.close, 4.0, Some(Ink::Hover), None);
+        }
+        let close_ink = if close_hovered { Ink::Red } else { Ink::Muted };
+        p.text(layout.close, "✕", TextStyle::SmallCenter, close_ink);
+        let bottom = DipRect::new(layout.card.left, layout.status.top, layout.card.width(), STATUS_H);
         p.boxed(bottom, 0.0, Some(Ink::Card), None);
         let status = match library.progress {
             Some(0) => "Checking folders…".to_string(),
@@ -1359,9 +1525,26 @@ impl AppCore {
             let h = layout.list.height();
             let thumb = (h * h / (h + max)).max(24.0);
             let y = layout.list.top + (h - thumb) * (library.scroll / max).clamp(0.0, 1.0);
-            p.boxed(DipRect::new(SIDEBAR_W - 5.0, y, 3.0, thumb), 1.5, Some(Ink::Border), None);
+            p.boxed(DipRect::new(layout.card.right - 5.0, y, 3.0, thumb), 1.5, Some(Ink::Border), None);
         }
-        p.boxed(DipRect::new(SIDEBAR_W - 1.0, layout.card.top, 1.0, layout.card.height()), 0.0, Some(Ink::Border), None);
+        if focused {
+            p.boxed(
+                DipRect::new(layout.card.left, layout.card.top, layout.card.width(), 2.0),
+                0.0,
+                Some(Ink::AccentBorder),
+                None,
+            );
+        }
+        let border_x = match layout.side {
+            PanelSide::Left => layout.card.right - 1.0,
+            PanelSide::Right => layout.card.left,
+        };
+        p.boxed(
+            DipRect::new(border_x, layout.card.top, 1.0, layout.card.height()),
+            0.0,
+            Some(Ink::Border),
+            None,
+        );
         Some(p)
     }
 
@@ -1385,9 +1568,9 @@ impl AppCore {
             return None;
         }
         let (folders, rect) = if self.is_over_sidebar(client_w_dip, client_h_dip, x, y) {
-            self.shortened_entry(client_h_dip, x, y)?
+            self.shortened_entry(client_w_dip, client_h_dip, x, y)?
         } else {
-            self.shortened_title(client_w_dip, x, y)?
+            self.shortened_title(client_w_dip, client_h_dip, x, y)?
         };
         // The renderers draw it centered in a box of this size.
         let width = client_w_dip - 40.0;
@@ -1399,9 +1582,9 @@ impl AppCore {
         })
     }
 
-    fn shortened_entry(&self, client_h_dip: f32, x: f32, y: f32) -> Option<(Vec<String>, DipRect)> {
+    fn shortened_entry(&self, client_w_dip: f32, client_h_dip: f32, x: f32, y: f32) -> Option<(Vec<String>, DipRect)> {
         let library = self.library.as_ref()?;
-        let layout = self.sidebar_layout(client_h_dip);
+        let layout = self.sidebar_layout(client_w_dip, client_h_dip)?;
         if !layout.list.contains(x, y) {
             return None;
         }
@@ -1591,8 +1774,20 @@ mod tests {
         w.settle();
         assert_eq!(w.shown(), ["one/a.jpg", "one/b.jpg"]);
         assert!(two.join("a.jpg").exists());
-        assert_eq!(w.core.sidebar_click(W, H, SIDEBAR_W + 5.0, 300.0, false), SidebarOutcome::Outside);
-        assert_eq!(w.core.library_sidebar_w(500.0), 0.0, "no room in a small window");
+        assert_eq!(
+            w.core.sidebar_click(W, H, PanelId::Folders.default_width() + 5.0, 300.0, false),
+            SidebarOutcome::Outside
+        );
+        assert!(w.core.panel_rect(PanelId::Folders, 500.0, H).is_none(), "no room in a small window");
+
+        // Keyboard focus: Down + Enter selects folder, Escape returns focus to Grid.
+        w.core.panels.focus = UiFocus::Panel(PanelId::Folders);
+        assert_eq!(w.core.sidebar_key(&TextKey::Down, W, H), SidebarOutcome::Redraw);
+        assert_eq!(w.core.sidebar_key(&TextKey::Down, W, H), SidebarOutcome::Redraw);
+        assert_eq!(w.core.sidebar_key(&TextKey::Enter, W, H), SidebarOutcome::Redraw);
+        assert!(w.core.library.as_ref().unwrap().selection.folder.is_some());
+        assert_eq!(w.core.sidebar_key(&TextKey::Escape, W, H), SidebarOutcome::Redraw);
+        assert_eq!(w.core.panels.focus, UiFocus::Grid);
     }
 
     #[test]
@@ -1633,14 +1828,21 @@ mod tests {
         }
 
         // The button is only there if it is wanted.
-        let x = w.core.sidebar_layout(H).list.right - 10.0;
+        let list_top = w.core.sidebar_layout(W, H).unwrap().list.top;
+        let x = w.core.sidebar_layout(W, H).unwrap().list.right - 10.0;
+        let remove_count = |w: &Window| {
+            w.sidebar_texts()
+                .iter()
+                .filter(|(t, r)| t == "✕" && r.top >= list_top)
+                .count()
+        };
         w.core.config.library_remove_button = RemoveButton::Off;
         w.core.sidebar_hover(W, H, x, 300.0);
-        assert!(!listed(&w, "✕"));
+        assert_eq!(remove_count(&w), 0);
         w.core.config.library_remove_button = RemoveButton::Always;
-        assert_eq!(w.sidebar_texts().iter().filter(|(t, _)| t == "✕").count(), 2);
+        assert_eq!(remove_count(&w), 2);
         w.core.config.library_remove_button = RemoveButton::Hover;
-        assert!(!listed(&w, "✕"));
+        assert_eq!(remove_count(&w), 0);
 
         w.point_and_click("day", None, false);
         w.settle();
@@ -1953,17 +2155,17 @@ mod tests {
             found.map(|r| (r.left + 2.0, r.top + 4.0)).unwrap()
         };
         let (x, y) = place("All photos");
-        assert!(w.core.sidebar_menu(H, x, y).is_empty());
+        assert!(w.core.sidebar_menu(W, H, x, y).is_empty());
         assert_eq!(w.core.library_command(LibraryCommand::RemoveFolder), PopupOutcome::Redraw);
         let (x, y) = place("sub");
-        let menu = w.core.sidebar_menu(H, x, y);
+        let menu = w.core.sidebar_menu(W, H, x, y);
         assert!(matches!(menu.last(), Some(MenuEntry::Item { label, .. }) if label.contains("sub")));
         let removed = w.core.library_command(LibraryCommand::RemoveFolder);
         assert!(matches!(removed, PopupOutcome::UndoToast(text) if text.contains("stay")));
         w.settle();
         assert_eq!(w.shown(), ["one/a.jpg", "one/b.jpg", "two/a.jpg"]);
         let (x, y) = place("one");
-        let menu = w.core.sidebar_menu(H, x, y);
+        let menu = w.core.sidebar_menu(W, H, x, y);
         let again = MenuCommand::Library(LibraryCommand::RestoreFolders);
         assert!(matches!(menu.last(), Some(MenuEntry::Item { command, .. }) if *command == again));
         assert!(w.dir.join("one/sub/c.jpg").exists() && w.dir.join("one/a.jpg").exists());
@@ -2108,7 +2310,7 @@ mod tests {
         w.settle();
         let row = w.sidebar_texts().into_iter().find(|(t, _)| t.starts_with("one")).unwrap().1;
         for (to, works) in [("two", false), ("1", true)] {
-            let menu = w.core.sidebar_menu(H, row.left + 2.0, row.top + 4.0);
+            let menu = w.core.sidebar_menu(W, H, row.left + 2.0, row.top + 4.0);
             assert!(matches!(&menu[0], MenuEntry::Item { label, .. } if label.starts_with("Locate")));
             let asked = w.core.library_command(LibraryCommand::LocateFolder);
             assert!(matches!(asked, PopupOutcome::AskFolder(..)));
@@ -2430,11 +2632,11 @@ mod tests {
         let grab = |w: &mut Window, to: (f32, f32)| {
             let from = (600.0, 300.0);
             w.core.press_image(0, false, false, false, from);
-            assert_eq!(w.core.drag_moved(W, (603.0, 300.0)), DragStep::Nothing, "still a click");
-            assert_eq!(w.core.drag_moved(W, to), DragStep::Begin);
+            assert_eq!(w.core.drag_moved(W, H, (603.0, 300.0)), DragStep::Nothing, "still a click");
+            assert_eq!(w.core.drag_moved(W, H, to), DragStep::Begin);
             let paths = w.core.file_op_targets().unwrap();
             w.core.start_drag(paths);
-            w.core.drag_moved(W, to);
+            w.core.drag_moved(W, H, to);
         };
         let label = |w: &mut Window, copy: bool| -> Vec<String> {
             let start = Instant::now();

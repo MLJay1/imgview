@@ -11,7 +11,7 @@ use crate::core::paint::{Panel, Shape, TextStyle};
 use crate::core::theme::{Rgba, Theme, ThemeCache};
 use crate::core::thumbnails::DecodedThumbnail;
 use crate::core::ui::{
-    compute_search_bar_layout, empty_canvas_hint, fill_rect_cover, fit_rect_inside,
+    compute_search_bar_layout_in, empty_canvas_hint, fill_rect_cover, fit_rect_inside,
     format_exposure_summary, format_label_and_tags, truncate_middle, DipRect, GalleryItemLayout,
     GalleryState, SearchBarState, ToolbarIcon, ToolbarLayout, TooltipState, GALLERY_HEIGHT_DIP,
     SEARCH_BAR_HEIGHT_DIP, TOOLBAR_HEIGHT_DIP,
@@ -2145,7 +2145,11 @@ impl WgpuRenderer {
 
         // Floating Search Bar above gallery strip (Ctrl+F)
         if p.search_bar.open {
-            let sb = compute_search_bar_layout(client_w_dip, client_h_dip, bottom_bar_h);
+            let (sb_left, sb_right) = p
+                .overview
+                .as_ref()
+                .map_or((0.0, client_w_dip), |ov| (ov.grid.area.left, ov.grid.area.right));
+            let sb = compute_search_bar_layout_in(sb_left, sb_right, client_h_dip, bottom_bar_h);
             push_rect(
                 &mut rects,
                 sb.bar_rect,

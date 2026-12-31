@@ -11,7 +11,7 @@ use crate::core::paint::{Ink, Panel, Shape, TextStyle};
 use crate::core::theme::{Rgba, Theme, ThemeCache};
 use crate::core::thumbnails::DecodedThumbnail;
 use crate::core::ui::{
-    compute_search_bar_layout, empty_canvas_hint, fill_src_rect_for_bounds, fit_rect_inside,
+    compute_search_bar_layout_in, empty_canvas_hint, fill_src_rect_for_bounds, fit_rect_inside,
     format_exposure_summary, format_file_size, format_label_and_tags, truncate_middle, DipRect,
     GalleryItemLayout, GalleryState, SearchBarState, ToolbarIcon, ToolbarLayout, TooltipState,
     GALLERY_HEIGHT_DIP, SEARCH_BAR_HEIGHT_DIP, TOOLBAR_HEIGHT_DIP,
@@ -1558,8 +1558,13 @@ impl D2DRenderer {
             }
 
             if p.search_bar.open {
+                let (sb_left, sb_right) = p
+                    .overview
+                    .as_ref()
+                    .map_or((0.0, client_w_dip), |ov| (ov.grid.area.left, ov.grid.area.right));
                 self.draw_search_bar(
-                    client_w_dip,
+                    sb_left,
+                    sb_right,
                     client_h_dip,
                     bottom_bar_h,
                     p.search_bar,
@@ -2155,7 +2160,8 @@ impl D2DRenderer {
 
     unsafe fn draw_search_bar(
         &self,
-        client_w_dip: f32,
+        left_dip: f32,
+        right_dip: f32,
         client_h_dip: f32,
         bottom_bar_h: f32,
         search: &SearchBarState,
@@ -2166,7 +2172,7 @@ impl D2DRenderer {
             return;
         };
         let ctx = &self.dev.d2d_context;
-        let layout = compute_search_bar_layout(client_w_dip, client_h_dip, bottom_bar_h);
+        let layout = compute_search_bar_layout_in(left_dip, right_dip, client_h_dip, bottom_bar_h);
         let rr = to_rounded(layout.bar_rect, 8.0);
         unsafe {
             ctx.FillRoundedRectangle(&rr, &self.dev.brushes.modal_card_brush);

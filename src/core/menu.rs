@@ -3,7 +3,7 @@
 
 use crate::core::app::AppCore;
 use crate::core::compare::MAX_COMPARED;
-use crate::core::config::{Action, AppConfig};
+use crate::core::config::{Action, AppConfig, PanelId};
 use crate::core::library::LibraryCommand;
 use crate::core::metadata::{PICK_ACCEPTED, PICK_NONE, PICK_REJECTED};
 use serde::{Deserialize, Serialize};
@@ -92,6 +92,8 @@ pub enum MenuItem {
 
     GalleryStrip,
     Toolbar,
+    FoldersPanel,
+    ToggleAllPanels,
     Checkerboard,
     AlwaysOnTop,
     Settings,
@@ -119,12 +121,12 @@ pub const MENU_GROUPS: [MenuGroup; 8] = {
         ),
         ("File", &[CopyImage, CopyPath, OpenWith, Reveal, Properties]),
         ("Organize", &[Rename, MoveTo, CopyTo, Export, Delete]),
-        ("Window", &[GalleryStrip, Toolbar, Checkerboard, AlwaysOnTop, Settings]),
+        ("Window", &[GalleryStrip, Toolbar, FoldersPanel, ToggleAllPanels, Checkerboard, AlwaysOnTop, Settings]),
     ]
 };
 
 /// Hidden until the user asks for them: all of these are in the toolbar or the main menu.
-pub const HIDDEN_BY_DEFAULT: [MenuItem; 16] = {
+pub const HIDDEN_BY_DEFAULT: [MenuItem; 18] = {
     use MenuItem::*;
     [
         Slideshow,
@@ -141,6 +143,8 @@ pub const HIDDEN_BY_DEFAULT: [MenuItem; 16] = {
         Bursts,
         GalleryStrip,
         Toolbar,
+        FoldersPanel,
+        ToggleAllPanels,
         Checkerboard,
         AlwaysOnTop,
     ]
@@ -199,6 +203,8 @@ impl MenuItem {
             Self::Delete => "Move to Trash",
             Self::GalleryStrip => "Gallery Strip",
             Self::Toolbar => "Toolbar",
+            Self::FoldersPanel => "Folders Panel",
+            Self::ToggleAllPanels => "Hide/Show Panels",
             Self::Checkerboard => "Transparency Checkerboard",
             Self::AlwaysOnTop => "Always on Top",
             Self::Settings => "Settings…",
@@ -256,6 +262,8 @@ impl MenuItem {
             Self::Delete => Action::DeleteToRecycleBin,
             Self::GalleryStrip => Action::ToggleGallery,
             Self::Toolbar => Action::ToggleToolbar,
+            Self::FoldersPanel => Action::ToggleFoldersPanel,
+            Self::ToggleAllPanels => Action::ToggleAllPanels,
             Self::Checkerboard => Action::ToggleCheckerboard,
             Self::AlwaysOnTop => Action::ToggleAlwaysOnTop,
             Self::Settings => Action::OpenSettings,
@@ -336,6 +344,7 @@ impl AppCore {
             | Delete => (has_path, false),
             GalleryStrip => (true, self.config.gallery_visible),
             Toolbar => (true, self.is_toolbar_shown()),
+            FoldersPanel | ToggleAllPanels => (false, false),
             Checkerboard => (true, self.config.checkerboard_transparency),
             AlwaysOnTop => (true, self.always_on_top),
             Settings => (true, false),
@@ -378,6 +387,8 @@ impl AppCore {
             SaveRotations => (self.unsaved_turns() > 0, false),
             Fullscreen => (true, self.fullscreen),
             Toolbar => (true, self.is_toolbar_shown()),
+            FoldersPanel => (self.is_panel_available(PanelId::Folders), self.is_panel_visible(PanelId::Folders)),
+            ToggleAllPanels => (self.any_panel_available(), false),
             AlwaysOnTop => (true, self.always_on_top),
             Fit | ActualSize | InfoHud | Slideshow | RawDemosaic | RotateLeft | RotateRight
             | FlipHorizontal | FlipVertical | NextImage | PreviousImage | CopyImage | OpenWith
@@ -444,6 +455,28 @@ impl AppCore {
         }
         m.extend([
             on_canvas(GalleryStrip, config.gallery_visible),
+            MenuEntry::Separator,
+            entry(
+                config,
+                FoldersPanel,
+                self.is_panel_visible(PanelId::Folders),
+                self.is_panel_available(PanelId::Folders),
+            ),
+            MenuEntry::Item {
+                label: if self.panels_hidden_by_tab() {
+                    "Show Panels".to_string()
+                } else {
+                    "Hide Panels".to_string()
+                },
+                shortcut: config
+                    .keybinds
+                    .get(&Action::ToggleAllPanels)
+                    .map(|c| c.display())
+                    .unwrap_or_default(),
+                command: MenuCommand::Action(Action::ToggleAllPanels),
+                checked: false,
+                enabled: self.any_panel_available(),
+            },
             MenuEntry::Separator,
             entry(config, Search, false, true),
             entry(config, Browse, false, true),

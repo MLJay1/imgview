@@ -2,6 +2,7 @@
 //! operation as the dialog, so RAW, JPEG and XMP files stay together and nothing is overwritten.
 
 use crate::core::app::AppCore;
+use crate::core::config::PanelId;
 use crate::core::fit::{fit, text_width};
 use crate::core::overview::{plural, FileOp, FileOpKind};
 use crate::core::paint::{Ink, Panel, TextStyle};
@@ -97,8 +98,8 @@ impl AppCore {
         self.drag.as_ref().is_some_and(|d| d.cargo.is_some())
     }
 
-    pub fn drag_moved(&mut self, client_w_dip: f32, at: (f32, f32)) -> DragStep {
-        let has_targets = self.library_sidebar_w(client_w_dip) > 0.0;
+    pub fn drag_moved(&mut self, client_w_dip: f32, client_h_dip: f32, at: (f32, f32)) -> DragStep {
+        let has_targets = self.panel_rect(PanelId::Folders, client_w_dip, client_h_dip).is_some();
         let Some(drag) = &mut self.drag else { return DragStep::Nothing };
         drag.at = at;
         if drag.cargo.is_some() {
@@ -135,7 +136,7 @@ impl AppCore {
         let Some(at) = self.drag.as_ref().filter(|d| d.cargo.is_some()).map(|d| d.at) else {
             return false;
         };
-        if self.library_sidebar_w(client_w_dip) == 0.0 {
+        if self.panel_rect(PanelId::Folders, client_w_dip, client_h_dip).is_none() {
             return self.cancel_drag();
         }
         let mut changed = self.scroll_sidebar_at_edge(client_w_dip, client_h_dip, at);

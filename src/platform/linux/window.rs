@@ -10,8 +10,8 @@ use crate::core::canvas::{ViewTransform, ViewportRect};
 use crate::core::catalog::Selection;
 use crate::core::compare::{CompareOutcome, WindowSize};
 use crate::core::config::{
-    Action, AppConfig, DoubleClickAction, ExcludeClick, KeyChord, ShowVideos, SortOrder, StartView, TrackpadZoomModifier,
-    WheelBehavior,
+    Action, AppConfig, DoubleClickAction, ExcludeClick, KeyChord, PanelId, ShowVideos, SortOrder,
+    StartView, TrackpadZoomModifier, WheelBehavior,
 };
 use crate::core::decode::{
     decode_animation_while, decode_file_progressive, has_fast_scrub_preview,
@@ -28,6 +28,7 @@ use crate::core::overview::{
 };
 use crate::core::library::{LibraryMessage, SidebarOutcome, ViewChange};
 use crate::core::menu::{MenuCommand, MenuEntry};
+use crate::core::panels::{CursorKind, PanelMouseOutcome, PanelReleaseOutcome, UiFocus};
 use crate::core::popup::{PopupOutcome, TaskMessage};
 use crate::core::toast::ToastState;
 use crate::core::video::is_video;
@@ -38,10 +39,10 @@ use crate::core::thumbnails::{
     ThumbnailScheduler,
 };
 use crate::core::ui::{
-    compute_search_bar_layout, directional_scrub_thumb_indices, hit_test_sort_menu,
-    overview_tooltip, prioritize_thumbnail_indices, toolbar_tooltip, GalleryDragState,
-    GalleryState, SearchBarState, SortMenuLayout, TextKey, ToolbarIcon, ToolbarLayout,
-    TooltipState, GALLERY_HEIGHT_DIP, TOOLBAR_HEIGHT_DIP,
+    directional_scrub_thumb_indices, hit_test_sort_menu, overview_tooltip,
+    prioritize_thumbnail_indices, toolbar_tooltip, GalleryDragState, GalleryState,
+    SearchBarState, SortMenuLayout, TextKey, ToolbarIcon, ToolbarLayout, TooltipState,
+    GALLERY_HEIGHT_DIP, TOOLBAR_HEIGHT_DIP,
 };
 use crate::platform::linux::folder_watch::{scan_folder_natural, FolderWatcher};
 use crate::platform::linux::menu::{
@@ -66,7 +67,7 @@ use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
-use winit::window::{Fullscreen, Icon, Window, WindowAttributes, WindowId, WindowLevel};
+use winit::window::{CursorIcon, Fullscreen, Icon, Window, WindowAttributes, WindowId, WindowLevel};
 
 const DOUBLE_CLICK_MS: u64 = 400;
 
@@ -252,6 +253,7 @@ struct LinuxState {
     file_op_thread: Option<std::thread::JoinHandle<()>>,
     /// The user has closed the window, but a file operation isn't done yet.
     closing: bool,
+    cursor: CursorKind,
 }
 
 impl Deref for LinuxState {
@@ -1333,6 +1335,15 @@ impl LinuxState {
         }
         match action {
             Action::ToggleOverview | Action::ToggleLibrary => self.change_view(action),
+            Action::ToggleFoldersPanel => {
+                self.core.toggle_panel(PanelId::Folders);
+                self.relayout_overview();
+            }
+            Action::ToggleAllPanels => {
+                if self.core.toggle_all_panels() {
+                    self.relayout_overview();
+                }
+            }
             Action::Compare => self.open_compare(),
             Action::FindIdentical | Action::FindSimilar => {
                 if self.overview.is_none() {
@@ -2200,17 +2211,23 @@ impl LinuxState {
         }
     }
 
-    /// `true` if the click was meant for the sidebar of the library.
-    fn sidebar_mouse_down(&mut self, x_dip: f32, y_dip: f32) -> bool {
-        let (cw_dip, ch_dip) = self.renderer.client_size_dip();
-        let mut double = false;
-        if self.core.is_over_sidebar(cw_dip, ch_dip, x_dip, y_dip) {
-            double = self.take_double_click();
-            if !double {
-                self.last_left_click = Some((Instant::now(), self.last_mouse_px));
-            }
+    fn update_cursor(&mut self, x_dip: f32, y_dip: f32) {
+        let (cw, ch) = self.renderer.client_size_dip();
+        let next = self.core.cursor_at(cw, ch, x_dip, y_dip);
+        if next != self.cursor {
+            self.cursor = next;
+            let icon = match next {
+                CursorKind::Default => CursorIcon::Default,
+                CursorKind::ResizeEw => CursorIcon::EwResize,
+                CursorKind::Grab => CursorIcon::Grab,
+                CursorKind::Grabbing => CursorIcon::Grabbing,
+            };
+            self.window.set_cursor(icon);
         }
-        match self.core.sidebar_click(cw_dip, ch_dip, x_dip, y_dip, double) {
+    }
+
+    fn apply_sidebar_outcome(&mut self, outcome: SidebarOutcome) -> bool {
+        match outcome {
             SidebarOutcome::Outside => return false,
             SidebarOutcome::Redraw => self.request_redraw(),
             SidebarOutcome::RebuildFilter => self.rebuild_gallery_filter_and_search(),
@@ -2228,6 +2245,36 @@ impl LinuxState {
             SidebarOutcome::UndoToast(message) => self.set_toast(ToastState::with_undo(message)),
         }
         true
+    }
+
+    /// `true` if the click was meant for the sidebar of the library or a docked panel.
+    fn sidebar_mouse_down(&mut self, x_dip: f32, y_dip: f32) -> bool {
+        let (cw_dip, ch_dip) = self.renderer.client_size_dip();
+        let over_panel = self.core.panel_layout(cw_dip, ch_dip).panels.iter().any(|p| {
+            p.resize_edge.contains(x_dip, y_dip) || p.rect.contains(x_dip, y_dip)
+        });
+        let mut double = false;
+        if over_panel {
+            double = self.take_double_click();
+            if !double {
+                self.last_left_click = Some((Instant::now(), self.last_mouse_px));
+            }
+        }
+        match self.core.panel_mouse_down(cw_dip, ch_dip, x_dip, y_dip, double) {
+            PanelMouseOutcome::CaptureMouse => {
+                self.update_cursor(x_dip, y_dip);
+                self.request_redraw();
+                return true;
+            }
+            PanelMouseOutcome::Handled => {
+                self.relayout_overview();
+                self.update_cursor(x_dip, y_dip);
+                return true;
+            }
+            PanelMouseOutcome::Outside => {}
+        }
+        let outcome = self.core.sidebar_click(cw_dip, ch_dip, x_dip, y_dip, double);
+        self.apply_sidebar_outcome(outcome)
     }
 
     /// Call after the list of shown images changed.
@@ -2466,6 +2513,25 @@ impl LinuxState {
         if self.modifiers.alt_key() {
             return false;
         }
+        if self.core.panels.focus == UiFocus::Panel(PanelId::Folders) {
+            let key = match code {
+                KeyCode::ArrowLeft => Some(TextKey::Left),
+                KeyCode::ArrowUp => Some(TextKey::Up),
+                KeyCode::ArrowRight => Some(TextKey::Right),
+                KeyCode::ArrowDown => Some(TextKey::Down),
+                KeyCode::End => Some(TextKey::End),
+                KeyCode::Home => Some(TextKey::Home),
+                KeyCode::Enter | KeyCode::NumpadEnter => Some(TextKey::Enter),
+                KeyCode::Escape => Some(TextKey::Escape),
+                _ => None,
+            };
+            if let Some(key) = key {
+                let (cw, ch) = self.renderer.client_size_dip();
+                let outcome = self.core.sidebar_key(&key, cw, ch);
+                self.apply_sidebar_outcome(outcome);
+                return true;
+            }
+        }
         let step = match code {
             KeyCode::ArrowLeft => CursorMove::Left,
             KeyCode::ArrowUp => CursorMove::Up,
@@ -2563,8 +2629,8 @@ impl LinuxState {
 
     /// The mouse was moved with the button down on an image.
     fn drag_images(&mut self, x_dip: f32, y_dip: f32) {
-        let (client_w_dip, _) = self.renderer.client_size_dip();
-        match self.core.drag_moved(client_w_dip, (x_dip, y_dip)) {
+        let (client_w_dip, client_h_dip) = self.renderer.client_size_dip();
+        match self.core.drag_moved(client_w_dip, client_h_dip, (x_dip, y_dip)) {
             DragStep::Nothing => return,
             DragStep::Redraw => {}
             DragStep::Begin => match self.overview_targets() {
@@ -3049,6 +3115,7 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
             should_close: false,
             file_op_thread: None,
             closing: false,
+            cursor: CursorKind::Default,
         };
 
         let proxy_tasks = self.proxy.clone();
@@ -3349,6 +3416,11 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                 st.gallery_drag = None;
                 st.gallery_state.scrollbar_dragging = false;
                 st.core.settings_cancel_drag();
+                if st.core.cancel_panel_drag() {
+                    st.relayout_overview();
+                }
+                st.cursor = CursorKind::Default;
+                st.window.set_cursor(CursorIcon::Default);
                 st.popup_menu = None;
                 st.hovered_toolbar = None;
                 st.gallery_state.hovered_index = None;
@@ -3376,6 +3448,9 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                 }
                 if let Some(ov) = st.overview.as_mut() {
                     changed |= ov.ui.hovered.take().is_some();
+                }
+                if st.core.panels.close_hovered.take().is_some() {
+                    changed = true;
                 }
                 st.clear_tooltip();
                 if changed {
@@ -3408,6 +3483,17 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                     // Other keys must not change what is behind the open menu.
                     if code == KeyCode::Escape {
                         st.popup_menu = None;
+                        st.request_redraw();
+                    }
+                    return;
+                }
+                if st.core.is_dragging_panel() {
+                    // Other keys must not change what is being dragged.
+                    if code == KeyCode::Escape {
+                        st.core.cancel_panel_drag();
+                        st.relayout_overview();
+                        st.cursor = CursorKind::Default;
+                        st.window.set_cursor(CursorIcon::Default);
                         st.request_redraw();
                     }
                     return;
@@ -3532,6 +3618,15 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                     return;
                 }
 
+                if st.core.is_dragging_panel() {
+                    let (cw_dip, ch_dip) = st.renderer.client_size_dip();
+                    if st.core.panel_mouse_move(cw_dip, ch_dip, x_dip, y_dip) {
+                        st.relayout_overview();
+                    }
+                    st.update_cursor(x_dip, y_dip);
+                    return;
+                }
+
                 if st.core.drag.is_some() {
                     st.drag_images(x_dip, y_dip);
                     return;
@@ -3602,9 +3697,11 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                 let (cw_dip, ch_dip) = st.renderer.client_size_dip();
                 if st.core.hover_popups(cw_dip, ch_dip, x_dip, y_dip)
                     | st.core.sidebar_hover(cw_dip, ch_dip, x_dip, y_dip)
+                    | st.core.panel_mouse_move(cw_dip, ch_dip, x_dip, y_dip)
                 {
                     st.request_redraw();
                 }
+                st.update_cursor(x_dip, y_dip);
 
                 let overview_tip = st.hover_overview(x_dip, y_dip);
                 if st.is_toolbar_shown() && y_dip <= TOOLBAR_HEIGHT_DIP {
@@ -3709,7 +3806,7 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                             let over_sidebar =
                                 st.core.is_over_sidebar(cw_dip, ch_dip, x_dip, y_dip);
                             if over_sidebar && !in_toolbar && !over_popup {
-                                let entries = st.core.sidebar_menu(ch_dip, x_dip, y_dip);
+                                let entries = st.core.sidebar_menu(cw_dip, ch_dip, x_dip, y_dip);
                                 if !entries.is_empty() {
                                     st.show_menu(entries, x_dip, y_dip);
                                 }
@@ -3769,7 +3866,7 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                             return;
                         }
                         if st.search_bar.open {
-                            let sb = compute_search_bar_layout(cw_dip, ch_dip, st.bottom_bar_h_dip());
+                            let sb = st.core.search_bar_layout(cw_dip, ch_dip);
                             if sb.bar_rect.contains(x_dip, y_dip) {
                                 if sb.close_rect.contains(x_dip, y_dip) {
                                     st.search_bar.close_and_clear();
@@ -3873,6 +3970,20 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                         st.last_left_click = Some((now, st.last_mouse_px));
                         st.dragging = true;
                     }
+                    (MouseButton::Left, ElementState::Released) if st.core.is_dragging_panel() => {
+                        match st.core.panel_mouse_up(cw_dip, ch_dip, x_dip, y_dip) {
+                            PanelReleaseOutcome::ClickThrough => {
+                                let outcome =
+                                    st.core.sidebar_click(cw_dip, ch_dip, x_dip, y_dip, false);
+                                st.apply_sidebar_outcome(outcome);
+                            }
+                            PanelReleaseOutcome::Handled => {
+                                st.relayout_overview();
+                            }
+                            PanelReleaseOutcome::None => {}
+                        }
+                        st.update_cursor(x_dip, y_dip);
+                    }
                     (MouseButton::Left, ElementState::Released) if st.core.drag.is_some() => {
                         let copy = st.modifiers.control_key();
                         let outcome = st.core.drop_images(cw_dip, ch_dip, copy);
@@ -3957,7 +4068,7 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                     return; // Scrolling must not change what is behind the open menu.
                 }
                 if st.core.is_over_sidebar(cw_dip, ch_dip, x_dip, y_dip) {
-                    st.core.sidebar_scroll(ch_dip, -dy_lines * 3.0);
+                    st.core.sidebar_scroll(cw_dip, ch_dip, -dy_lines * 3.0);
                     st.request_redraw();
                     return;
                 }

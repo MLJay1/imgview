@@ -34,6 +34,7 @@ use crate::core::overview::{
     MAX_BLOCKING_RATING_READS, OVERVIEW_BAR_HEIGHT_DIP, OVERVIEW_CARD_WIDTHS,
 };
 use crate::core::paint::{filter_menu_panel, sort_menu_panel, Panel};
+use crate::core::panels::{PanelsState, UiFocus};
 use crate::core::popup::TaskSender;
 use crate::core::rejected_hide::RejectedHideState;
 use crate::core::rename::RenameState;
@@ -44,11 +45,11 @@ use crate::core::tags::ColorLabel;
 use crate::core::thumbnails::ThumbnailScheduler;
 use crate::core::video::is_video;
 use crate::core::ui::{
-    compute_filter_menu_layout, compute_overview_toolbar_layout, compute_search_bar_layout,
+    compute_filter_menu_layout, compute_overview_toolbar_layout, compute_search_bar_layout_in,
     compute_sort_menu_layout, compute_toolbar_layout, format_titlebar, hit_test_filter_menu,
     hit_test_sort_menu, FilterMenuHit, FilterMenuLayout, FilterMenuState, GalleryDragState,
-    GalleryState, SearchBarState, SortMenuLayout, SortMenuState, TextKey, ToolbarIcon,
-    ToolbarLayout, TooltipState, GALLERY_HEIGHT_DIP, TOOLBAR_HEIGHT_DIP,
+    GalleryState, SearchBarLayout, SearchBarState, SortMenuLayout, SortMenuState, TextKey,
+    ToolbarIcon, ToolbarLayout, TooltipState, GALLERY_HEIGHT_DIP, TOOLBAR_HEIGHT_DIP,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -327,6 +328,7 @@ pub struct AppCore {
     pub grid_is_home: bool,
     /// Replaces the folder as the source of images while it is open.
     pub library: Option<Box<LibraryCore>>,
+    pub panels: PanelsState,
     pub(crate) drag: Option<PhotoDrag>,
     /// Waits until changed ratings are saved before starting a batch file operation.
     pub pending_file_op: Option<Box<FileOp>>,
@@ -423,6 +425,7 @@ impl AppCore {
             overview: None,
             grid_is_home,
             library: None,
+            panels: PanelsState::default(),
             pending_file_op: None,
             failed_writes: HashSet::new(),
             drag: None,
@@ -829,7 +832,13 @@ impl AppCore {
         panels.extend(self.toast_panel(client_w_dip, client_h_dip));
         panels.extend(self.empty_show_rejected_panel(client_w_dip, client_h_dip));
         panels.extend(self.drag_panel(client_w_dip, client_h_dip));
+        panels.extend(self.panel_drag_overlays(client_w_dip, client_h_dip));
         panels
+    }
+
+    pub fn search_bar_layout(&self, client_w_dip: f32, client_h_dip: f32) -> SearchBarLayout {
+        let (left, right) = self.grid_center_bounds(client_w_dip, client_h_dip);
+        compute_search_bar_layout_in(left, right, client_h_dip, self.bottom_bar_h_dip())
     }
 
     /// Whether the mouse belongs to a popup or the search bar instead of what is below.
@@ -839,7 +848,8 @@ impl AppCore {
             || self.is_popup_open()
             || self.is_over_toast(client_w_dip, client_h_dip, x, y)
             || (self.search_bar.open
-                && compute_search_bar_layout(client_w_dip, client_h_dip, self.bottom_bar_h_dip())
+                && self
+                    .search_bar_layout(client_w_dip, client_h_dip)
                     .bar_rect
                     .contains(x, y))
     }
@@ -873,8 +883,7 @@ impl AppCore {
             changed |= self.export_hover(client_w_dip, x, y);
         }
         if self.search_bar.open {
-            let bar =
-                compute_search_bar_layout(client_w_dip, client_h_dip, self.bottom_bar_h_dip());
+            let bar = self.search_bar_layout(client_w_dip, client_h_dip);
             let over = bar.close_rect.contains(x, y);
             changed |= std::mem::replace(&mut self.search_bar.close_hovered, over) != over;
         }
@@ -941,9 +950,10 @@ impl AppCore {
         } else {
             0.0
         };
+        let (left, right) = self.grid_center_bounds(client_w_dip, client_h_dip);
         OverviewGrid::new(
-            self.library_sidebar_w(client_w_dip),
-            client_w_dip,
+            left,
+            right,
             client_h_dip,
             toolbar_h + CONTEXT_BAR_H,
             self.config.overview_card_size,
@@ -1186,6 +1196,8 @@ impl AppCore {
         self.rejected_hide.reset_for_view_change();
         self.close_menus();
         self.close_popups();
+        self.panels.drag = None;
+        self.panels.focus = UiFocus::Grid;
         self.last_rename = None;
         if let Some(last) = &mut self.last_move {
             last.edit_id = None;
