@@ -257,8 +257,7 @@ pub fn filter_menu_panel(
     }
 
     let clear_key = config
-        .keybinds
-        .get(&Action::ClearFilters)
+        .bound_chord(Action::ClearFilters)
         .map(|c| format!("  •  {} clear", c.display()))
         .unwrap_or_default();
     let hint = match pointed_at {

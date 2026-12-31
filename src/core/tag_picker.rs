@@ -356,8 +356,7 @@ impl AppCore {
         }
         let undo = self
             .config
-            .keybinds
-            .get(&Action::UndoMetadata)
+            .bound_chord(Action::UndoMetadata)
             .map(|c| format!("  •  {} undo", c.display()))
             .unwrap_or_default();
         p.footer(layout.footer, format!("↑↓ Enter toggle{undo}  •  Esc close"));

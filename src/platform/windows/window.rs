@@ -1525,11 +1525,17 @@ impl WindowState {
         self.core.is_popup_open()
             || (self.search_bar.open && self.search_bar.focused)
             || self.core.has_properties_text_focus()
+            || self.core.has_settings_search_focus()
     }
 
     fn type_text(&mut self, text: String) -> DeferredOp {
         let key = TextKey::Insert(text);
-        if self.core.is_popup_open() {
+        if self.core.has_settings_search_focus() {
+            if self.core.settings_key(&key) {
+                self.invalidate();
+            }
+            DeferredOp::None
+        } else if self.core.is_popup_open() {
             let outcome = self.core.popup_key(&key);
             self.apply_popup_outcome(outcome)
         } else if self.core.has_properties_text_focus() {
@@ -5233,7 +5239,10 @@ unsafe extern "system" fn wnd_proc(
             // The key that opened a text field also arrives here and isn't meant for it.
             let typed = char::from_u32(wparam.0 as u32)
                 .filter(|&ch| ch >= ' ' && ch != '\x7f')
-                .filter(|_| !state.ignore_char && !state.settings.open);
+                .filter(|_| {
+                    !state.ignore_char
+                        && (!state.settings.open || state.core.has_settings_search_focus())
+                });
             let op = match typed {
                 Some(ch) => state.type_text(ch.to_string()),
                 None => DeferredOp::None,
@@ -5293,11 +5302,24 @@ unsafe extern "system" fn wnd_proc(
                     state.settings.capturing_action = None;
                     state.invalidate();
                     (Some(LRESULT(0)), DeferredOp::None)
+                } else if vk == 0x2E
+                    && unsafe {
+                        GetKeyState(VK_CONTROL.0 as i32) >= 0
+                            && GetKeyState(VK_SHIFT.0 as i32) >= 0
+                            && GetKeyState(VK_MENU.0 as i32) >= 0
+                    }
+                {
+                    let toast = state.core.clear_captured_keybind(target_action);
+                    state.ignore_char = true;
+                    state.show_toast(toast);
+                    state.invalidate();
+                    (Some(LRESULT(0)), DeferredOp::None)
                 } else if let Some(new_chord) = vk_to_keychord(vk) {
                     if msg == WM_SYSKEYDOWN {
                         state.last_syskey_handled = true;
                     }
                     let toast = state.core.apply_keybind_capture(target_action, new_chord);
+                    state.ignore_char = true;
                     state.show_toast(toast);
                     state.invalidate();
                     (Some(LRESULT(0)), DeferredOp::None)
@@ -5306,28 +5328,45 @@ unsafe extern "system" fn wnd_proc(
                 }
             } else if state.settings.open {
                 if vk == 0x1B {
-                    let had_drag = state.settings.drag.is_some();
-                    state.core.toggle_settings();
-                    state.clear_tooltip();
-                    state.invalidate();
-                    let op = if had_drag {
-                        DeferredOp::ReleaseMouse
+                    if state.core.settings_key(&TextKey::Escape) {
+                        state.invalidate();
+                        (Some(LRESULT(0)), DeferredOp::None)
                     } else {
-                        DeferredOp::None
-                    };
-                    (Some(LRESULT(0)), op)
+                        let had_drag = state.settings.drag.is_some();
+                        state.core.toggle_settings();
+                        state.clear_tooltip();
+                        state.invalidate();
+                        let op = if had_drag {
+                            DeferredOp::ReleaseMouse
+                        } else {
+                            DeferredOp::None
+                        };
+                        (Some(LRESULT(0)), op)
+                    }
                 } else if let Some(chord) = vk_to_keychord(vk)
-                    && let Some(action @ (Action::OpenSettings | Action::CloseWindow)) =
+                    && let Some(action @ (Action::OpenSettings | Action::CloseWindow | Action::ToggleSearch)) =
                         state.config.action_for_chord(&chord)
                 {
                     if msg == WM_SYSKEYDOWN {
                         state.last_syskey_handled = true;
                     }
-                    let op = state.handle_action(action);
+                    let op = if action == Action::ToggleSearch {
+                        state.core.focus_settings_search();
+                        state.ignore_char = true;
+                        state.invalidate();
+                        DeferredOp::None
+                    } else {
+                        state.handle_action(action)
+                    };
                     (Some(LRESULT(0)), op)
                 } else if msg == WM_SYSKEYDOWN && vk == 0x73 {
                     // Allow Alt+F4 while Settings is open.
                     (None, DeferredOp::None)
+                } else if let Some(key) = text_key(vk, hwnd) {
+                    if state.core.settings_key(&key) {
+                        state.invalidate();
+                    }
+                    (Some(LRESULT(0)), DeferredOp::None)
                 } else {
                     (Some(LRESULT(0)), DeferredOp::None)
                 }

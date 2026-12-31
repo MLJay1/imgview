@@ -1061,7 +1061,7 @@ impl AppCore {
             if self.running_import.is_none() {
                 return PopupOutcome::Redraw;
             }
-            let key = self.config.keybinds.get(&Action::ImportPhotos);
+            let key = self.config.bound_chord(Action::ImportPhotos);
             let hint = key.map(|c| format!("  •  {} cancels", c.display())).unwrap_or_default();
             return PopupOutcome::Toast(format!("Importing… {done} of {total}{hint}"));
         }

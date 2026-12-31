@@ -1821,12 +1821,12 @@ impl AppCore {
     /// Binds `new_chord` to `target_action`, swapping with or clearing any conflicting action so
     /// two actions can never share the same chord. Returns the toast confirmation message.
     pub fn apply_keybind_capture(&mut self, target_action: Action, new_chord: KeyChord) -> String {
-        let old_chord = self.config.keybinds.get(&target_action).cloned();
+        let old_chord = self.config.bound_chord(target_action).cloned();
         let conflicting = self
             .config
             .keybinds
             .iter()
-            .find(|(a, c)| **a != target_action && **c == new_chord)
+            .find(|(a, c)| **a != target_action && !c.is_none() && **c == new_chord)
             .map(|(&a, _)| a);
         let msg = match (conflicting, old_chord) {
             (Some(other_action), Some(prev_chord)) => {
@@ -1839,7 +1839,7 @@ impl AppCore {
                 )
             }
             (Some(other_action), None) => {
-                self.config.keybinds.remove(&other_action);
+                self.config.keybinds.insert(other_action, KeyChord::none());
                 self.config.keybinds.insert(target_action, new_chord.clone());
                 format!(
                     "Bound {} (cleared {})",
@@ -1855,6 +1855,14 @@ impl AppCore {
         self.settings.capturing_action = None;
         self.save_config();
         msg
+    }
+
+    /// Clears the shortcut of `target_action` (for example by pressing `Del` while capturing).
+    pub fn clear_captured_keybind(&mut self, target_action: Action) -> String {
+        self.config.keybinds.insert(target_action, KeyChord::none());
+        self.settings.capturing_action = None;
+        self.save_config();
+        format!("Cleared shortcut for {}", target_action.label())
     }
 
     /// Where the dialog that asks for the destination of `op` starts.
@@ -1937,8 +1945,9 @@ mod tests {
         core.config.keybinds.remove(&Action::ZoomFit);
         let msg = core.apply_keybind_capture(Action::ZoomFit, KeyChord::new("Z"));
         assert!(msg.contains("cleared"));
-        assert_eq!(core.config.keybinds.get(&Action::ZoomFit), Some(&KeyChord::new("Z")));
-        assert_eq!(core.config.keybinds.get(&Action::Zoom100), None);
+        assert_eq!(core.config.bound_chord(Action::ZoomFit), Some(&KeyChord::new("Z")));
+        assert_eq!(core.config.bound_chord(Action::Zoom100), None);
+        assert_eq!(core.config.keybinds.get(&Action::Zoom100), Some(&KeyChord::none()));
     }
 
     #[test]

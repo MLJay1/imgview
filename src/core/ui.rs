@@ -786,7 +786,7 @@ pub struct TooltipState {
 }
 
 fn fmt_shortcut(config: &AppConfig, label: &str, action: Option<Action>) -> String {
-    match action.and_then(|a| config.keybinds.get(&a)) {
+    match action.and_then(|a| config.bound_chord(a)) {
         Some(chord) => format!("{label} ({})", chord.display()),
         None => label.to_string(),
     }
@@ -831,11 +831,11 @@ pub fn toolbar_tooltip(icon: ToolbarIcon, config: &AppConfig) -> String {
 /// Shown on the canvas while there is no image.
 pub fn empty_canvas_hint(config: &AppConfig) -> String {
     let mut hint = "Drop an image here".to_string();
-    if let Some(chord) = config.keybinds.get(&Action::OpenFile) {
+    if let Some(chord) = config.bound_chord(Action::OpenFile) {
         hint.push_str(&format!(" or press {} to open one", chord.display()));
     }
     if config.grid_views.has_library()
-        && let Some(chord) = config.keybinds.get(&Action::ToggleLibrary)
+        && let Some(chord) = config.bound_chord(Action::ToggleLibrary)
     {
         hint.push_str(&format!("  ·  {} for the library", chord.display()));
     }
@@ -1484,8 +1484,7 @@ pub fn compute_sort_menu_layout(
 
 pub fn sort_menu_footer(config: &AppConfig) -> String {
     config
-        .keybinds
-        .get(&Action::ReverseSort)
+        .bound_chord(Action::ReverseSort)
         .map(|c| format!("{} reverses the order", c.display()))
         .unwrap_or_default()
 }

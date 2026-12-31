@@ -3525,6 +3525,13 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                 if let Some(target_action) = st.settings.capturing_action {
                     if code == KeyCode::Escape {
                         st.settings.capturing_action = None;
+                    } else if code == KeyCode::Delete
+                        && !st.modifiers.control_key()
+                        && !st.modifiers.shift_key()
+                        && !st.modifiers.alt_key()
+                    {
+                        let toast = st.core.clear_captured_keybind(target_action);
+                        st.show_toast(toast);
                     } else if let Some(new_chord) = keycode_to_keychord(code, st.modifiers) {
                         let toast = st.core.apply_keybind_capture(target_action, new_chord);
                         st.show_toast(toast);
@@ -3534,14 +3541,33 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                 }
                 if st.settings.open {
                     if code == KeyCode::Escape {
-                        st.core.toggle_settings();
-                        st.clear_tooltip();
-                        st.request_redraw();
+                        if st.core.settings_key(&TextKey::Escape) {
+                            st.request_redraw();
+                        } else {
+                            st.core.toggle_settings();
+                            st.clear_tooltip();
+                            st.request_redraw();
+                        }
                     } else if let Some(chord) = keycode_to_keychord(code, st.modifiers)
-                        && let Some(action @ (Action::OpenSettings | Action::CloseWindow)) =
+                        && let Some(action @ (Action::OpenSettings | Action::CloseWindow | Action::ToggleSearch)) =
                             st.config.action_for_chord(&chord)
                     {
-                        st.handle_action(action);
+                        if action == Action::ToggleSearch {
+                            st.core.focus_settings_search();
+                            st.request_redraw();
+                        } else {
+                            st.handle_action(action);
+                        }
+                    } else if let Some(key) = st.text_key(code) {
+                        if st.core.settings_key(&key) {
+                            st.request_redraw();
+                        }
+                    } else if !st.modifiers.control_key()
+                        && !st.modifiers.alt_key()
+                        && let Some(text) = event.text.as_deref()
+                        && st.core.settings_key(&TextKey::Insert(text.to_string()))
+                    {
+                        st.request_redraw();
                     }
                     return;
                 }

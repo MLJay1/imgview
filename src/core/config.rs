@@ -477,7 +477,23 @@ impl KeyChord {
         }
     }
 
+    pub fn none() -> Self {
+        Self {
+            ctrl: false,
+            shift: false,
+            alt: false,
+            key: String::new(),
+        }
+    }
+
+    pub fn is_none(&self) -> bool {
+        self.key.is_empty()
+    }
+
     pub fn display(&self) -> String {
+        if self.is_none() {
+            return String::new();
+        }
         let mut parts = Vec::new();
         if self.ctrl {
             parts.push("Ctrl");
@@ -1451,8 +1467,20 @@ impl AppConfig {
         true
     }
 
+    /// The active shortcut for `action`, or `None` if unbound.
+    pub fn bound_chord(&self, action: Action) -> Option<&KeyChord> {
+        self.keybinds.get(&action).filter(|c| !c.is_none())
+    }
+
     pub fn action_for_chord(&self, chord: &KeyChord) -> Option<Action> {
-        if let Some((action, _)) = self.keybinds.iter().find(|(_, bound)| *bound == chord) {
+        if chord.is_none() {
+            return None;
+        }
+        if let Some((action, _)) = self
+            .keybinds
+            .iter()
+            .find(|(_, bound)| !bound.is_none() && *bound == chord)
+        {
             return Some(*action);
         }
         // Built-in ergonomic aliases if unbound elsewhere.

@@ -417,7 +417,7 @@ impl AppCore {
         if self.running_export.is_none() {
             return PopupOutcome::Redraw;
         }
-        let key = self.config.keybinds.get(&Action::Export);
+        let key = self.config.bound_chord(Action::Export);
         let hint = key.map(|c| format!("  •  {} cancels", c.display())).unwrap_or_default();
         PopupOutcome::Toast(format!("Exporting… {done} of {total}{hint}"))
     }

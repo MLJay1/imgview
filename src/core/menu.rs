@@ -278,7 +278,7 @@ impl MenuItem {
 fn entry(config: &AppConfig, item: MenuItem, checked: bool, enabled: bool) -> MenuEntry {
     let command = item.command();
     let shortcut = match command {
-        MenuCommand::Action(action) => config.keybinds.get(&action).map(|c| c.display()),
+        MenuCommand::Action(action) => config.bound_chord(action).map(|c| c.display()),
         MenuCommand::OpenSelected => Some("Enter".to_string()),
         MenuCommand::SelectAll => Some("Ctrl+A".to_string()),
         MenuCommand::OpenWith | MenuCommand::CopyTo | MenuCommand::Library(_) => None,
@@ -438,7 +438,7 @@ impl AppCore {
         let grid = self.overview.is_some();
         let action = |label: &str, action: Action| MenuEntry::Item {
             label: label.to_string(),
-            shortcut: config.keybinds.get(&action).map(|c| c.display()).unwrap_or_default(),
+            shortcut: config.bound_chord(action).map(|c| c.display()).unwrap_or_default(),
             command: MenuCommand::Action(action),
             checked: false,
             enabled: true,
@@ -480,8 +480,7 @@ impl AppCore {
                     "Hide Panels".to_string()
                 },
                 shortcut: config
-                    .keybinds
-                    .get(&Action::ToggleAllPanels)
+                    .bound_chord(Action::ToggleAllPanels)
                     .map(|c| c.display())
                     .unwrap_or_default(),
                 command: MenuCommand::Action(Action::ToggleAllPanels),
