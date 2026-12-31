@@ -6,7 +6,7 @@ use crate::core::decode::DecodedImage;
 use crate::core::import::ImportMessage;
 use crate::core::overview::{FileOp, RatingEdit};
 use crate::core::properties::FileHeaderInfo;
-use crate::core::rename::RenameSource;
+use crate::core::rename::{Picture, RenameSource};
 use crate::core::ui::TextKey;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -51,6 +51,7 @@ pub enum TaskMessage {
     /// Groups of files with their sizes.
     Duplicates { id: u64, similar: bool, groups: Vec<Vec<(u64, PathBuf)>> },
     ExportProgress { done: usize, total: usize },
+    ExportPreview { id: u64, picture: Picture },
     Import(ImportMessage),
     ComparedImage { path: PathBuf, result: Result<Arc<DecodedImage>, String> },
     OverviewHeaders { id: u64, entries: Vec<(PathBuf, FileHeaderInfo)>, done: bool },
@@ -143,6 +144,10 @@ impl AppCore {
                 self.duplicate_progress(id, done, total)
             }
             TaskMessage::ExportProgress { done, total } => self.export_progress(done, total),
+            TaskMessage::ExportPreview { id, picture } => {
+                self.export_preview_ready(id, picture);
+                PopupOutcome::Redraw
+            }
             TaskMessage::Import(message) => self.import_message(message),
             TaskMessage::ComparedImage { path, result } => {
                 self.compared_image_ready(&path, result);

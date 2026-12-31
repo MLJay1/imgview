@@ -37,7 +37,7 @@ A fast, lightweight image viewer and photo library for **Windows** and **Linux**
 - Batch rename (`F2`) by capture date, camera, or number with a preview; undo with `Ctrl+Z`
 - Find identical files and similar images (from the `☰` or context menu)
 - Import from a memory card (from the `☰` menu or sidebar) into dated folders, without the photos you already have
-- Export (`Ctrl+E`) as JPEG or PNG, in a smaller size if wanted, with camera data and tags but without the GPS position
+- Export (`Ctrl+E`) as JPEG or PNG, in a smaller size if wanted, with custom filename templates (`{Orig}`, `{YYYY}`, `{Seq:04}`, `{Camera}`, `{Folder}`, …) and camera data and tags but without the GPS position
 
 ### Viewing and settings
 
@@ -88,7 +88,7 @@ Videos are listed in the library, with their length; *Settings → General → V
 
 Below the folders, the sidebar has your albums and saved searches. *Add to Album…* in the context menu (or dragging onto an album) puts the current image or the selection into an album, or takes it out again; type a new name to create one. An album is only a list: the photos stay in their folders, which don't have to be part of the library, and deleting an album keeps them. Renaming or moving photos in imgview keeps them in their albums. They also follow folders that are renamed or moved inside the library. Other photos that another program has moved, or that are on a drive that isn't connected, are counted as *not found* until they are back or you right-click the album to forget them. Pressing `Del` in an album asks whether to remove the photo from the album or to delete the file. The **+** next to *Saved searches* stores the current folder or album with everything it is narrowed down to; opening it later shows what matches then.
 
-Albums and saved searches can't be created again from the photos. They are in `albums.json` next to the settings, so include that file in your backups.
+Albums and saved searches can't be created again from the photos. They are stored in `albums.json` next to the settings and are included when you export settings (*Settings → Backup & reset → Export…*). Importing a backup adds its albums and saved searches to what you already have instead of replacing them.
 
 ### Cache
 

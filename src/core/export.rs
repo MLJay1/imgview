@@ -4,13 +4,17 @@
 use crate::core::app::AppCore;
 use crate::core::canvas::{bake_transform_and_unpremultiply, ViewTransform};
 use crate::core::config::Action;
-use crate::core::decode::{decode_file_with_mode, read_exif_fields, DecodeMode, DecodedImage};
+use crate::core::dates::{is_date, local_time};
+use crate::core::decode::{
+    contain_decoder_panic, decode_file_with_mode, read_capture_info, read_exif_fields, DecodeMode,
+    DecodedImage,
+};
 use crate::core::metadata::{embed_metadata, read_metadata_and_exif, ImageRatingMeta, TMP_MARKER};
-use crate::core::overview::{base_len, FileOp, FileOpKind};
-use crate::core::paint::{Ink, Panel, TextStyle};
+use crate::core::overview::{FileOp, FileOpKind};
+use crate::core::paint::{Ink, Panel, Shape, TextStyle};
 use crate::core::popup::{PopupOutcome, TaskMessage, TaskSender};
-use crate::core::rename::rename_no_replace;
-use crate::core::ui::{DipRect, TextKey, TOOLBAR_HEIGHT_DIP};
+use crate::core::rename::{check_name, expand, parse_pattern, rename_no_replace, Part, Picture};
+use crate::core::ui::{truncate_middle, DipRect, SearchBarState, TextKey, TOOLBAR_HEIGHT_DIP};
 use crate::core::video::is_video;
 use exif::{Field, In, Tag, Value};
 use image::codecs::jpeg::JpegEncoder;
@@ -29,7 +33,10 @@ const WORKERS: usize = 2;
 const PROGRESS_EVERY: Duration = Duration::from_millis(700);
 const SIZES: [Option<u32>; 5] = [None, Some(4096), Some(2560), Some(1920), Some(1280)];
 const QUALITIES: [u8; 4] = [75, 85, 92, 97];
-const CARD_W: f32 = 400.0;
+const CARD_W: f32 = 460.0;
+
+pub const DEFAULT_EXPORT_PATTERN: &str = "{Orig}";
+const FIELDS: [&str; 7] = ["{Orig}", "{YYYY}", "{MM}", "{DD}", "{Seq:04}", "{Camera}", "{Folder}"];
 
 /// EXIF fields an export keeps. The position is left out on purpose, and so is everything that
 /// describes the pixels of the original.
@@ -69,7 +76,7 @@ pub enum ExportFormat {
     Png,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ExportOptions {
     pub format: ExportFormat,
@@ -78,12 +85,35 @@ pub struct ExportOptions {
     pub quality: u8,
     /// Camera data, rating, label and tags.
     pub metadata: bool,
+    /// Template for exported file names (without extension), using the same fields as batch rename.
+    pub name_pattern: String,
 }
 
 impl Default for ExportOptions {
     fn default() -> Self {
-        Self { format: ExportFormat::Jpeg, max_side: Some(2560), quality: 92, metadata: true }
+        Self {
+            format: ExportFormat::Jpeg,
+            max_side: Some(2560),
+            quality: 92,
+            metadata: true,
+            name_pattern: DEFAULT_EXPORT_PATTERN.to_string(),
+        }
     }
+}
+
+impl ExportFormat {
+    fn extension(self) -> &'static str {
+        match self {
+            Self::Jpeg => "jpg",
+            Self::Png => "png",
+        }
+    }
+}
+
+fn pattern_needs_capture_info(parts: &[Part]) -> bool {
+    parts
+        .iter()
+        .any(|p| matches!(p, Part::Date(_) | Part::Month | Part::Camera))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -129,11 +159,12 @@ impl ExportJob {
     }
 
     pub(crate) fn with_folder(&self, folder: PathBuf) -> Arc<Self> {
-        Self::new(self.items.clone(), self.options, folder, self.progress.clone())
+        Self::new(self.items.clone(), self.options.clone(), folder, self.progress.clone())
     }
 
     /// Exports everything. Images that fail don't stop the others.
     pub fn run(&self) -> Result<(), String> {
+        let parts = parse_pattern(&self.options.name_pattern)?;
         let next = AtomicUsize::new(0);
         let errors = Mutex::new(Vec::new());
         let last = Mutex::new(Instant::now());
@@ -141,10 +172,11 @@ impl ExportJob {
             for _ in 0..WORKERS.min(self.items.len()) {
                 scope.spawn(|| {
                     while !self.cancelled.load(Ordering::Relaxed) {
-                        let Some(item) = self.items.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(item) = self.items.get(index) else {
                             break;
                         };
-                        if let Err(e) = export_image(item, &self.options, &self.folder) {
+                        if let Err(e) = export_image(item, index, &parts, &self.options, &self.folder) {
                             let name = item.path.file_name().unwrap_or_default().to_string_lossy();
                             errors.lock().unwrap_or_else(|e| e.into_inner()).push(format!("{name}: {e}"));
                             continue;
@@ -179,18 +211,60 @@ impl ExportJob {
     }
 }
 
-fn export_image(item: &Item, options: &ExportOptions, folder: &Path) -> Result<(), String> {
+fn export_image(
+    item: &Item,
+    index: usize,
+    parts: &[Part],
+    options: &ExportOptions,
+    folder: &Path,
+) -> Result<(), String> {
     let image = decode_file_with_mode(&item.path, item.mode)?;
-    let (exif, meta) = if options.metadata {
+    let (exif, meta, embedded) = if options.metadata {
         let (meta, embedded) = read_metadata_and_exif(&item.path)
             .map_err(|e| format!("its rating and tags can't be read: {e}"))?;
-        (kept_exif(&item.path, embedded.as_deref()), meta)
+        let exif = kept_exif(&item.path, embedded.as_deref());
+        (exif, meta, embedded)
     } else {
-        (None, ImageRatingMeta::default())
+        (None, ImageRatingMeta::default(), None)
     };
+    let base = build_export_base_name(parts, &item.path, index, embedded.as_deref())?;
     let bytes = encode(image, item.turned, options, exif)?;
     let bytes = if meta == ImageRatingMeta::default() { bytes } else { embed_metadata(&bytes, &meta)? };
-    save_new(&bytes, &item.path, options.format, folder)
+    save_new(&bytes, &base, options.format, folder)
+}
+
+fn build_export_base_name(
+    parts: &[Part],
+    source: &Path,
+    index: usize,
+    embedded: Option<&[u8]>,
+) -> Result<String, String> {
+    let mut picture = Picture {
+        files: vec![source.to_path_buf()],
+        taken: String::new(),
+        camera: String::new(),
+    };
+    if pattern_needs_capture_info(parts) {
+        if let Some(exif_bytes) = embedded {
+            let (taken, shot) = contain_decoder_panic(Default::default(), || {
+                read_capture_info(source, Some(exif_bytes))
+            });
+            picture.taken = taken.filter(|d| is_date(d)).unwrap_or_default();
+            picture.camera = shot.camera;
+            if picture.taken.is_empty() {
+                picture.taken = std::fs::metadata(source)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(local_time)
+                    .unwrap_or_default();
+            }
+        } else {
+            picture.read_capture_info();
+        }
+    }
+    let base = expand(parts, &picture, index);
+    check_name(&base)?;
+    Ok(base)
 }
 
 /// The camera data worth keeping, as an EXIF block for pixels that are upright and sRGB.
@@ -273,15 +347,10 @@ fn encode(
     Ok(out)
 }
 
-/// Writes a new file named like `source`, with a number if there is one already.
-fn save_new(bytes: &[u8], source: &Path, format: ExportFormat, folder: &Path) -> Result<(), String> {
+/// Writes a new file named `base.<ext>`, with a number if there is one already.
+fn save_new(bytes: &[u8], base: &str, format: ExportFormat, folder: &Path) -> Result<(), String> {
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
-    let extension = match format {
-        ExportFormat::Jpeg => "jpg",
-        ExportFormat::Png => "png",
-    };
-    let name = source.file_name().unwrap_or_default().to_string_lossy();
-    let base = &name[..base_len(Path::new(&*name))];
+    let extension = format.extension();
     // Never visible under its name before it is complete.
     let number = COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp = folder.join(format!(".{base}.{extension}{TMP_MARKER}{}.{number}", std::process::id()));
@@ -315,22 +384,41 @@ enum Hit {
     Format(ExportFormat),
     Side(Option<u32>),
     Quality(u8),
+    Input,
+    Chip(usize),
     Metadata,
     Choose,
 }
 
 #[derive(Debug)]
 pub struct ExportState {
+    id: u64,
     images: Vec<PathBuf>,
     options: ExportOptions,
+    input: SearchBarState,
+    preview_picture: Picture,
+    preview_ready: bool,
     hovered: Option<Hit>,
+}
+
+impl ExportState {
+    fn preview(&self) -> Result<Option<String>, String> {
+        let parts = parse_pattern(&self.input.query)?;
+        if pattern_needs_capture_info(&parts) && !self.preview_ready {
+            return Ok(None);
+        }
+        let base = expand(&parts, &self.preview_picture, 0);
+        check_name(&base)?;
+        Ok(Some(format!("{base}.{}", self.options.format.extension())))
+    }
 }
 
 struct Layout {
     card: DipRect,
     title: DipRect,
-    /// Top of the captions of format, size and quality.
-    captions: [f32; 3],
+    /// Top of the captions of format, size, quality and file name.
+    captions: [f32; 4],
+    preview: DipRect,
     hits: Vec<(DipRect, Hit)>,
     footer: DipRect,
 }
@@ -347,16 +435,33 @@ fn compute_layout(client_w_dip: f32, show_toolbar: bool) -> Layout {
             hits.push((DipRect::new(x + 12.0 + i as f32 * (pill + 6.0), y, pill, 26.0), hit));
         }
     };
-    let captions = [title.bottom + 8.0, title.bottom + 60.0, title.bottom + 112.0];
+    let captions = [
+        title.bottom + 8.0,
+        title.bottom + 60.0,
+        title.bottom + 112.0,
+        title.bottom + 164.0,
+    ];
     row(captions[0] + 18.0, &[Hit::Format(ExportFormat::Jpeg), Hit::Format(ExportFormat::Png)]);
     row(captions[1] + 18.0, &SIZES.map(Hit::Side));
     row(captions[2] + 18.0, &QUALITIES.map(Hit::Quality));
-    let metadata = captions[2] + 54.0;
+    let input = DipRect::new(x + 12.0, captions[3] + 18.0, w - 24.0, 28.0);
+    hits.push((input, Hit::Input));
+    let (mut cx, mut cy) = (input.left, input.bottom + 6.0);
+    for (idx, field) in FIELDS.iter().enumerate() {
+        let chip_w = field.len() as f32 * 6.4 + 12.0;
+        if cx + chip_w > input.right {
+            (cx, cy) = (input.left, cy + 25.0);
+        }
+        hits.push((DipRect::new(cx, cy, chip_w, 21.0), Hit::Chip(idx)));
+        cx += chip_w + 5.0;
+    }
+    let preview = DipRect::new(x + 14.0, cy + 27.0, w - 28.0, 18.0);
+    let metadata = preview.bottom + 10.0;
     hits.push((DipRect::new(x + 12.0, metadata, w - 24.0, 26.0), Hit::Metadata));
-    hits.push((DipRect::new(x + 12.0, metadata + 58.0, w - 24.0, 30.0), Hit::Choose));
-    let footer = DipRect::new(x + 14.0, metadata + 100.0, w - 28.0, 18.0);
+    hits.push((DipRect::new(x + 12.0, metadata + 54.0, w - 24.0, 30.0), Hit::Choose));
+    let footer = DipRect::new(x + 14.0, metadata + 94.0, w - 28.0, 18.0);
     let card = DipRect::new(x, top, w, footer.bottom + 6.0 - top);
-    Layout { card, title, captions, hits, footer }
+    Layout { card, title, captions, preview, hits, footer }
 }
 
 impl AppCore {
@@ -378,15 +483,50 @@ impl AppCore {
         }
         self.close_menus();
         self.close_popups();
-        let options = self.config.export;
-        self.export = Some(Box::new(ExportState { images, options, hovered: None }));
+        let id = crate::core::library::next_id();
+        let options = self.config.export.clone();
+        let mut input = SearchBarState::default();
+        input.query = options.name_pattern.clone();
+        input.open_and_focus();
+        let first = images[0].clone();
+        let preview_picture = Picture { files: vec![first.clone()], ..Default::default() };
+        let preview_ready = self.tasks.is_none();
+        if let Some(send) = self.tasks.clone() {
+            std::thread::spawn(move || {
+                let mut pic = Picture { files: vec![first], ..Default::default() };
+                pic.read_capture_info();
+                send(TaskMessage::ExportPreview { id, picture: pic });
+            });
+        }
+        self.export = Some(Box::new(ExportState {
+            id,
+            images,
+            options,
+            input,
+            preview_picture,
+            preview_ready,
+            hovered: None,
+        }));
         Ok(())
     }
 
+    pub(crate) fn export_preview_ready(&mut self, id: u64, picture: Picture) {
+        if let Some(export) = self.export.as_mut().filter(|e| e.id == id) {
+            export.preview_picture = picture;
+            export.preview_ready = true;
+        }
+    }
+
     fn choose_export_folder(&mut self) -> PopupOutcome {
-        let Some(export) = self.export.take() else { return PopupOutcome::Redraw };
+        let Some(export) = self.export.as_ref() else { return PopupOutcome::Redraw };
+        let pattern = export.input.query.trim().to_string();
+        if parse_pattern(&pattern).is_err() || export.preview().is_err() {
+            return PopupOutcome::Redraw;
+        }
+        let Some(mut export) = self.export.take() else { return PopupOutcome::Redraw };
+        export.options.name_pattern = pattern;
         if self.config.export != export.options {
-            self.config.export = export.options;
+            self.config.export = export.options.clone();
             self.save_config();
         }
         let items = export
@@ -426,7 +566,13 @@ impl AppCore {
         match key {
             TextKey::Enter => return self.choose_export_folder(),
             TextKey::Escape => self.export = None,
-            _ => {}
+            other => {
+                if let Some(export) = self.export.as_mut()
+                    && export.input.edit(other)
+                {
+                    export.options.name_pattern = export.input.query.clone();
+                }
+            }
         }
         PopupOutcome::Redraw
     }
@@ -445,13 +591,23 @@ impl AppCore {
         let hit = self.export_hit(client_w_dip, x, y);
         let card = compute_layout(client_w_dip, self.is_toolbar_shown()).card;
         let Some(export) = self.export.as_mut() else { return PopupOutcome::Redraw };
-        let options = &mut export.options;
         match hit {
             Some(Hit::Choose) => return self.choose_export_folder(),
-            Some(Hit::Format(format)) => options.format = format,
-            Some(Hit::Side(side)) => options.max_side = side,
-            Some(Hit::Quality(quality)) => options.quality = quality,
-            Some(Hit::Metadata) => options.metadata = !options.metadata,
+            Some(Hit::Format(format)) => export.options.format = format,
+            Some(Hit::Side(side)) => export.options.max_side = side,
+            Some(Hit::Quality(quality)) => export.options.quality = quality,
+            Some(Hit::Input) => {
+                export.input.focused = true;
+                export.input.select_all = false;
+                export.input.cursor = export.input.query.chars().count();
+            }
+            Some(Hit::Chip(idx)) => {
+                if let Some(field) = FIELDS.get(idx) {
+                    export.input.insert_str(field);
+                    export.options.name_pattern = export.input.query.clone();
+                }
+            }
+            Some(Hit::Metadata) => export.options.metadata = !export.options.metadata,
             None if !card.contains(x, y) => self.export = None,
             None => {}
         }
@@ -462,11 +618,17 @@ impl AppCore {
         let export = self.export.as_deref()?;
         let options = &export.options;
         let layout = compute_layout(client_w_dip, self.is_toolbar_shown());
+        let preview = export.preview();
+        let valid = preview.is_ok();
         let mut p = Panel::new(layout.card);
         let count = export.images.len();
         let title = format!("Export {count} image{}", if count == 1 { "" } else { "s" });
         p.text(layout.title, title, TextStyle::Title, Ink::Text);
-        for (y, text) in layout.captions.into_iter().zip(["FORMAT", "LONGER SIDE", "JPEG QUALITY"]) {
+        for (y, text) in layout
+            .captions
+            .into_iter()
+            .zip(["FORMAT", "LONGER SIDE", "JPEG QUALITY", "FILE NAME"])
+        {
             p.caption(y, text);
         }
         for &(rect, hit) in &layout.hits {
@@ -480,6 +642,26 @@ impl AppCore {
                     quality.to_string(),
                     options.quality == quality && options.format == ExportFormat::Jpeg,
                 ),
+                Hit::Input => {
+                    let border = if valid { Ink::AccentBorder } else { Ink::Red };
+                    p.boxed(rect, 6.0, Some(Ink::Pill), Some((border, 1.2)));
+                    p.shapes.push(Shape::Input {
+                        rect: DipRect::new(rect.left + 9.0, rect.top, rect.width() - 18.0, rect.height()),
+                        text: export.input.query.clone(),
+                        placeholder: DEFAULT_EXPORT_PATTERN.to_string(),
+                        cursor: export.input.cursor,
+                        select_all: export.input.select_all,
+                        focused: true,
+                    });
+                    continue;
+                }
+                Hit::Chip(idx) => {
+                    let fill = if hovered { Ink::Hover } else { Ink::Pill };
+                    p.boxed(rect, 4.0, Some(fill), Some((Ink::Border, 0.8)));
+                    let ink = if hovered { Ink::Text } else { Ink::Muted };
+                    p.text(rect, FIELDS[idx], TextStyle::SmallCenter, ink);
+                    continue;
+                }
                 Hit::Metadata => {
                     if hovered {
                         p.boxed(rect, 4.0, Some(Ink::Hover), None);
@@ -492,11 +674,23 @@ impl AppCore {
                     p.text(note, "The GPS position is never exported", TextStyle::Small, Ink::Muted);
                     continue;
                 }
-                Hit::Choose => ("Choose Folder…".into(), true),
+                Hit::Choose => ("Choose Folder…".into(), valid),
             };
             p.pill(rect, selected, hovered);
             let ink = if selected { Ink::Text } else { Ink::Muted };
             p.text(rect, label, TextStyle::SmallCenter, ink);
+        }
+        match preview {
+            Ok(Some(name)) => {
+                let text = format!("Preview: {}", truncate_middle(&name, 48));
+                p.text(layout.preview, text, TextStyle::Small, Ink::Muted);
+            }
+            Ok(None) => {
+                p.text(layout.preview, "Reading capture date…", TextStyle::Small, Ink::Muted);
+            }
+            Err(err) => {
+                p.text(layout.preview, err, TextStyle::Small, Ink::Red);
+            }
         }
         p.footer(layout.footer, "Enter choose folder  •  Esc close");
         Some(p)
@@ -617,7 +811,7 @@ mod tests {
         std::fs::write(&sources[2], b"nothing").unwrap();
         std::fs::write(dir.0.join("out").join("a.jpg"), b"mine").unwrap();
         let options = ExportOptions { max_side: Some(1000), metadata: false, ..Default::default() };
-        let error = job(&sources, &dir, options).run().unwrap_err();
+        let error = job(&sources, &dir, options.clone()).run().unwrap_err();
         assert!(error.contains("broken.png"), "{error}");
         assert_eq!(names(&dir), ["a (1).jpg", "a (2).jpg", "a.jpg"]);
         assert_eq!(std::fs::read(dir.0.join("out").join("a.jpg")).unwrap(), b"mine");
@@ -644,5 +838,80 @@ mod tests {
         assert!(near(&jpeg.get_pixel(8, 8).0, &[227, 127, 127]), "{:?}", jpeg.get_pixel(8, 8));
         let png = image::open(dir.0.join("out").join("glass.png")).unwrap().into_rgba8();
         assert!(near(&png.get_pixel(8, 8).0, &[200, 0, 0, 128]), "{:?}", png.get_pixel(8, 8));
+    }
+
+    #[test]
+    fn export_name_templates_expand_validate_and_never_overwrite() {
+        let dir = TempDir::new("templates");
+        let a = dir.0.join("shot_a.jpg");
+        let b = dir.0.join("shot_b.jpg");
+        photo(&a);
+        photo(&b);
+
+        // Template using capture date, camera, sequence and original name works even with metadata off.
+        let options = ExportOptions {
+            format: ExportFormat::Jpeg,
+            max_side: Some(100),
+            quality: 90,
+            metadata: false,
+            name_pattern: "{YYYY}-{MM}-{DD}_{Camera}_{Seq:03}_{Orig}".to_string(),
+        };
+        // Pre-existing file matching the first target must never be overwritten.
+        let clash = dir.0.join("out").join("2026-05-01_X100V_001_shot_a.jpg");
+        std::fs::write(&clash, b"keep").unwrap();
+        job(&[a.clone(), b.clone()], &dir, options.clone()).run().unwrap();
+        assert_eq!(
+            names(&dir),
+            [
+                "2026-05-01_X100V_001_shot_a (1).jpg",
+                "2026-05-01_X100V_001_shot_a.jpg",
+                "2026-05-01_X100V_002_shot_b.jpg",
+            ]
+        );
+        assert_eq!(std::fs::read(&clash).unwrap(), b"keep");
+
+        // Invalid patterns fail cleanly without writing files.
+        let bad = ExportOptions { name_pattern: "{Unknown}".into(), ..options.clone() };
+        assert!(job(&[a.clone()], &dir, bad).run().is_err());
+
+        // Older config JSON without name_pattern defaults to "{Orig}".
+        let legacy: ExportOptions =
+            serde_json::from_str(r#"{"format":"Png","max_side":1920,"quality":85,"metadata":false}"#)
+                .unwrap();
+        assert_eq!(legacy.name_pattern, DEFAULT_EXPORT_PATTERN);
+
+        // Popup UI validates live preview, inserts chips, and saves pattern on confirm.
+        let mut core = AppCore::new(
+            crate::core::config::AppConfig::default(),
+            crate::core::metadata::RecentSelfWrite::default(),
+            None,
+            false,
+        );
+        core.current_path = Some(a.clone());
+        core.open_export().unwrap();
+        assert_eq!(core.export.as_ref().unwrap().preview().unwrap().as_deref(), Some("shot_a.jpg"));
+        // Typing an invalid pattern blocks confirmation.
+        core.export_key(&TextKey::SelectAll);
+        core.export_key(&TextKey::Insert("bad*name".into()));
+        assert!(core.export.as_ref().unwrap().preview().is_err());
+        assert_eq!(core.export_key(&TextKey::Enter), PopupOutcome::Redraw);
+        assert!(core.export.is_some());
+        // Valid template + chip insertion confirms and persists to config.export.
+        core.export_key(&TextKey::SelectAll);
+        core.export_key(&TextKey::Insert("{Orig}_".into()));
+        let layout = compute_layout(900.0, true);
+        let seq_rect = layout
+            .hits
+            .iter()
+            .find_map(|(r, h)| matches!(h, Hit::Chip(i) if FIELDS[*i] == "{Seq:04}").then_some(*r))
+            .unwrap();
+        core.export_click(900.0, seq_rect.left + 4.0, seq_rect.top + 4.0);
+        assert_eq!(core.export.as_ref().unwrap().input.query, "{Orig}_{Seq:04}");
+        assert_eq!(
+            core.export.as_ref().unwrap().preview().unwrap().as_deref(),
+            Some("shot_a_0001.jpg")
+        );
+        assert!(matches!(core.export_key(&TextKey::Enter), PopupOutcome::PickFolder(_)));
+        assert_eq!(core.config.export.name_pattern, "{Orig}_{Seq:04}");
     }
 }
