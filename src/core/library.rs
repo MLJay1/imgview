@@ -65,6 +65,8 @@ pub struct LibraryCore {
     pub selection: Selection,
     /// Folders, tags, dates and cameras, in this order.
     pub(crate) nodes: Vec<FacetNode>,
+    /// Those of the whole library, whatever is chosen.
+    pub(crate) all_tags: Vec<FacetNode>,
     /// Folders that show what is below them.
     pub(crate) expanded: HashSet<Facet>,
     scroll: f32,
@@ -199,7 +201,7 @@ pub struct LibraryEffects {
 pub(crate) fn section_of(facet: &Facet) -> usize {
     match facet {
         Facet::Folder(_) | Facet::Without(_) => 0,
-        Facet::Tag(_) => 1,
+        Facet::Tag(_) | Facet::Label(_) => 1,
         Facet::Date(_) => 2,
         Facet::Camera(_) | Facet::Lens(_) | Facet::Range(_) => 3,
         Facet::Album(_) => 4,
@@ -209,7 +211,7 @@ pub(crate) fn section_of(facet: &Facet) -> usize {
 /// Entries whose parents are all expanded.
 pub(crate) fn visible_nodes<'a>(
     nodes: impl Iterator<Item = &'a FacetNode>,
-    expanded: &HashSet<Facet>,
+    is_expanded: impl Fn(&Facet) -> bool,
 ) -> Vec<&'a FacetNode> {
     // Entries deeper than this belong to a collapsed one.
     let mut hidden_below = u8::MAX;
@@ -217,7 +219,7 @@ pub(crate) fn visible_nodes<'a>(
         .filter(|node| {
             let visible = node.depth <= hidden_below;
             if visible {
-                hidden_below = if expanded.contains(&node.facet) { u8::MAX } else { node.depth };
+                hidden_below = if is_expanded(&node.facet) { u8::MAX } else { node.depth };
             }
             visible
         })
@@ -228,7 +230,7 @@ impl LibraryCore {
     fn rows<'a>(&'a self, has_folders: bool, albums: &'a AlbumStore) -> Vec<Row<'a>> {
         let folders = self.nodes.iter().filter(|n| section_of(&n.facet) == 0);
         let mut rows = vec![Row::All];
-        rows.extend(visible_nodes(folders, &self.expanded).into_iter().map(Row::Node));
+        rows.extend(visible_nodes(folders, |f| self.expanded.contains(f)).into_iter().map(Row::Node));
         if !has_folders {
             rows.push(Row::Hint("Add the folders your photos"));
             rows.push(Row::Hint("are in to see them all here."));
@@ -406,6 +408,7 @@ impl AppCore {
                 .collect(),
             selection,
             nodes: Vec::new(),
+            all_tags: Vec::new(),
             scroll: 0.0,
             list_h: 0.0,
             hovered: None,
@@ -618,6 +621,7 @@ impl AppCore {
     fn apply_library_view(&mut self, meta_worker: &MetadataWorker, view: LibraryView) {
         let Some(library) = self.library.as_mut() else { return };
         library.nodes = view.nodes;
+        library.all_tags = view.all_tags;
         library.total = view.total;
         library.missing = view.missing;
         library.unverified = view.unverified;
@@ -651,7 +655,7 @@ impl AppCore {
         index.all_items = view.items.into();
         let active = self.current_path.clone();
         self.folder_index.rebuild_filtered_items(&self.rating_cache, active.as_deref());
-        self.refresh_tag_picker();
+        self.refresh_tag_lists();
     }
 
     /// Shows the library in the current sort order. `false` if it isn't open.

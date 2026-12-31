@@ -401,8 +401,7 @@ impl AppCore {
             Some(Running { job, waiting, total, failed: Vec::new(), doing, reported });
         let (sidecars, keep_date) = (self.config.enable_xmp_sidecars, self.config.preserve_mtime_on_rate);
         meta_worker.enqueue_writes_later(edits.into_iter(), sidecars, keep_date);
-        self.refresh_browse();
-        self.refresh_tag_picker();
+        self.refresh_tag_lists();
         format!("{doing} in {}\u{2026}", files(total))
     }
 
@@ -512,8 +511,7 @@ impl AppCore {
         if let Some(library) = &mut self.library {
             library.query(&self.config, &self.albums);
         }
-        self.refresh_browse();
-        self.refresh_tag_picker();
+        self.refresh_tag_lists();
         fx.rebuild_filter_now |= self.folder_index.needs_metadata();
         fx.update_title = true;
         fx.redraw = true;
@@ -546,7 +544,9 @@ mod tests {
     use crate::core::config::AppConfig;
     use crate::core::library::LibraryMessage;
     use crate::core::metadata::{read_image_metadata, write_image_metadata, ImageRatingMeta, MetadataEvent, RecentSelfWrite};
+    use crate::core::overview::RatingEdit;
     use crate::core::paint::Shape;
+    use crate::core::tags::ColorLabel;
     use crate::core::ui::TextKey;
     use std::sync::mpsc::{channel, Receiver};
 
@@ -574,6 +574,7 @@ mod tests {
             let mut paths = Vec::new();
             for (file, tags) in files {
                 let path = dir.join(file);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
                 image::RgbImage::from_pixel(8, 8, image::Rgb([90; 3]))
                     .save_with_format(&path, image::ImageFormat::Jpeg)
                     .unwrap();
@@ -754,6 +755,30 @@ mod tests {
         let outcome = w.core.undo_tags().unwrap();
         assert_eq!(w.run(outcome).0, "Undone in 1 file");
         assert_eq!(w.tags("a.jpg"), ["Owl"]);
+    }
+
+    #[test]
+    fn new_tags_and_labels_are_in_sight() {
+        let files: [(&str, &[&str]); 2] = [("one/a.jpg", &["Owl"]), ("two/b.jpg", &["Places/Alps"])];
+        let mut w = Window::new("new", &files, true);
+        w.core.choose_in_library(&crate::core::catalog::Facet::Folder(w.dir.join("one")));
+        w.settle();
+        w.core.current_path = Some(w.dir.join("one/a.jpg"));
+        w.core.toggle_browse(&w.worker);
+        assert!(w.says("Browse in one") && w.says("Owl") && !w.says("Alps") && !w.says("Color label"));
+        for edit in [RatingEdit::AddTags(vec!["Places/Rome".into()]), RatingEdit::Color(ColorLabel::Red)] {
+            w.core.apply_single_rating_edit(&w.worker, edit, false);
+        }
+        assert!(w.says("Color label Red"), "at once: {:?}", w.texts());
+        while let Ok(event) = w.written.recv_timeout(Duration::from_secs(1)) {
+            w.core.handle_metadata_event(&w.worker, event);
+        }
+        assert!(!w.worker.has_pending_writes());
+        w.settle();
+        assert!(w.says("Places 1 Rome 1"), "{:?}", w.texts());
+        w.click("Edit");
+        // These concern the whole library.
+        assert!(w.says("Alps") && w.says("Rome") && !w.says("Red"), "{:?}", w.texts());
     }
 
     #[test]

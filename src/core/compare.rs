@@ -511,7 +511,7 @@ impl AppCore {
         compare.panes[focus] = Pane { path, image: PaneImage::Loading };
         self.load_compared();
         self.read_compared_metadata(meta_worker);
-        self.refresh_tag_picker();
+        self.refresh_tag_lists();
         CompareOutcome::Redraw
     }
 

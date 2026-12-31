@@ -13,7 +13,7 @@ use crate::core::paint::{Ink, Panel, TextStyle};
 use crate::core::popup::PopupOutcome;
 use crate::core::shot::Setting;
 use crate::core::tag_edit::TagChange;
-use crate::core::tags::tag_leaf;
+use crate::core::tags::{tag_leaf, ColorLabel};
 use crate::core::ui::{
     dropdown_origin, DipRect, TextKey, ToolbarIcon, TOOLBAR_HEIGHT_DIP,
 };
@@ -33,12 +33,18 @@ const HEAD_H: f32 = 56.0;
 const FOOT_H: f32 = 34.0;
 /// With buttons.
 const EDIT_FOOT_H: f32 = 66.0;
+/// Up to so many tags, those below others are shown without having to unfold anything.
+const MAX_UNFOLDED: usize = 60;
 /// Caption of each column, and what it says if there is nothing in it.
 const COLUMNS: [(&str, &str); 3] =
     [("TAGS", "No tags yet"), ("DATES", "No dates"), ("CAMERA", "No camera data")];
 
 pub(crate) fn without_label(folder: &Path) -> String {
-    format!("Not in {}", folder.file_name().unwrap_or(folder.as_os_str()).to_string_lossy())
+    format!("Not in {}", folder_name(folder))
+}
+
+fn folder_name(folder: &Path) -> String {
+    folder.file_name().unwrap_or(folder.as_os_str()).to_string_lossy().into_owned()
 }
 
 /// What the entries of the last column are listed under.
@@ -52,6 +58,7 @@ fn heading_of(facet: &Facet) -> Option<&'static str> {
             Setting::Shutter => "Shutter speed",
             Setting::FocalLength => "Focal length",
         },
+        Facet::Label(_) => "Color label",
         Facet::Folder(_) | Facet::Without(_) | Facet::Tag(_) | Facet::Date(_) | Facet::Album(_) => return None,
     })
 }
@@ -67,7 +74,11 @@ pub struct BrowseState {
     pub open: bool,
     /// Tags of the folder; the library has its own list.
     nodes: Vec<FacetNode>,
+    /// Colour labels of the images shown.
+    labels: Vec<FacetNode>,
+    /// What the user has opened and closed; see `is_expanded`.
     expanded: HashSet<Facet>,
+    collapsed: HashSet<Facet>,
     /// Headings whose entries are hidden.
     folded: HashSet<&'static str>,
     /// First visible row of every column.
@@ -87,6 +98,7 @@ impl BrowseState {
     pub fn close(&mut self) {
         self.open = false;
         self.nodes.clear();
+        self.labels.clear();
         self.marked = None;
         self.hovered = None;
         self.min_rows = 0;
@@ -174,14 +186,30 @@ impl AppCore {
             .iter()
             .find(|n| matches!(n.facet, Facet::Date(_)))
             .map(|n| n.facet.clone())
-            .filter(|_| self.browse.expanded.is_empty());
+            .filter(|_| self.browse.expanded.is_empty() && self.browse.collapsed.is_empty());
         let chosen = self.chosen();
         let above = |name: &str| -> Vec<String> {
             name.match_indices('/').map(|(i, _)| name[..i].to_string()).collect()
         };
-        self.browse.expanded.extend(newest_year);
-        self.browse.expanded.extend(chosen.tags.iter().flat_map(|t| above(t)).map(Facet::Tag));
-        self.browse.expanded.extend(chosen.dates.iter().flat_map(|d| above(d)).map(Facet::Date));
+        let mut to_open: Vec<Facet> = newest_year.into_iter().collect();
+        to_open.extend(chosen.tags.iter().flat_map(|t| above(t)).map(Facet::Tag));
+        to_open.extend(chosen.dates.iter().flat_map(|d| above(d)).map(Facet::Date));
+        for facet in to_open {
+            self.browse.collapsed.remove(&facet);
+            self.browse.expanded.insert(facet);
+        }
+    }
+
+    /// Whether the entries below `facet` are shown. Tags that would be out of sight look as if they
+    /// were missing, so they are only folded if there are many.
+    fn is_expanded(&self, facet: &Facet, few_tags: bool) -> bool {
+        self.browse.expanded.contains(facet)
+            || few_tags && matches!(facet, Facet::Tag(_)) && !self.browse.collapsed.contains(facet)
+    }
+
+    fn has_few_tags(&self) -> bool {
+        let tags = self.browse_nodes().iter().filter(|n| matches!(n.facet, Facet::Tag(_)));
+        tags.take(MAX_UNFOLDED + 1).count() <= MAX_UNFOLDED
     }
 
     /// Shows the tags to choose which ones to rename, merge or delete.
@@ -193,17 +221,49 @@ impl AppCore {
         self.refresh_browse();
     }
 
-    /// Counts the tags of the folder again after files were read or edited.
-    pub fn refresh_browse(&mut self) {
-        if self.browse.open && self.library.is_none() {
-            let index = &self.folder_index;
-            let read = index.all_items.iter().filter_map(|p| self.rating_cache.get(p));
-            self.browse.nodes = tag_nodes(read.map(|m| &m.tags), &index.filter.tags);
+    /// Call after files were read or edited.
+    pub(crate) fn refresh_tag_lists(&mut self) {
+        self.refresh_tag_picker();
+        self.refresh_browse();
+    }
+
+    /// Counts the tags of the folder and the colour labels again.
+    fn refresh_browse(&mut self) {
+        if !self.browse.open {
+            return;
+        }
+        let index = &self.folder_index;
+        let read = || index.all_items.iter().filter_map(|p| self.rating_cache.get(p));
+        let mut labels = [0; ColorLabel::ASSIGNABLE.len()];
+        for meta in read().filter(|m| !m.color.is_none()) {
+            if let Some(i) = ColorLabel::ASSIGNABLE.iter().position(|label| *label == meta.color) {
+                labels[i] += 1;
+            }
+        }
+        let labels = labels.into_iter().zip(1..).map(|(count, n)| FacetNode {
+            facet: Facet::Label(n),
+            label: FilterOption::Label(n).label().to_string(),
+            depth: 0,
+            has_children: false,
+            count,
+            offline: false,
+        });
+        let is_checked = |facet: &Facet| {
+            matches!(facet, Facet::Label(n) if index.filter.is_checked(FilterOption::Label(*n)))
+        };
+        self.browse.labels = labels.filter(|n| n.count > 0 || is_checked(&n.facet)).collect();
+        if self.library.is_none() {
+            self.browse.nodes = tag_nodes(read().map(|m| &m.tags), &index.filter.tags);
         }
     }
 
+    /// What there is to choose from. Tags are edited in the whole library, so then it is all of them.
     fn browse_nodes(&self) -> &[FacetNode] {
-        self.library.as_ref().map_or(&self.browse.nodes, |l| &l.nodes)
+        match &self.library {
+            None => &self.browse.nodes,
+            Some(library) if self.browse.marked.is_some() => &library.all_tags,
+            Some(library) => &library.nodes,
+        }
     }
 
     /// Tags, dates and camera data in use.
@@ -216,7 +276,9 @@ impl AppCore {
 
     /// Whether anything is chosen in the panel.
     pub fn is_browse_active(&self) -> bool {
-        !self.folder_index.filter.tags.is_empty()
+        let filter = &self.folder_index.filter;
+        !filter.tags.is_empty()
+            || filter.labels.contains(&true)
             || self.library.as_ref().is_some_and(|l| l.selection.is_narrowed())
     }
 
@@ -226,11 +288,15 @@ impl AppCore {
 
     /// Entries of a column whose parents are all expanded, below their headings.
     fn browse_rows(&self, column: usize) -> Vec<BrowseRow<'_>> {
-        let own = self.browse_nodes().iter().filter(|n| section_of(&n.facet) == column + 1);
+        let labels: &[FacetNode] = if self.browse.marked.is_some() { &[] } else { &self.browse.labels };
+        // First, as there are only a few.
+        let own = labels.iter().chain(self.browse_nodes()).filter(|n| section_of(&n.facet) == column + 1);
+        let few_tags = self.has_few_tags();
         let mut rows = Vec::new();
         let mut last = None;
-        for node in visible_nodes(own, &self.browse.expanded) {
-            let heading = heading_of(&node.facet);
+        for node in visible_nodes(own, |f| self.is_expanded(f, few_tags)) {
+            let of_tag = (column == 0 && !labels.is_empty()).then_some("Tag");
+            let heading = heading_of(&node.facet).or(of_tag);
             if heading != last {
                 rows.extend(heading.map(BrowseRow::Heading));
                 last = heading;
@@ -267,10 +333,10 @@ impl AppCore {
             let button_w = (w - PAD * 3.0) * 0.5;
             DipRect::new(x + PAD + i * (button_w + PAD), card.bottom - 61.0, button_w, 26.0)
         };
-        let has_tags = self.browse_nodes().iter().any(|n| matches!(n.facet, Facet::Tag(_)));
+        let tags = self.library.as_ref().map_or(&self.browse.nodes, |l| &l.all_tags);
         Layout {
             card,
-            edit: (has_tags && !is_editing)
+            edit: (!tags.is_empty() && !is_editing)
                 .then(|| DipRect::new(x + PAD + column_w - 44.0, top + HEAD_H - 21.0, 44.0, 18.0)),
             buttons: is_editing.then(|| [button(0.0), button(1.0)]),
             clear: DipRect::new(card.right - PAD - 58.0, top + 8.0, 58.0, 22.0),
@@ -368,13 +434,18 @@ impl AppCore {
             },
             Some(BrowseHit::Clear) => {
                 self.folder_index.filter.tags.clear();
+                self.folder_index.filter.labels = Default::default();
                 self.clear_library_choices();
                 self.refresh_browse();
                 PopupOutcome::RebuildFilter
             }
             Some(BrowseHit::Node(facet)) => self.choose(&facet),
             Some(BrowseHit::Expander(facet)) => {
-                if !self.browse.expanded.remove(&facet) {
+                if self.is_expanded(&facet, self.has_few_tags()) {
+                    self.browse.expanded.remove(&facet);
+                    self.browse.collapsed.insert(facet);
+                } else {
+                    self.browse.collapsed.remove(&facet);
                     self.browse.expanded.insert(facet);
                 }
                 self.browse_scroll(w, h, 0);
@@ -402,6 +473,11 @@ impl AppCore {
             toggle_nested(marked, tag);
             return PopupOutcome::Redraw;
         }
+        if let Facet::Label(n) = facet {
+            self.folder_index.filter.toggle(FilterOption::Label(*n));
+            self.refresh_browse();
+            return PopupOutcome::RebuildFilter;
+        }
         if self.choose_in_library(facet) {
             return PopupOutcome::Redraw;
         }
@@ -415,10 +491,21 @@ impl AppCore {
     pub fn browse_panel(&self, client_w_dip: f32, client_h_dip: f32) -> Panel {
         let layout = self.browse_layout(client_w_dip, client_h_dip);
         let mut p = Panel::new(layout.card);
-        let title = DipRect::new(layout.card.left + PAD, layout.clear.top, 160.0, 22.0);
+        let left = layout.card.left + PAD;
+        let title = DipRect::new(left, layout.clear.top, layout.clear.left - PAD - left, 22.0);
         let is_hovered = |hit: BrowseHit| self.browse.hovered == Some(hit);
         let marked = self.browse.marked.as_ref();
-        p.text(title, if marked.is_some() { "Edit tags" } else { "Browse" }, TextStyle::Title, Ink::Text);
+        let place = self.library.as_ref().and_then(|l| {
+            let folder = l.selection.folder.as_ref().map(|f| folder_name(f));
+            folder.or_else(|| l.selection.album.clone())
+        });
+        // Or tags of other folders seem to be missing.
+        let text = match place {
+            _ if marked.is_some() => "Edit tags".to_string(),
+            Some(place) => format!("Browse in {place}"),
+            None => "Browse".to_string(),
+        };
+        p.text(title, fit(&text, TextStyle::Title, title.width(), self.config.long_names), TextStyle::Title, Ink::Text);
         if marked.is_some() {
             p.pill(layout.clear, false, is_hovered(BrowseHit::Clear));
             p.text(layout.clear, "Done", TextStyle::SmallCenter, Ink::Text);
@@ -444,8 +531,12 @@ impl AppCore {
             Some(tags) => Selection { tags: tags.clone(), ..Default::default() },
             None => self.chosen(),
         };
+        let few_tags = self.has_few_tags();
         for (column, list) in layout.lists.iter().enumerate() {
-            let (caption, nothing) = COLUMNS[column];
+            let (caption, nothing) = match COLUMNS[column] {
+                (caption, _) if column == 0 && layout.edit.is_some() => (caption, "No tags here"),
+                texts => texts,
+            };
             let rect = DipRect::new(list.left, list.top - 18.0, list.width(), 14.0);
             p.text(rect, caption, TextStyle::Small, Ink::Muted);
             if column > 0 {
@@ -462,7 +553,11 @@ impl AppCore {
                 match row {
                     BrowseRow::Heading(heading) => self.browse_heading(&mut p, r, heading),
                     BrowseRow::Node(node) => {
-                        self.browse_entry(&mut p, r, node, chosen.contains(&node.facet));
+                        let on = match &node.facet {
+                            Facet::Label(n) => self.folder_index.filter.is_checked(FilterOption::Label(*n)),
+                            facet => chosen.contains(facet),
+                        };
+                        self.browse_entry(&mut p, r, node, on, self.is_expanded(&node.facet, few_tags));
                     }
                 }
             }
@@ -497,7 +592,7 @@ impl AppCore {
         p.text(text, heading, TextStyle::Small, Ink::Text);
     }
 
-    fn browse_entry(&self, p: &mut Panel, r: DipRect, node: &FacetNode, on: bool) {
+    fn browse_entry(&self, p: &mut Panel, r: DipRect, node: &FacetNode, on: bool, is_expanded: bool) {
         let hovered = &self.browse.hovered;
         let is_hovered = *hovered == Some(BrowseHit::Node(node.facet.clone()));
         if is_hovered {
@@ -505,7 +600,7 @@ impl AppCore {
         }
         let left = check_left(r, node.depth);
         if node.has_children {
-            let arrow = if self.browse.expanded.contains(&node.facet) { "▾" } else { "▸" };
+            let arrow = if is_expanded { "▾" } else { "▸" };
             let on_arrow = *hovered == Some(BrowseHit::Expander(node.facet.clone()));
             let ink = if on_arrow { Ink::Text } else { Ink::Muted };
             p.text(DipRect::new(left - 16.0, r.top, 14.0, ROW_H), arrow, TextStyle::SmallCenter, ink);
@@ -526,9 +621,8 @@ impl AppCore {
 
     /// The folder the images come from, below the ones it is in.
     fn context_title(&self) -> Vec<String> {
-        let name = |p: &Path| p.file_name().unwrap_or(p.as_os_str()).to_string_lossy().into_owned();
         if self.library.is_none() {
-            return self.folder_index.folder.as_deref().map(name).into_iter().collect();
+            return self.folder_index.folder.as_deref().map(folder_name).into_iter().collect();
         }
         if let Some(album) = self.chosen().album {
             return vec![match self.missing_in_album() {
@@ -542,7 +636,7 @@ impl AppCore {
         let mut parts: Vec<String> = folder
             .ancestors()
             .take_while(|f| root.is_some_and(|root| f.starts_with(root)))
-            .map(name)
+            .map(folder_name)
             .collect();
         parts.reverse();
         parts
@@ -730,14 +824,16 @@ mod tests {
             });
             nodes.collect()
         };
-        assert_eq!(labels(&core), [("Owl".into(), 1), ("Places".into(), 2)]);
+        assert_eq!(labels(&core).len(), 4, "tags below others are in sight");
         let layout = core.browse_layout(900.0, 600.0);
         assert_eq!(layout.lists.len(), 1, "dates and cameras need the library");
         assert!(layout.card.bottom <= 600.0);
         let row = layout.row(0, 1);
         let y = row.top + 5.0;
         assert_eq!(core.popup_click(900.0, 600.0, row.left + 5.0, y), PopupOutcome::Redraw);
-        assert_eq!(labels(&core).len(), 4, "expanded");
+        assert_eq!(labels(&core), [("Owl".into(), 1), ("Places".into(), 2)], "folded");
+        core.popup_click(900.0, 600.0, row.left + 5.0, y);
+        assert_eq!(labels(&core).len(), 4, "unfolded");
         assert_eq!(core.popup_click(900.0, 600.0, row.left + 60.0, y), PopupOutcome::RebuildFilter);
         assert_eq!(core.folder_index.filter.tags, ["Places"]);
         // A tag below replaces the one above it.

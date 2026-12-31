@@ -1286,7 +1286,7 @@ impl AppCore {
             ov.remember_edit(changed);
         }
         self.remember_tags(&edit);
-        self.refresh_tag_picker();
+        self.refresh_tag_lists();
         SingleRatingOutcome::Applied {
             toast: EditToast::new("", &prev, &next),
             rebuild_filter: self.folder_index.needs_metadata(),
@@ -1318,7 +1318,7 @@ impl AppCore {
         let Some((before, after)) = undone else {
             return UndoSingleOutcome::NoChange;
         };
-        self.refresh_tag_picker();
+        self.refresh_tag_lists();
         UndoSingleOutcome::Undone {
             toast: EditToast::new("Undone: ", &before, &after),
             rebuild_filter: self.folder_index.needs_metadata(),
@@ -1419,7 +1419,7 @@ impl AppCore {
             changed.extend(self.commit_edit(meta_worker, path, prev, &next));
         }
         self.remember_tags(&edit);
-        self.refresh_tag_picker();
+        self.refresh_tag_lists();
         if !changed.is_empty()
             && let Some(ov) = self.overview.as_mut()
         {
@@ -1456,7 +1456,7 @@ impl AppCore {
                 count += 1;
             }
         }
-        self.refresh_tag_picker();
+        self.refresh_tag_lists();
         OverviewUndoOutcome::Undone {
             message: format!("Undone for {count} image{}", if count == 1 { "" } else { "s" }),
             rebuild_filter: self.folder_index.wants_ratings(),
@@ -1479,8 +1479,7 @@ impl AppCore {
                 if (self.tag_picker.open || self.browse.open)
                     && meta_worker.pending_read_count() % 64 == 0
                 {
-                    self.refresh_tag_picker();
-                    self.refresh_browse();
+                    self.refresh_tag_lists();
                     fx.redraw = true;
                 }
                 if let Some(ov) = self.overview.as_mut()

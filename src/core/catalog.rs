@@ -452,6 +452,8 @@ pub enum Facet {
     Camera(String),
     Lens(String),
     Range(ShotRange),
+    /// Colour label, see `FilterOption::Label`. The library leaves these to the filter.
+    Label(u8),
     Album(String),
 }
 
@@ -525,6 +527,7 @@ impl Selection {
             Facet::Camera(c) => self.cameras.contains(c),
             Facet::Lens(l) => self.lenses.contains(l),
             Facet::Range(r) => self.ranges.contains(r),
+            Facet::Label(_) => false,
             Facet::Album(a) => self.album.as_ref() == Some(a),
         }
     }
@@ -549,6 +552,7 @@ impl Selection {
             Facet::Camera(c) => toggle_in(&mut self.cameras, c),
             Facet::Lens(l) => toggle_in(&mut self.lenses, l),
             Facet::Range(r) => toggle_in(&mut self.ranges, r),
+            Facet::Label(_) => {}
         }
     }
 }
@@ -582,6 +586,8 @@ pub struct LibraryView {
     /// Photo -> number of its burst, if bursts are shown as one image.
     pub bursts: HashMap<PathBuf, u32>,
     pub nodes: Vec<FacetNode>,
+    /// Every tag of the library, whatever is chosen, with the number of images that have it.
+    pub all_tags: Vec<FacetNode>,
     /// Images in all folders that fit the other choices.
     pub total: usize,
     /// Images of the album that aren't where they were.
@@ -1612,6 +1618,9 @@ fn build_view<'a>(
         view.missing = all.filter(|image| !found.contains(image.as_path())).cloned().collect();
         view.missing.sort();
     }
+    let whole_library = index.folders.iter().filter(|(dir, _)| library.contains(dir) || extra.contains_key(*dir));
+    let all_tags = whole_library.flat_map(|(_, photos)| photos).filter_map(|p| p.meta.as_ref());
+    view.all_tags = tag_nodes(all_tags.map(|m| &m.tags), &[]);
     let tag = |t: &str| Facet::Tag(t.to_string());
     view.nodes.extend(tags.into_choices(&selection.tags, false, tag, selection));
     let date = |d: &str| Facet::Date(d.to_string());
