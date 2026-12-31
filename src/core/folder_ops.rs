@@ -270,6 +270,13 @@ impl AppCore {
         match transfer_into(folder, dest, copy) {
             Ok(task) => {
                 self.last_transfer_dir = Some(dest.to_path_buf());
+                if let FolderTask::Move { ref from, .. } | FolderTask::Copy { ref from, .. } = task {
+                    let hidden = self.hidden_rejected_in_folder(from);
+                    if hidden > 0 {
+                        self.ask_to_transfer_folder(task, hidden);
+                        return PopupOutcome::Redraw;
+                    }
+                }
                 PopupOutcome::FileOp(task.op())
             }
             Err(message) => PopupOutcome::Toast(message),

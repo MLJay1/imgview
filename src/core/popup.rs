@@ -34,6 +34,8 @@ pub enum PopupOutcome {
     UndoToast(String),
     /// Run `AppCore::change_tags` and show what it returns.
     ChangeTags,
+    /// Revert the Rejected flag for auto-hidden photos from the Undo toast.
+    UndoHiddenRejected(Vec<PathBuf>),
     /// Write the rotations into the files, then close the window.
     SaveTurnsAndClose,
     /// Close the window without asking again.

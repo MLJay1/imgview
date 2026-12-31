@@ -3,14 +3,14 @@
 
 use crate::core::app::AppCore;
 use crate::core::config::{
-    toggle_in, AccentColor, Action, AppConfig, CanvasBackground, DoubleClickAction, EscapeKey, ExcludeClick,
+    toggle_in, AccentColor, Action, AppConfig, BackgroundView, CanvasBackground, DoubleClickAction, EscapeKey, ExcludeClick,
     DateHeadings, FileManagerPreference, GridViews, RemoveButton, ShowVideos, StartView, TitlebarField, ToolbarItem, TrackpadZoomModifier,
     WheelBehavior,
 };
 use crate::core::fit::LongNames;
 use crate::core::menu::{MenuItem, HIDDEN_BY_DEFAULT, MENU_GROUPS};
 use crate::core::paint::{Ink, Panel, Shape, TextStyle};
-use crate::core::theme::{ColorPart, CustomColor, InterfaceTheme, Theme};
+use crate::core::theme::{ColorPart, CustomColor, InterfaceTheme};
 use crate::core::ui::DipRect;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,6 +76,9 @@ pub enum Switch {
     FillThumbnails,
     AcceptedBorder,
     DimRejected,
+    HideRejectedViewing,
+    HideRejectedOverview,
+    HideRejectedLibrary,
     FlagDots,
     StarBadges,
     Toolbar,
@@ -102,6 +105,9 @@ impl Switch {
             Self::FillThumbnails => c.gallery_thumbnail_fill,
             Self::AcceptedBorder => c.gallery_accepted_border,
             Self::DimRejected => c.gallery_rejected_dim,
+            Self::HideRejectedViewing => c.hide_rejected_viewing,
+            Self::HideRejectedOverview => c.hide_rejected_overview,
+            Self::HideRejectedLibrary => c.hide_rejected_library,
             Self::FlagDots => c.gallery_flag_dots,
             Self::StarBadges => c.gallery_star_badges,
             Self::Toolbar => c.toolbar_visible,
@@ -133,6 +139,9 @@ impl Switch {
             Self::FillThumbnails => c.gallery_thumbnail_fill = on,
             Self::AcceptedBorder => c.gallery_accepted_border = on,
             Self::DimRejected => c.gallery_rejected_dim = on,
+            Self::HideRejectedViewing => c.hide_rejected_viewing = on,
+            Self::HideRejectedOverview => c.hide_rejected_overview = on,
+            Self::HideRejectedLibrary => c.hide_rejected_library = on,
             Self::FlagDots => c.gallery_flag_dots = on,
             Self::StarBadges => c.gallery_star_badges = on,
             Self::Toolbar => c.toolbar_visible = on,
@@ -145,14 +154,14 @@ impl Switch {
 /// Which custom colour a slider changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ColorTarget {
-    Background,
+    Background(BackgroundView),
     Accent,
 }
 
 impl ColorTarget {
     fn color(self, config: &mut AppConfig) -> &mut CustomColor {
         match self {
-            Self::Background => &mut config.custom_background,
+            Self::Background(view) => config.custom_background_mut(view),
             Self::Accent => &mut config.custom_accent,
         }
     }
@@ -173,6 +182,8 @@ pub enum SettingsHit {
     SetEscapeKey(EscapeKey),
     SetExcludeClick(ExcludeClick),
     SetTheme(InterfaceTheme),
+    SetBgView(BackgroundView),
+    SetBgSameAsViewing(BackgroundView),
     SetBackground(CanvasBackground),
     SetAccent(AccentColor),
     ColorSlider { target: ColorTarget, part: ColorPart, track: DipRect },
@@ -211,6 +222,7 @@ pub enum SettingsDrag {
 pub struct SettingsState {
     pub open: bool,
     pub tab: SettingsTab,
+    pub bg_view: BackgroundView,
     pub scroll_y_dip: f32,
     pub capturing_action: Option<Action>,
     pub drag: Option<SettingsDrag>,
@@ -224,6 +236,7 @@ impl Default for SettingsState {
         Self {
             open: false,
             tab: SettingsTab::General,
+            bg_view: BackgroundView::Viewing,
             scroll_y_dip: 0.0,
             capturing_action: None,
             drag: None,
@@ -734,19 +747,37 @@ impl Page<'_> {
                         .to_vec(),
                 );
                 self.heading("Background");
+                let bg_view = state.bg_view;
+                self.choice(
+                    "For",
+                    BackgroundView::ALL
+                        .map(|v| (v.label(), bg_view == v, Hit::SetBgView(v)))
+                        .to_vec(),
+                );
+                let own = c.view_background_override(bg_view);
+                if bg_view != BackgroundView::Viewing {
+                    self.choice(
+                        "Use",
+                        vec![("Same as viewing", own.is_none(), Hit::SetBgSameAsViewing(bg_view))],
+                    );
+                }
                 self.swatches(
                     CanvasBackground::ALL
                         .map(|b| {
                             let rgba = match b {
-                                CanvasBackground::Custom => c.custom_background.rgba(),
+                                CanvasBackground::Custom => c.custom_background_for(bg_view).rgba(),
+                                CanvasBackground::Accent => c.accent_background_rgba(),
                                 preset => preset.rgba(),
                             };
-                            (b.label(), rgba, c.canvas_background == b, Hit::SetBackground(b))
+                            (b.label(), rgba, own == Some(b), Hit::SetBackground(b))
                         })
                         .to_vec(),
                 );
-                if c.canvas_background == CanvasBackground::Custom {
-                    self.color_sliders(ColorTarget::Background, c.custom_background);
+                if own == Some(CanvasBackground::Custom) {
+                    self.color_sliders(
+                        ColorTarget::Background(bg_view),
+                        c.custom_background_for(bg_view),
+                    );
                 }
                 self.switch(c, Switch::Checkerboard, "Checkerboard behind transparent images", "");
                 self.heading("Accent color");
@@ -844,6 +875,29 @@ impl Page<'_> {
                 self.switch(c, Switch::AcceptedBorder, "Green border around accepted images", "");
                 self.switch(c, Switch::DimRejected, "Dim rejected images", "");
                 self.switch(c, Switch::FillThumbnails, "Crop thumbnails to fill their box", "");
+                self.heading("Hide rejected photos");
+                self.switch(
+                    c,
+                    Switch::HideRejectedViewing,
+                    "While viewing",
+                    "Hides 3 s after leaving a photo; undo from the message",
+                );
+                if c.grid_views.has_overview() {
+                    self.switch(
+                        c,
+                        Switch::HideRejectedOverview,
+                        "In the folder overview",
+                        "Hides 3 s after the last rating",
+                    );
+                }
+                if c.grid_views.has_library() {
+                    self.switch(
+                        c,
+                        Switch::HideRejectedLibrary,
+                        "In the library",
+                        "Hides 3 s after the last rating",
+                    );
+                }
             }
             SettingsTab::Toolbar => {
                 self.y += 6.0;
@@ -1049,7 +1103,13 @@ impl AppCore {
     pub fn toggle_settings(&mut self) {
         self.settings_cancel_drag();
         let open = !self.settings.open;
-        self.settings = SettingsState { open, tab: self.settings.tab, ..SettingsState::default() };
+        let bg_view = if open { self.active_view() } else { self.settings.bg_view };
+        self.settings = SettingsState {
+            open,
+            tab: self.settings.tab,
+            bg_view,
+            ..SettingsState::default()
+        };
     }
 
     pub fn settings_scroll_by(&mut self, w: f32, h: f32, delta: f32) {
@@ -1167,6 +1227,14 @@ impl AppCore {
                         out.update_title = true;
                     }
                     Switch::Loop => out.reschedule_prefetch = true,
+                    Switch::HideRejectedViewing
+                    | Switch::HideRejectedOverview
+                    | Switch::HideRejectedLibrary => {
+                        self.rejected_hide_setting_changed();
+                        out.rebuild_filter = true;
+                        out.relayout_overview = true;
+                        out.update_title = true;
+                    }
                     Switch::Toasts if !config.show_toasts => self.toast = None,
                     _ => {}
                 }
@@ -1189,15 +1257,29 @@ impl AppCore {
                 out.rescan_folder = self.library.is_none();
             }
             SettingsHit::SetTheme(theme) => config.interface_theme = theme,
+            SettingsHit::SetBgView(view) => {
+                self.settings.bg_view = view;
+                return out;
+            }
+            SettingsHit::SetBgSameAsViewing(view) => match view {
+                BackgroundView::Viewing => {}
+                BackgroundView::Overview => config.overview_background = None,
+                BackgroundView::Library => config.library_background = None,
+            },
             SettingsHit::SetBackground(background) => {
+                let view = self.settings.bg_view;
                 // The custom colour starts out as the one shown so far.
                 if background == CanvasBackground::Custom
-                    && config.canvas_background != CanvasBackground::Custom
+                    && config.view_background_override(view) != Some(CanvasBackground::Custom)
                 {
-                    let [r, g, b, _] = Theme::new(config).canvas;
-                    config.custom_background = CustomColor::from_rgb([r, g, b]);
+                    let [r, g, b, _] = config.background_rgba(view);
+                    *config.custom_background_mut(view) = CustomColor::from_rgb([r, g, b]);
                 }
-                config.canvas_background = background;
+                match view {
+                    BackgroundView::Viewing => config.canvas_background = background,
+                    BackgroundView::Overview => config.overview_background = Some(background),
+                    BackgroundView::Library => config.library_background = Some(background),
+                }
             }
             SettingsHit::SetAccent(accent) => {
                 if accent == AccentColor::Custom && config.accent_color != AccentColor::Custom {
@@ -1328,6 +1410,10 @@ mod tests {
                 core.config.canvas_background = CanvasBackground::Custom;
                 core.config.accent_color = AccentColor::Custom;
                 core.config.start_view = StartView::Library;
+                if tab == SettingsTab::Appearance {
+                    core.settings.bg_view = BackgroundView::Overview;
+                    core.config.overview_background = Some(CanvasBackground::Custom);
+                }
                 let view = core.settings_view(w, h);
                 for (i, (a, hit)) in view.hits.iter().enumerate() {
                     assert!(a.left >= view.content.left, "{hit:?} {w}");
@@ -1375,6 +1461,9 @@ mod tests {
                     Switch::FillThumbnails,
                     Switch::AcceptedBorder,
                     Switch::DimRejected,
+                    Switch::HideRejectedViewing,
+                    Switch::HideRejectedOverview,
+                    Switch::HideRejectedLibrary,
                     Switch::FlagDots,
                     Switch::StarBadges,
                 ],
@@ -1427,6 +1516,34 @@ mod tests {
         assert_eq!(core.settings_release(), Some(false));
         core.settings_mouse_move(900.0, 700.0, track.left, track.top);
         assert_eq!(core.config.custom_background.hue, 360);
+    }
+
+    #[test]
+    fn per_view_background_overrides_and_reverts() {
+        let mut core = core();
+        core.settings.tab = SettingsTab::Appearance;
+        core.config.canvas_background = CanvasBackground::Custom;
+        core.config.custom_background = CustomColor::new(120, 40, 20);
+        click(&mut core, 900.0, 700.0, &SettingsHit::SetBgView(BackgroundView::Overview));
+        assert_eq!(core.config.overview_background, None);
+        // Switching to Custom seeds from Viewing's resolved color.
+        click(&mut core, 900.0, 700.0, &SettingsHit::SetBackground(CanvasBackground::Custom));
+        assert_eq!(core.config.overview_background, Some(CanvasBackground::Custom));
+        assert_eq!(core.config.overview_custom_background, CustomColor::new(120, 40, 20));
+        // Revert to same as viewing.
+        click(&mut core, 900.0, 700.0, &SettingsHit::SetBgSameAsViewing(BackgroundView::Overview));
+        assert_eq!(core.config.overview_background, None);
+        assert_eq!(
+            core.config.resolved_background(BackgroundView::Overview),
+            (CanvasBackground::Custom, CustomColor::new(120, 40, 20))
+        );
+        // Accent background tracks the accent colour.
+        core.config.accent_color = AccentColor::Emerald;
+        click(&mut core, 900.0, 700.0, &SettingsHit::SetBackground(CanvasBackground::Accent));
+        assert_eq!(
+            core.config.background_rgba(BackgroundView::Overview),
+            CanvasBackground::accent_rgba(AccentColor::Emerald.border_rgba())
+        );
     }
 
     #[test]

@@ -87,6 +87,8 @@ pub struct LibraryCore {
     pub(crate) unknown: usize,
     /// Images of the album that weren't found.
     missing: Vec<PathBuf>,
+    /// Rejected photos across the whole library (for whole-folder confirmation counts).
+    pub(crate) rejected_paths: Vec<PathBuf>,
     loaded: bool,
     last_scan: Instant,
     /// What the user is choosing another folder for.
@@ -373,6 +375,7 @@ impl AppCore {
     /// Afterwards no folder is loaded.
     pub fn leave_library(&mut self) {
         self.library = None;
+        self.rejected_hide.reset_for_view_change();
         self.folder_index.clear(PathBuf::new());
         self.folder_index.folder = None;
     }
@@ -422,6 +425,7 @@ impl AppCore {
             total: 0,
             unknown: 0,
             missing: Vec::new(),
+            rejected_paths: Vec::new(),
             loaded: false,
             last_scan: Instant::now(),
             asked_for: None,
@@ -626,6 +630,7 @@ impl AppCore {
         library.total = view.total;
         library.unknown = view.unknown;
         library.missing = view.missing;
+        library.rejected_paths = view.rejected_paths;
         library.unverified = view.unverified;
         library.stamps = view.stamps;
         library.loaded = true;
@@ -656,6 +661,7 @@ impl AppCore {
         }
         index.all_items = view.items.into();
         let active = self.current_path.clone();
+        self.sync_rejected_hide_to_index();
         self.folder_index.rebuild_filtered_items(&self.rating_cache, active.as_deref());
         self.refresh_tag_lists();
     }
@@ -958,10 +964,14 @@ impl AppCore {
     }
 
     /// Shown in the middle while there are no images.
-    pub fn overview_empty_text(&self) -> &'static str {
+    pub fn overview_empty_text(&self) -> std::borrow::Cow<'static, str> {
+        use std::borrow::Cow;
+        if let Some(count) = self.all_rejected_count() {
+            return Cow::Owned(crate::core::rejected_hide::all_rejected_text(count));
+        }
         let filtered = self.is_list_narrowed();
         let album = self.library.as_ref().and_then(|l| Some((l, l.selection.album.as_ref()?)));
-        match &self.library {
+        Cow::Borrowed(match &self.library {
             Some(_) if let Some((library, name)) = album
                 && library.loaded
                 && !filtered =>
@@ -982,7 +992,7 @@ impl AppCore {
             _ if filtered => "No images match what is chosen",
             Some(_) => "No images",
             None => "No images in this folder",
-        }
+        })
     }
 
     // ------------------------------------------------------------------------
@@ -1137,8 +1147,15 @@ impl AppCore {
         }
         self.forget_selected_images();
         if let Some(library) = &mut self.library {
+            let prev_folder = library.selection.folder.clone();
+            let prev_album = library.selection.album.clone();
             change(&mut library.selection);
+            let source_changed =
+                library.selection.folder != prev_folder || library.selection.album != prev_album;
             library.query(&self.config, &self.albums);
+            if source_changed {
+                self.rejected_hide.reset_for_view_change();
+            }
         }
         true
     }

@@ -202,6 +202,7 @@ pub enum Action {
     ToggleBursts,
     ToggleStack,
     SaveRotations,
+    ToggleShowRejected,
 }
 
 impl Action {
@@ -274,6 +275,7 @@ impl Action {
             Self::ToggleBursts => "Stack Bursts (Library)",
             Self::ToggleStack => "Open / Close Burst Stack",
             Self::SaveRotations => "Save Rotations into the Files",
+            Self::ToggleShowRejected => "Show Rejected",
         }
     }
 }
@@ -288,7 +290,8 @@ impl Action {
         match self {
             NextImage | PrevImage | FirstImage | LastImage | StepBackBatch | StepForwardBatch
             | ToggleSearch | ToggleBrowse | ToggleFilterMenu | ClearFilters | ToggleSortMenu | ReverseSort
-            | TogglePairs | ToggleBursts | ToggleStack | FindIdentical | FindSimilar | SelectExtraCopies => Self::GROUPS[0],
+            | TogglePairs | ToggleBursts | ToggleStack | FindIdentical | FindSimilar | SelectExtraCopies
+            | ToggleShowRejected => Self::GROUPS[0],
             ZoomFit | Zoom100 | ZoomIn | ZoomOut | RotateCcw | RotateCw | FlipHorizontal
             | FlipVertical | SaveRotations | ToggleRawDemosaic | ToggleCheckerboard | ToggleInfoHud
             | ToggleSlideshow | TogglePlayPause => Self::GROUPS[1],
@@ -549,6 +552,45 @@ pub enum StartView {
     Library,
 }
 
+impl StartView {
+    pub fn background_view(self) -> BackgroundView {
+        match self {
+            Self::Image => BackgroundView::Viewing,
+            Self::Overview => BackgroundView::Overview,
+            Self::Library => BackgroundView::Library,
+        }
+    }
+}
+
+/// Which view a canvas background belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum BackgroundView {
+    #[default]
+    Viewing,
+    Overview,
+    Library,
+}
+
+impl BackgroundView {
+    pub const ALL: [Self; 3] = [Self::Viewing, Self::Overview, Self::Library];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Viewing => "Viewing",
+            Self::Overview => "Folder overview",
+            Self::Library => "Library",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        match self {
+            Self::Viewing => 0,
+            Self::Overview => 1,
+            Self::Library => 2,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum CanvasBackground {
     PureBlack,
@@ -565,12 +607,14 @@ pub enum CanvasBackground {
     Burgundy,
     Aubergine,
     Espresso,
-    /// `AppConfig::custom_background`.
+    /// Dark shade derived from the current accent colour.
+    Accent,
+    /// View's custom background colour.
     Custom,
 }
 
 impl CanvasBackground {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::PureBlack,
         Self::Dark,
         Self::NeutralGray,
@@ -584,8 +628,17 @@ impl CanvasBackground {
         Self::Burgundy,
         Self::Aubergine,
         Self::Espresso,
+        Self::Accent,
         Self::Custom,
     ];
+
+    /// Dark shade of the resolved accent border colour so white text and selected cards remain readable.
+    pub fn accent_rgba(accent_border: [f32; 4]) -> [f32; 4] {
+        let mut c = CustomColor::from_rgb([accent_border[0], accent_border[1], accent_border[2]]);
+        c.saturation = c.saturation.min(42);
+        c.lightness = 13;
+        c.rgba()
+    }
 
     pub fn label(self) -> &'static str {
         match self {
@@ -602,6 +655,7 @@ impl CanvasBackground {
             Self::Burgundy => "Burgundy",
             Self::Aubergine => "Aubergine",
             Self::Espresso => "Espresso",
+            Self::Accent => "Accent",
             Self::Custom => "Custom",
         }
     }
@@ -610,7 +664,7 @@ impl CanvasBackground {
         match self {
             Self::PureBlack => [0.0, 0.0, 0.0, 1.0],
             Self::Dark => [0.118, 0.120, 0.135, 1.0],
-            Self::NeutralGray => [0.22, 0.22, 0.23, 1.0],
+            Self::NeutralGray => [0.22, 0.22, 0.22, 1.0],
             Self::MidGray => [0.46, 0.46, 0.46, 1.0],
             Self::LightGray => [0.80, 0.80, 0.81, 1.0],
             Self::White => [1.0, 1.0, 1.0, 1.0],
@@ -621,7 +675,7 @@ impl CanvasBackground {
             Self::Burgundy => [0.160, 0.060, 0.080, 1.0],
             Self::Aubergine => [0.120, 0.075, 0.160, 1.0],
             Self::Espresso => [0.135, 0.105, 0.085, 1.0],
-            Self::Custom => [0.0, 0.0, 0.0, 1.0],
+            Self::Accent | Self::Custom => [0.0, 0.0, 0.0, 1.0],
         }
     }
 }
@@ -741,6 +795,9 @@ pub struct AppConfig {
     pub checkerboard_transparency: bool,
     pub gallery_accepted_border: bool,
     pub gallery_rejected_dim: bool,
+    pub hide_rejected_viewing: bool,
+    pub hide_rejected_overview: bool,
+    pub hide_rejected_library: bool,
     pub gallery_flag_dots: bool,
     pub gallery_star_badges: bool,
     pub gallery_filenames: bool,
@@ -754,6 +811,10 @@ pub struct AppConfig {
     pub interface_theme: InterfaceTheme,
     pub canvas_background: CanvasBackground,
     pub custom_background: CustomColor,
+    pub overview_background: Option<CanvasBackground>,
+    pub overview_custom_background: CustomColor,
+    pub library_background: Option<CanvasBackground>,
+    pub library_custom_background: CustomColor,
     pub accent_color: AccentColor,
     pub custom_accent: CustomColor,
     pub enable_xmp_sidecars: bool,
@@ -824,6 +885,9 @@ impl Default for AppConfig {
             checkerboard_transparency: true,
             gallery_accepted_border: true,
             gallery_rejected_dim: true,
+            hide_rejected_viewing: false,
+            hide_rejected_overview: false,
+            hide_rejected_library: false,
             gallery_flag_dots: true,
             gallery_star_badges: true,
             gallery_filenames: true,
@@ -835,6 +899,10 @@ impl Default for AppConfig {
             interface_theme: InterfaceTheme::Dark,
             canvas_background: CanvasBackground::Dark,
             custom_background: CustomColor::new(210, 30, 20),
+            overview_background: None,
+            overview_custom_background: CustomColor::new(210, 30, 20),
+            library_background: None,
+            library_custom_background: CustomColor::new(210, 30, 20),
             accent_color: AccentColor::Blue,
             custom_accent: CustomColor::new(280, 60, 60),
             enable_xmp_sidecars: false,
@@ -972,6 +1040,15 @@ pub fn default_keybinds() -> BTreeMap<Action, KeyChord> {
     map.insert(Action::ClearRating, KeyChord::new("0"));
     map.insert(Action::ToggleAccept, KeyChord::new("A"));
     map.insert(Action::ToggleReject, KeyChord::new("R"));
+    map.insert(
+        Action::ToggleShowRejected,
+        KeyChord {
+            ctrl: false,
+            shift: true,
+            alt: false,
+            key: "R".to_string(),
+        },
+    );
     map.insert(Action::ToggleRawDemosaic, KeyChord::new("D"));
     map.insert(Action::ToggleGallery, KeyChord::new("G"));
     map.insert(Action::ToggleToolbar, KeyChord::ctrl("T"));
@@ -1088,6 +1165,65 @@ impl AppConfig {
 
     pub fn reset_keybinds(&mut self) {
         self.keybinds = default_keybinds();
+    }
+
+    pub fn accent_border_rgba(&self) -> [f32; 4] {
+        match self.accent_color {
+            AccentColor::Custom => self.custom_accent.rgba(),
+            preset => preset.border_rgba(),
+        }
+    }
+
+    pub fn accent_background_rgba(&self) -> [f32; 4] {
+        CanvasBackground::accent_rgba(self.accent_border_rgba())
+    }
+
+    pub fn hide_rejected_in(&self, view: BackgroundView) -> bool {
+        match view {
+            BackgroundView::Viewing => self.hide_rejected_viewing,
+            BackgroundView::Overview => self.hide_rejected_overview,
+            BackgroundView::Library => self.hide_rejected_library,
+        }
+    }
+
+    pub fn view_background_override(&self, view: BackgroundView) -> Option<CanvasBackground> {
+        match view {
+            BackgroundView::Viewing => Some(self.canvas_background),
+            BackgroundView::Overview => self.overview_background,
+            BackgroundView::Library => self.library_background,
+        }
+    }
+
+    pub fn custom_background_for(&self, view: BackgroundView) -> CustomColor {
+        match view {
+            BackgroundView::Viewing => self.custom_background,
+            BackgroundView::Overview => self.overview_custom_background,
+            BackgroundView::Library => self.library_custom_background,
+        }
+    }
+
+    pub fn custom_background_mut(&mut self, view: BackgroundView) -> &mut CustomColor {
+        match view {
+            BackgroundView::Viewing => &mut self.custom_background,
+            BackgroundView::Overview => &mut self.overview_custom_background,
+            BackgroundView::Library => &mut self.library_custom_background,
+        }
+    }
+
+    pub fn resolved_background(&self, view: BackgroundView) -> (CanvasBackground, CustomColor) {
+        match self.view_background_override(view) {
+            Some(bg) => (bg, self.custom_background_for(view)),
+            None => (self.canvas_background, self.custom_background),
+        }
+    }
+
+    pub fn background_rgba(&self, view: BackgroundView) -> [f32; 4] {
+        let (bg, custom) = self.resolved_background(view);
+        match bg {
+            CanvasBackground::Custom => custom.rgba(),
+            CanvasBackground::Accent => self.accent_background_rgba(),
+            preset => preset.rgba(),
+        }
     }
 
     /// Whether the images of a grid have their names below them.

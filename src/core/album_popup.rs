@@ -54,7 +54,7 @@ enum Answer {
     Delete(Entry),
     TakeOut { album: String, images: Vec<PathBuf> },
     Recycle(FileOp),
-    RecycleFolder(PathBuf),
+    RunFolderTask(FolderTask),
     ChangeTags(TagPlan),
     SaveTurns,
     DropTurns,
@@ -327,8 +327,8 @@ impl AppCore {
                 self.delete_confirmed = true;
                 return PopupOutcome::FileOp(op);
             }
-            Answer::RecycleFolder(folder) => {
-                return PopupOutcome::FileOp(FolderTask::Recycle(folder).op());
+            Answer::RunFolderTask(task) => {
+                return PopupOutcome::FileOp(task.op());
             }
             Answer::TakeOut { album, images } => {
                 self.albums.remove(&album, &images).map(|n| taken_out(&album, n))
@@ -440,12 +440,34 @@ impl AppCore {
     pub(crate) fn ask_to_delete_folder(&mut self, folder: PathBuf) {
         let bin = if cfg!(windows) { "Recycle Bin" } else { "Trash" };
         let question = title_with_folder("Delete ", &folder, "?");
-        let notes = vec![
+        let hidden = self.hidden_rejected_in_folder(&folder);
+        let mut notes = vec![
             "Everything in it goes along: subfolders, and also files".to_string(),
             "that imgview doesn't show.".to_string(),
         ];
+        if hidden > 0 {
+            notes.push(format!("Includes {}.", crate::core::rejected_hide::hidden_rejected_phrase(hidden)));
+        }
         let answers = vec![
-            (format!("Move it to the {bin}"), Answer::RecycleFolder(folder)),
+            (format!("Move it to the {bin}"), Answer::RunFolderTask(FolderTask::Recycle(folder))),
+            ("Cancel".to_string(), Answer::Cancel),
+        ];
+        self.ask(question, notes, answers);
+    }
+
+    pub(crate) fn ask_to_transfer_folder(&mut self, task: FolderTask, hidden: usize) {
+        let phrase = crate::core::rejected_hide::hidden_rejected_phrase(hidden);
+        let (question, verb, action_label) = match &task {
+            FolderTask::Move { from, .. } => (title_with_folder("Move ", from, "?"), "moved", "Move folder"),
+            FolderTask::Copy { from, .. } => (title_with_folder("Copy ", from, "?"), "copied", "Copy folder"),
+            _ => return,
+        };
+        let notes = vec![
+            format!("This folder contains {phrase}"),
+            format!("that will be {verb} along with it."),
+        ];
+        let answers = vec![
+            (action_label.to_string(), Answer::RunFolderTask(task)),
             ("Cancel".to_string(), Answer::Cancel),
         ];
         self.ask(question, notes, answers);

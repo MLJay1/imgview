@@ -244,6 +244,7 @@ struct LinuxState {
     timer_hover_load: Option<Instant>,
     timer_drag: Option<Instant>,
     timer_filter_rebuild: Option<Instant>,
+    timer_hide_rejected: Option<Instant>,
     occluded: bool,
     should_close: bool,
 
@@ -514,8 +515,29 @@ impl LinuxState {
         self.core.prefetch_missing_folder_metadata(&self.meta_worker);
     }
 
+    fn sync_rejected_hide_timer(&mut self) {
+        self.timer_hide_rejected = self.core.next_rejected_hide_deadline();
+    }
+
+    fn sync_toast_timer(&mut self) {
+        self.timer_toast_expire = self.toast.as_ref().map(|t| Instant::now() + t.timer());
+    }
+
+    fn prefetch_viewing_ratings_if_needed(&self) {
+        if !self.loading_initial
+            && self.overview.is_none()
+            && self.config.hide_rejected_viewing
+            && self.core.is_hiding_rejected()
+        {
+            self.prefetch_missing_folder_metadata();
+        }
+    }
+
     fn rebuild_gallery_filter_and_search(&mut self) {
-        if self.folder_index.wants_ratings() {
+        self.core.sync_rejected_hide_to_index();
+        if self.folder_index.wants_ratings()
+            || (!self.loading_initial && self.core.list_follows_metadata())
+        {
             self.prefetch_missing_folder_metadata();
         }
         let was_shown = self.is_gallery_shown();
@@ -528,6 +550,7 @@ impl LinuxState {
         }
         self.last_synced_gallery_index = None;
         self.sync_gallery_to_active();
+        self.sync_rejected_hide_timer();
         self.update_title(true);
         self.request_redraw();
     }
@@ -694,10 +717,19 @@ impl LinuxState {
 
         self.decode_generation = self.decode_generation.wrapping_add(1);
         self.scheduler.set_generation(self.decode_generation);
+        let prev_path = self.current_path.clone();
         self.current_path = Some(path.clone());
         self.status_hint = None;
         self.demosaicing_current = false;
         self.ensure_folder_loaded(&path);
+        if self
+            .core
+            .on_viewed_path_changed(prev_path.as_deref(), &path, Instant::now())
+        {
+            self.rebuild_gallery_filter_and_search();
+        } else {
+            self.sync_rejected_hide_timer();
+        }
         self.request_metadata_if_needed(&path);
         self.refresh_tag_picker();
         if !preserve_camera_for_same_path {
@@ -716,6 +748,7 @@ impl LinuxState {
             let is_animated = meta.is_animated;
             self.current_meta = Some(meta);
             self.loading_initial = false;
+            self.prefetch_viewing_ratings_if_needed();
             self.apply_camera_after_switch(prev_effective_w);
             self.ensure_histogram_if_hud_open();
             self.schedule_neighbor_prefetch(false, rapid_scrub);
@@ -738,6 +771,7 @@ impl LinuxState {
             let is_prog = decoded.meta.is_progressive_preview;
             let is_animated = decoded.meta.is_animated;
             self.loading_initial = false;
+            self.prefetch_viewing_ratings_if_needed();
             let (uw, uh) = if is_prog {
                 let dims = self.renderer.upload_progressive_frame(
                     decoded.meta.texture_width,
@@ -868,6 +902,7 @@ impl LinuxState {
                 };
                 let is_prog = event.is_progressive || decoded.meta.is_progressive_preview;
                 self.loading_initial = false;
+                self.prefetch_viewing_ratings_if_needed();
                 self.status_hint = None;
 
                 let (uw, uh) = if is_prog {
@@ -952,6 +987,8 @@ impl LinuxState {
             } => {
                 if rebuild_filter {
                     self.rebuild_gallery_filter_and_search();
+                } else {
+                    self.sync_rejected_hide_timer();
                 }
                 self.show_toast(toast.text);
                 self.update_title(true);
@@ -1001,6 +1038,13 @@ impl LinuxState {
             PopupOutcome::ChangeTags => {
                 let busy = self.file_op_thread.is_some();
                 let message = self.core.change_tags(&self.meta_worker, busy);
+                self.rebuild_gallery_filter_and_search();
+                self.show_toast(message);
+                self.update_title(true);
+            }
+            PopupOutcome::UndoHiddenRejected(paths) => {
+                let busy = self.file_op_thread.is_some();
+                let message = self.core.undo_hidden_rejected(&self.meta_worker, paths, busy);
                 self.rebuild_gallery_filter_and_search();
                 self.show_toast(message);
                 self.update_title(true);
@@ -1068,6 +1112,8 @@ impl LinuxState {
             } => {
                 if rebuild_filter {
                     self.rebuild_gallery_filter_and_search();
+                } else {
+                    self.sync_rejected_hide_timer();
                 }
                 self.show_toast(toast.text);
                 self.update_title(true);
@@ -1322,6 +1368,12 @@ impl LinuxState {
                 let message = self.core.toggle_bursts();
                 self.rebuild_gallery_filter_and_search();
                 self.show_toast(message);
+            }
+            Action::ToggleShowRejected => {
+                if let Some(message) = self.core.toggle_show_rejected() {
+                    self.rebuild_gallery_filter_and_search();
+                    self.show_toast(message);
+                }
             }
             Action::ToggleStack => self.toggle_stack(None),
             Action::MoveToFolder => self.pick_transfer_folder(false),
@@ -1734,13 +1786,28 @@ impl LinuxState {
             }
             self.schedule_neighbor_prefetch(true, false);
         }
+        if self.timer_hide_rejected.is_some_and(|t| now >= t) {
+            self.timer_hide_rejected = None;
+            let changed = self.core.poll_rejected_hide(now);
+            self.sync_rejected_hide_timer();
+            if changed {
+                self.sync_toast_timer();
+                self.last_synced_gallery_index = None;
+                self.sync_gallery_to_active();
+                self.update_title(true);
+                self.request_redraw();
+            }
+        }
         if self.timer_filter_rebuild.is_some_and(|t| now >= t) {
             self.timer_filter_rebuild = None;
             if let Some(ov) = self.overview.as_mut() {
                 ov.rebuild_due = false;
                 self.request_redraw();
             }
-            if self.overview.is_some() || self.folder_index.needs_metadata() {
+            if self.overview.is_some()
+                || self.folder_index.wants_ratings()
+                || (!self.loading_initial && self.core.list_follows_metadata())
+            {
                 self.prefetch_missing_folder_metadata();
             }
             if self.core.list_follows_metadata() {
@@ -1805,6 +1872,7 @@ impl LinuxState {
             self.timer_hover_load,
             self.timer_drag,
             self.timer_filter_rebuild,
+            self.timer_hide_rejected,
         ]
         .into_iter()
         .flatten()
@@ -1883,6 +1951,7 @@ impl LinuxState {
             rebuild_due: false,
         }));
         self.sync_overview();
+        self.sync_rejected_hide_timer();
         self.prefetch_missing_folder_metadata();
         self.request_redraw();
         self.update_title(true);
@@ -1916,6 +1985,8 @@ impl LinuxState {
             CompareOutcome::Redraw => {}
             CompareOutcome::Moved => self.schedule_hq_settle(),
             CompareOutcome::Closed => {
+                self.core.compare_closed_rejected_hide(Instant::now());
+                self.sync_rejected_hide_timer();
                 self.refit_if_needed();
                 self.resume_playback_timers();
                 self.last_synced_gallery_index = None;
@@ -2024,6 +2095,7 @@ impl LinuxState {
             return;
         }
         self.core.grid_closed();
+        self.sync_rejected_hide_timer();
         self.renderer.clear_overview_thumbnails();
         self.core.close_popups();
         self.clear_tooltip();
@@ -2311,6 +2383,7 @@ impl LinuxState {
             | Action::TogglePairs
             | Action::ToggleBursts
             | Action::ToggleStack
+            | Action::ToggleShowRejected
             | Action::RenameFiles
             | Action::Export
             | Action::ImportPhotos
@@ -2628,6 +2701,8 @@ impl LinuxState {
                 self.show_toast(message);
                 if rebuild_filter {
                     self.rebuild_gallery_filter_and_search();
+                } else {
+                    self.sync_rejected_hide_timer();
                 }
                 self.request_redraw();
             }
@@ -2645,6 +2720,8 @@ impl LinuxState {
                 self.show_toast(message);
                 if rebuild_filter {
                     self.rebuild_gallery_filter_and_search();
+                } else {
+                    self.sync_rejected_hide_timer();
                 }
                 self.request_redraw();
             }
@@ -2900,7 +2977,12 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
         let window = Arc::new(window);
         let scale_factor = window.scale_factor() as f32;
 
-        let renderer = match WgpuRenderer::new(Arc::clone(&window), event_loop) {
+        let renderer = match WgpuRenderer::new(
+            Arc::clone(&window),
+            event_loop,
+            &config,
+            self.start_view.background_view(),
+        ) {
             Ok(r) => r,
             Err(e) => {
                 eprintln!("imgview error: {e}");
@@ -2962,6 +3044,7 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
             timer_hover_load: None,
             timer_drag: None,
             timer_filter_rebuild: None,
+            timer_hide_rejected: None,
             occluded: false,
             should_close: false,
             file_op_thread: None,
@@ -3057,6 +3140,7 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                     let was_gallery_shown = st.is_gallery_shown();
                     let active = st.current_path.clone();
                     let c = &mut st.core;
+                    c.sync_rejected_hide_to_index();
                     let filter = c.folder_index.filter.clone();
                     c.folder_index.set_items_with_filter(
                         folder,
@@ -3065,7 +3149,10 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                         &c.rating_cache,
                         active.as_deref(),
                     );
-                    if st.overview.is_some() || st.folder_index.wants_ratings() {
+                    if st.overview.is_some()
+                        || st.folder_index.wants_ratings()
+                        || (!st.loading_initial && st.core.list_follows_metadata())
+                    {
                         st.prefetch_missing_folder_metadata();
                     }
                     if was_gallery_shown != st.is_gallery_shown() {
@@ -3712,6 +3799,10 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                             }
                             return;
                         }
+                        if st.core.empty_show_rejected_click(cw_dip, ch_dip, x_dip, y_dip) {
+                            st.rebuild_gallery_filter_and_search();
+                            return;
+                        }
                         if st.overview.is_some() {
                             if st.sidebar_mouse_down(x_dip, y_dip) {
                                 return;
@@ -3978,6 +4069,7 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                     camera: &c.camera,
                     transform,
                     img_has_alpha,
+                    view: c.active_view(),
                     config: &c.config,
                     show_toolbar,
                     show_gallery,
@@ -4001,7 +4093,7 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                     popup_menu: st.popup_menu.as_ref(),
                     interactive_motion: c.interactive_motion,
                     status_hint: status_hint.filter(|_| !covered),
-                    suppress_empty_prompt: c.loading_initial || covered,
+                    suppress_empty_prompt: c.loading_initial || covered || c.all_rejected_count().is_some(),
                     overview,
                     compared: compared.as_deref(),
                 });

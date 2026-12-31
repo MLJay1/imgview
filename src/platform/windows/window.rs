@@ -143,6 +143,7 @@ const LIVE_RESIZE_GAP_MS: u64 = 100;
 const TIMER_CLOSE_WHEN_IDLE: usize = 9;
 const TIMER_HOVER_LOAD: usize = 10;
 const TIMER_DRAG: usize = 11;
+const TIMER_HIDE_REJECTED: usize = 12;
 /// Windows waits about five seconds for an answer at shutdown.
 const SHUTDOWN_SAVE_TIME: Duration = Duration::from_millis(3500);
 
@@ -554,6 +555,42 @@ impl WindowState {
         self.set_toast(ToastState::show(msg));
     }
 
+    fn sync_rejected_hide_timer(&mut self) {
+        match self.core.next_rejected_hide_deadline() {
+            Some(deadline) => {
+                let ms = deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis()
+                    .max(1) as u32;
+                unsafe {
+                    let _ = SetTimer(Some(self.hwnd), TIMER_HIDE_REJECTED, ms, None);
+                }
+            }
+            None => unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_HIDE_REJECTED);
+            },
+        }
+    }
+
+    fn sync_toast_timer(&mut self) {
+        if let Some(toast) = &self.toast {
+            let timer = toast.timer().as_millis().max(1) as u32;
+            unsafe {
+                let _ = SetTimer(Some(self.hwnd), TIMER_TOAST_EXPIRE, timer, None);
+            }
+        }
+    }
+
+    fn prefetch_viewing_ratings_if_needed(&self) {
+        if !self.loading_initial
+            && self.overview.is_none()
+            && self.config.hide_rejected_viewing
+            && self.core.is_hiding_rejected()
+        {
+            self.prefetch_missing_folder_metadata();
+        }
+    }
+
     fn set_toast(&mut self, toast: ToastState) {
         let timer = toast.timer().as_millis() as u32;
         self.toast = Some(toast);
@@ -728,7 +765,10 @@ impl WindowState {
     }
 
     fn rebuild_gallery_filter_and_search(&mut self) {
-        if self.folder_index.wants_ratings() {
+        self.core.sync_rejected_hide_to_index();
+        if self.folder_index.wants_ratings()
+            || (!self.loading_initial && self.core.list_follows_metadata())
+        {
             self.prefetch_missing_folder_metadata();
         }
         let was_shown = self.is_gallery_shown();
@@ -741,6 +781,7 @@ impl WindowState {
         }
         self.last_synced_gallery_index = None;
         self.sync_gallery_to_active();
+        self.sync_rejected_hide_timer();
         self.invalidate();
     }
 
@@ -955,8 +996,17 @@ impl WindowState {
             self.cached_histogram = None;
         }
 
+        let prev_path = self.current_path.clone();
         self.current_path = Some(path.clone());
         self.ensure_folder_loaded(&path);
+        if self
+            .core
+            .on_viewed_path_changed(prev_path.as_deref(), &path, Instant::now())
+        {
+            self.rebuild_gallery_filter_and_search();
+        } else {
+            self.sync_rejected_hide_timer();
+        }
         self.request_metadata_if_needed(&path);
         self.refresh_tag_picker();
         // Use fast hardware LINEAR draw during switches (avoiding 10-25 ms 6x6 bicubic over 32 MP),
@@ -969,6 +1019,7 @@ impl WindowState {
         if let Some(meta) = self.renderer.activate_vram_cached(&key) {
             let is_animated = meta.is_animated;
             self.loading_initial = false;
+            self.prefetch_viewing_ratings_if_needed();
             self.demosaicing_current = false;
             self.status_hint = None;
             self.current_meta = Some(meta);
@@ -1071,6 +1122,7 @@ impl WindowState {
         prev_effective_w: Option<u32>,
     ) -> String {
         self.loading_initial = false;
+        self.prefetch_viewing_ratings_if_needed();
         self.demosaicing_current = false;
         if self
             .renderer
@@ -1118,6 +1170,7 @@ impl WindowState {
         prev_effective_w: Option<u32>,
     ) -> String {
         self.loading_initial = false;
+        self.prefetch_viewing_ratings_if_needed();
         self.demosaicing_current = false;
         match result {
             Ok(decoded) => {
@@ -1344,6 +1397,8 @@ impl WindowState {
                 self.show_edit_toast(toast);
                 if rebuild_filter {
                     self.rebuild_gallery_filter_and_search();
+                } else {
+                    self.sync_rejected_hide_timer();
                 }
                 let overflow = self.config.gallery_overflow;
                 if auto_advance
@@ -1371,6 +1426,8 @@ impl WindowState {
                 self.show_edit_toast(toast);
                 if rebuild_filter {
                     self.rebuild_gallery_filter_and_search();
+                } else {
+                    self.sync_rejected_hide_timer();
                 }
                 self.invalidate();
                 DeferredOp::SetTitle(self.format_current_title())
@@ -1434,6 +1491,16 @@ impl WindowState {
             }
             PopupOutcome::ChangeTags => {
                 let message = self.core.change_tags(&self.meta_worker, self.file_op_running);
+                self.rebuild_gallery_filter_and_search();
+                self.show_toast(message);
+                DeferredOp::SetTitle(self.format_current_title())
+            }
+            PopupOutcome::UndoHiddenRejected(paths) => {
+                let message = self.core.undo_hidden_rejected(
+                    &self.meta_worker,
+                    paths,
+                    self.file_op_running,
+                );
                 self.rebuild_gallery_filter_and_search();
                 self.show_toast(message);
                 DeferredOp::SetTitle(self.format_current_title())
@@ -1538,6 +1605,7 @@ impl WindowState {
             transform: c.combined_transform(),
             img_tex_size: img_tex_size.filter(|_| !covered),
             img_has_alpha: has_alpha && !covered,
+            view: c.active_view(),
             config: &c.config,
             show_toolbar: c.is_toolbar_shown(),
             show_gallery: c.is_gallery_shown(),
@@ -1560,7 +1628,7 @@ impl WindowState {
             tooltip: c.active_tooltip.as_ref(),
             interactive_motion: c.interactive_motion,
             status_hint: c.status_hint.as_deref().filter(|_| !covered),
-            suppress_empty_prompt: c.loading_initial || covered,
+            suppress_empty_prompt: c.loading_initial || covered || c.all_rejected_count().is_some(),
             overview,
             compared: compared.as_deref(),
         };
@@ -1758,6 +1826,14 @@ impl WindowState {
                 self.rebuild_gallery_filter_and_search();
                 self.show_toast(message);
                 DeferredOp::SetTitle(self.format_current_title())
+            }
+            Action::ToggleShowRejected => {
+                if let Some(message) = self.core.toggle_show_rejected() {
+                    self.rebuild_gallery_filter_and_search();
+                    self.show_toast(message);
+                    return DeferredOp::SetTitle(self.format_current_title());
+                }
+                DeferredOp::None
             }
             Action::ToggleStack => self.toggle_stack(None),
             Action::MoveToFolder => self.pick_transfer_folder(false),
@@ -2212,6 +2288,7 @@ impl WindowState {
             rebuild_due: false,
         }));
         self.sync_overview();
+        self.sync_rejected_hide_timer();
         self.prefetch_missing_folder_metadata();
         self.invalidate();
         DeferredOp::ReleaseMouseAndSetTitle(self.format_current_title())
@@ -2257,6 +2334,8 @@ impl WindowState {
             CompareOutcome::Redraw => {}
             CompareOutcome::Moved => self.schedule_hq_settle(),
             CompareOutcome::Closed => {
+                self.core.compare_closed_rejected_hide(Instant::now());
+                self.sync_rejected_hide_timer();
                 self.refit_if_needed();
                 if self.overview.is_none() {
                     self.resume_animation();
@@ -2369,6 +2448,7 @@ impl WindowState {
             return DeferredOp::None;
         }
         self.core.grid_closed();
+        self.sync_rejected_hide_timer();
         self.renderer.clear_overview_thumbnails();
         self.core.close_popups();
         self.clear_tooltip();
@@ -2639,6 +2719,7 @@ impl WindowState {
             | Action::TogglePairs
             | Action::ToggleBursts
             | Action::ToggleStack
+            | Action::ToggleShowRejected
             | Action::RenameFiles
             | Action::Export
             | Action::ImportPhotos
@@ -2952,6 +3033,8 @@ impl WindowState {
                 self.show_toast(message);
                 if rebuild_filter {
                     self.rebuild_gallery_filter_and_search();
+                } else {
+                    self.sync_rejected_hide_timer();
                 }
                 self.invalidate();
                 DeferredOp::None
@@ -2972,6 +3055,8 @@ impl WindowState {
                 self.show_toast(message);
                 if rebuild_filter {
                     self.rebuild_gallery_filter_and_search();
+                } else {
+                    self.sync_rejected_hide_timer();
                 }
                 self.invalidate();
                 DeferredOp::None
@@ -3361,7 +3446,8 @@ pub fn run(
             None,
         )?;
 
-        let title_bar_look = title_bar_look(&Theme::new(&config));
+        let initial_view = start_view.background_view();
+        let title_bar_look = title_bar_look(&Theme::new(&config, initial_view));
         style_title_bar(hwnd, title_bar_look);
         DragAcceptFiles(hwnd, true);
         let mouse_rid = [RAWINPUTDEVICE {
@@ -3380,7 +3466,7 @@ pub fn run(
         let _ = RegisterRawInputDevices(&touchpad_rid, std::mem::size_of::<RAWINPUTDEVICE>() as u32);
 
         let dpi = GetDpiForWindow(hwnd).max(96) as f32;
-        let renderer = D2DRenderer::new(hwnd, dpi)?;
+        let renderer = D2DRenderer::new(hwnd, dpi, &config, initial_view)?;
         let alive = Arc::new(AtomicBool::new(true));
 
         let hwnd_raw = hwnd.0 as isize;
@@ -3890,6 +3976,7 @@ unsafe extern "system" fn wnd_proc(
                 let active = state.current_path.clone();
                 let was_gallery_shown = state.is_gallery_shown();
                 let c = &mut state.core;
+                c.sync_rejected_hide_to_index();
                 let filter = c.folder_index.filter.clone();
                 c.folder_index.set_items_with_filter(
                     scan.folder,
@@ -4110,6 +4197,24 @@ unsafe extern "system" fn wnd_proc(
                 }
                 state.invalidate();
                 (Some(LRESULT(0)), DeferredOp::None)
+            } else if wparam.0 == TIMER_HIDE_REJECTED {
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), TIMER_HIDE_REJECTED);
+                }
+                let changed = state.core.poll_rejected_hide(Instant::now());
+                state.sync_rejected_hide_timer();
+                if changed {
+                    state.sync_toast_timer();
+                    state.last_synced_gallery_index = None;
+                    state.sync_gallery_to_active();
+                    state.invalidate();
+                    (
+                        Some(LRESULT(0)),
+                        DeferredOp::SetTitle(state.format_current_title()),
+                    )
+                } else {
+                    (Some(LRESULT(0)), DeferredOp::None)
+                }
             } else if wparam.0 == TIMER_FILTER_REBUILD {
                 unsafe {
                     let _ = KillTimer(Some(hwnd), TIMER_FILTER_REBUILD);
@@ -4118,7 +4223,10 @@ unsafe extern "system" fn wnd_proc(
                     ov.rebuild_due = false;
                     state.invalidate();
                 }
-                if state.overview.is_some() || state.folder_index.wants_ratings() {
+                if state.overview.is_some()
+                    || state.folder_index.wants_ratings()
+                    || (!state.loading_initial && state.core.list_follows_metadata())
+                {
                     state.prefetch_missing_folder_metadata();
                 }
                 if state.core.list_follows_metadata() {
@@ -4242,6 +4350,12 @@ unsafe extern "system" fn wnd_proc(
                 } else {
                     (Some(LRESULT(0)), DeferredOp::None)
                 }
+            } else if state.core.empty_show_rejected_click(client_w_dip, client_h_dip, x_dip, y_dip) {
+                state.rebuild_gallery_filter_and_search();
+                (
+                    Some(LRESULT(0)),
+                    DeferredOp::SetTitle(state.format_current_title()),
+                )
             } else if state.overview.is_some() {
                 state.search_bar.focused = false;
                 state.search_bar.select_all = false;
@@ -5194,6 +5308,7 @@ unsafe extern "system" fn wnd_proc(
                 let _ = KillTimer(Some(hwnd), TIMER_PREFETCH_PROMOTE);
                 let _ = KillTimer(Some(hwnd), TIMER_FILTER_REBUILD);
                 let _ = KillTimer(Some(hwnd), TIMER_DEVICE_RETRY);
+                let _ = KillTimer(Some(hwnd), TIMER_HIDE_REJECTED);
                 PostQuitMessage(0);
             }
             (Some(LRESULT(0)), DeferredOp::None)

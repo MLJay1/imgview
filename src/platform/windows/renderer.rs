@@ -1,7 +1,7 @@
 use crate::core::cache::CacheKey;
 use crate::core::canvas::{CanvasCamera, ImageView, ViewTransform, ViewportRect};
 use crate::core::compare::{PaneFrame, LABEL_H};
-use crate::core::config::AppConfig;
+use crate::core::config::{AppConfig, BackgroundView};
 use crate::core::decode::{DecodeMode, ImageMeta};
 use crate::core::folder::{FolderIndex, GalleryFilter};
 use crate::core::histogram::HistogramData;
@@ -236,6 +236,7 @@ pub struct RenderFrameParams<'a> {
     pub transform: ViewTransform,
     pub img_tex_size: Option<(u32, u32)>,
     pub img_has_alpha: bool,
+    pub view: BackgroundView,
     pub config: &'a AppConfig,
     pub show_toolbar: bool,
     pub show_gallery: bool,
@@ -584,7 +585,7 @@ impl DeviceResources {
 }
 
 impl D2DRenderer {
-    pub fn new(hwnd: HWND, dpi: f32) -> Result<Self> {
+    pub fn new(hwnd: HWND, dpi: f32, config: &AppConfig, initial_view: BackgroundView) -> Result<Self> {
         unsafe {
             let mut rect = RECT::default();
             let _ = GetClientRect(hwnd, &mut rect);
@@ -607,7 +608,7 @@ impl D2DRenderer {
                 overview_thumb_bytes: 0,
                 text_res: None,
                 themes: ThemeCache::default(),
-                theme: Theme::new(&AppConfig::default()),
+                theme: Theme::new(config, initial_view),
                 width_px,
                 height_px,
                 dpi,
@@ -1462,7 +1463,7 @@ impl D2DRenderer {
 
         let (client_w_dip, client_h_dip) = self.client_size_dip();
 
-        let (theme, is_new) = self.themes.update(p.config);
+        let (theme, is_new) = self.themes.update(p.config, p.view);
         if is_new {
             self.theme = theme;
             self.dev.brushes.set_theme(&theme);
@@ -1799,6 +1800,7 @@ impl D2DRenderer {
                     11,
                     (config.gallery_filenames, false),
                     config,
+                    false,
                 );
             }
 
@@ -1834,6 +1836,7 @@ impl D2DRenderer {
         name_chars: usize,
         (show_name, on_canvas): (bool, bool),
         config: &AppConfig,
+        dim_all_rejected: bool,
     ) {
         let ctx = &self.dev.d2d_context;
         unsafe {
@@ -1897,7 +1900,9 @@ impl D2DRenderer {
                     )
                 };
                 let opacity =
-                    if config.gallery_rejected_dim && rating_meta.pick_label == PICK_REJECTED {
+                    if (config.gallery_rejected_dim || dim_all_rejected)
+                        && rating_meta.pick_label == PICK_REJECTED
+                    {
                         0.46
                     } else {
                         1.0
@@ -1994,13 +1999,13 @@ impl D2DRenderer {
             return;
         };
         let ctx = &self.dev.d2d_context;
-        let OverviewFrame { state, grid, bar, status, empty_text, .. } = view;
+        let OverviewFrame { state, grid, bar, status, empty_text, dim_all_rejected, .. } = view;
         let unread = ImageRatingMeta::default();
         unsafe {
             ctx.PushAxisAlignedClip(&to_d2d_rect(grid.area), D2D1_ANTIALIAS_MODE_ALIASED);
             if items.is_empty() {
                 let brush = self.color_brush(self.theme.canvas_muted);
-                draw_text(ctx, empty_text, &tr.empty_format, grid.area, brush, true);
+                draw_text(ctx, empty_text.as_ref(), &tr.empty_format, grid.area, brush, true);
             }
             let name_chars = ((grid.card_w - 8.0) / 6.0) as usize;
             for index in grid.visible_range(state.scroll_y_dip) {
@@ -2037,6 +2042,7 @@ impl D2DRenderer {
                     name_chars,
                     (view.show_names, true),
                     config,
+                    *dim_all_rejected,
                 );
                 if selected || hover.is_some() {
                     self.draw_check(check_rect(card.card_rect), selected, hover == Some(true));
@@ -2868,6 +2874,7 @@ mod tests {
                 transform: ViewTransform::IDENTITY,
                 img_tex_size: None,
                 img_has_alpha: false,
+                view: BackgroundView::Viewing,
                 config: &self.config,
                 show_toolbar: true,
                 show_gallery: false,
@@ -2946,7 +2953,7 @@ mod tests {
                 None,
             )
             .unwrap();
-            let mut r = D2DRenderer::new(hwnd, 96.0).unwrap();
+            let mut r = D2DRenderer::new(hwnd, 96.0, &AppConfig::default(), BackgroundView::Viewing).unwrap();
             let buffer = |r: &D2DRenderer| {
                 let desc = r.dev.swap_chain.as_ref().unwrap().GetDesc1().unwrap();
                 (desc.Width, desc.Height)
@@ -3159,7 +3166,7 @@ mod tests {
                 overview_thumb_bytes: 0,
                 text_res: None,
                 themes: ThemeCache::default(),
-                theme: Theme::new(&AppConfig::default()),
+                theme: Theme::new(&AppConfig::default(), BackgroundView::Viewing),
                 width_px: w_px,
                 height_px: h_px,
                 dpi,
@@ -3414,13 +3421,15 @@ mod tests {
             let total = scene.items.len();
             let outcome = renderer
                 .render(&RenderFrameParams {
+                    view: BackgroundView::Overview,
                     overview: Some(OverviewFrame {
                         state: &state,
                         grid,
                         bar: OverviewBar::new(cw, ch, selected, total, size),
                         status: status_text((selected, 0), total, (total, 0), 0),
-                        empty_text: "",
+                        empty_text: "".into(),
                         show_names: filenames,
+                        dim_all_rejected: false,
                     }),
                     ..scene.params(&toolbar)
                 })

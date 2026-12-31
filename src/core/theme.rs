@@ -1,7 +1,7 @@
 //! All colours of the interface, worked out from the interface theme, the canvas background and
 //! the accent colour. Both renderers only use what is in `Theme`.
 
-use crate::core::config::{AccentColor, AppConfig, CanvasBackground};
+use crate::core::config::{AccentColor, AppConfig, BackgroundView, CanvasBackground};
 use crate::core::paint::Ink;
 use serde::{Deserialize, Serialize};
 
@@ -203,11 +203,8 @@ pub struct Theme {
 }
 
 impl Theme {
-    pub fn new(config: &AppConfig) -> Self {
-        let canvas = match config.canvas_background {
-            CanvasBackground::Custom => config.custom_background.rgba(),
-            preset => preset.rgba(),
-        };
+    pub fn new(config: &AppConfig, view: BackgroundView) -> Self {
+        let canvas = config.background_rgba(view);
         let (fill, accent) = match config.accent_color {
             AccentColor::Custom => {
                 let c = config.custom_accent.rgba();
@@ -328,32 +325,44 @@ impl Theme {
     }
 }
 
-/// The theme of the last frame, only worked out again when one of the settings behind it changes.
+/// The themes of the three views, only worked out again when one of the settings behind them changes.
 #[derive(Default)]
 pub struct ThemeCache {
-    current: Option<(ThemeSource, Theme)>,
+    slots: [Option<(ThemeSource, Theme)>; 3],
+    last_source: Option<ThemeSource>,
 }
 
-type ThemeSource = (InterfaceTheme, CanvasBackground, CustomColor, AccentColor, CustomColor);
+type ThemeSource = (
+    InterfaceTheme,
+    CanvasBackground,
+    Option<CustomColor>,
+    AccentColor,
+    Option<CustomColor>,
+);
 
 impl ThemeCache {
-    /// The theme for `config`, and whether it is a new one.
-    pub fn update(&mut self, config: &AppConfig) -> (Theme, bool) {
+    /// The theme for `config` in `view`, and whether it differs from the last returned theme.
+    pub fn update(&mut self, config: &AppConfig, view: BackgroundView) -> (Theme, bool) {
+        let (bg, custom_bg) = config.resolved_background(view);
         let source = (
             config.interface_theme,
-            config.canvas_background,
-            config.custom_background,
+            bg,
+            (bg == CanvasBackground::Custom).then_some(custom_bg),
             config.accent_color,
-            config.custom_accent,
+            (config.accent_color == AccentColor::Custom).then_some(config.custom_accent),
         );
-        match self.current {
-            Some((known, theme)) if known == source => (theme, false),
+        let slot = &mut self.slots[view.index()];
+        let theme = match *slot {
+            Some((known, theme)) if known == source => theme,
             _ => {
-                let theme = Theme::new(config);
-                self.current = Some((source, theme));
-                (theme, true)
+                let theme = Theme::new(config, view);
+                *slot = Some((source, theme));
+                theme
             }
-        }
+        };
+        let changed = self.last_source != Some(source);
+        self.last_source = Some(source);
+        (theme, changed)
     }
 }
 
@@ -363,16 +372,33 @@ mod tests {
 
     #[test]
     fn text_is_readable_in_every_combination() {
-        let mut customs = vec![CustomColor::new(0, 0, 0)];
+        let mut customs = vec![CustomColor::new(0, 0, 0), CustomColor::new(0, 0, 100)];
         for lightness in [0u8, 18, 35, 50, 65, 80, 100] {
             for hue in [0, 60, 120, 210, 300] {
                 customs.push(CustomColor::new(hue, 90, lightness));
             }
         }
+        let check_theme = |t: Theme, what: String| {
+            let check = |name: &str, color: Rgba, on: Rgba, wanted: f32| {
+                let c = contrast(color, on);
+                assert!(c >= wanted, "{name}: {c:.2} on {what}");
+            };
+            check("name on canvas", t.card_name(false, false, true), t.canvas, 4.49);
+            check("name in strip", t.card_name(false, false, false), t.bar, 4.49);
+            check("name under mouse", t.card_name(false, true, true), t.hover, 4.49);
+            // A middle colour under a see-through accent can miss the ideal a little.
+            check("selected on canvas", t.on_accent, over(t.accent_fill, t.canvas), 3.9);
+            check("selected in strip", t.on_accent, over(t.accent_fill, t.bar), 3.9);
+            check("text on card", t.text, t.card, 4.49);
+            check("text on pill", t.text, t.pill, 4.49);
+            check("text on accent", t.text, over(t.accent_fill, t.card), 3.9);
+            check("muted on card", t.muted, t.card, 3.9);
+            check("text on toast", t.text, over(t.toast, t.canvas), 4.0);
+        };
         let backgrounds = CanvasBackground::ALL
             .into_iter()
             .map(|b| (b, CustomColor::new(0, 0, 0)))
-            .chain(customs.into_iter().map(|c| (CanvasBackground::Custom, c)));
+            .chain(customs.iter().copied().map(|c| (CanvasBackground::Custom, c)));
         for (canvas_background, custom_background) in backgrounds {
             for interface_theme in InterfaceTheme::ALL {
                 for accent_color in AccentColor::ALL {
@@ -383,26 +409,27 @@ mod tests {
                         accent_color,
                         ..AppConfig::default()
                     };
-                    let t = Theme::new(&config);
+                    let t = Theme::new(&config, BackgroundView::Viewing);
                     let what = format!(
                         "{canvas_background:?} {custom_background:?} {interface_theme:?} {accent_color:?}"
                     );
-                    let check = |name: &str, color: Rgba, on: Rgba, wanted: f32| {
-                        let c = contrast(color, on);
-                        assert!(c >= wanted, "{name}: {c:.2} on {what}");
-                    };
-                    check("name on canvas", t.card_name(false, false, true), t.canvas, 4.49);
-                    check("name in strip", t.card_name(false, false, false), t.bar, 4.49);
-                    check("name under mouse", t.card_name(false, true, true), t.hover, 4.49);
-                    // A middle colour under a see-through accent can miss the ideal a little.
-                    check("selected on canvas", t.on_accent, over(t.accent_fill, t.canvas), 3.9);
-                    check("selected in strip", t.on_accent, over(t.accent_fill, t.bar), 3.9);
-                    check("text on card", t.text, t.card, 4.49);
-                    check("text on pill", t.text, t.pill, 4.49);
-                    check("text on accent", t.text, over(t.accent_fill, t.card), 3.9);
-                    check("muted on card", t.muted, t.card, 3.9);
-                    check("text on toast", t.text, over(t.toast, t.canvas), 4.0);
+                    check_theme(t, what);
                 }
+            }
+        }
+        // Accent background with custom accents across hues and lightnesses.
+        for custom_accent in customs {
+            for interface_theme in InterfaceTheme::ALL {
+                let config = AppConfig {
+                    canvas_background: CanvasBackground::Accent,
+                    accent_color: AccentColor::Custom,
+                    custom_accent,
+                    interface_theme,
+                    ..AppConfig::default()
+                };
+                let t = Theme::new(&config, BackgroundView::Viewing);
+                let what = format!("Accent {custom_accent:?} {interface_theme:?}");
+                check_theme(t, what);
             }
         }
     }
@@ -411,17 +438,33 @@ mod tests {
     fn theme_is_kept_until_a_color_changes() {
         let mut cache = ThemeCache::default();
         let mut config = AppConfig::default();
-        assert!(cache.update(&config).1);
+        assert!(cache.update(&config, BackgroundView::Viewing).1);
         config.show_toasts = false;
-        assert!(!cache.update(&config).1);
+        assert!(!cache.update(&config, BackgroundView::Viewing).1);
+        // Same resolved background in another view reports unchanged.
+        assert!(!cache.update(&config, BackgroundView::Overview).1);
         config.canvas_background = CanvasBackground::White;
-        let (theme, changed) = cache.update(&config);
-        assert!(changed && theme == Theme::new(&config));
+        let (theme, changed) = cache.update(&config, BackgroundView::Viewing);
+        assert!(changed && theme == Theme::new(&config, BackgroundView::Viewing));
+        // Switching to a view with a different background reports changed and caches both slots.
+        config.library_background = Some(CanvasBackground::Midnight);
+        let (lib, changed) = cache.update(&config, BackgroundView::Library);
+        assert!(changed && lib == Theme::new(&config, BackgroundView::Library));
+        let (view, changed) = cache.update(&config, BackgroundView::Viewing);
+        assert!(changed && view == theme);
+        let (lib_again, changed) = cache.update(&config, BackgroundView::Library);
+        assert!(changed && lib_again == lib);
+        // Same background across views again after reverting override.
+        config.library_background = None;
+        let (view, changed) = cache.update(&config, BackgroundView::Viewing);
+        assert!(changed && view == theme);
+        let (lib_same, changed) = cache.update(&config, BackgroundView::Library);
+        assert!(!changed && lib_same == theme);
     }
 
     #[test]
     fn default_look_is_unchanged() {
-        let t = Theme::new(&AppConfig::default());
+        let t = Theme::new(&AppConfig::default(), BackgroundView::Viewing);
         assert!(!t.is_light);
         assert_eq!(t.canvas, [0.118, 0.120, 0.135, 1.0]);
         assert_eq!(t.canvas_muted, t.muted);

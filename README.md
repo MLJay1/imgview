@@ -166,6 +166,7 @@ All shortcuts can be changed in Settings (`Ctrl+,`). Right-click for a menu; *Se
 | Save rotated and flipped images | `Ctrl+S` |
 | Rate 1–5 stars / Clear | `1`–`5` / `0` (number row or numpad) |
 | Accept / Reject flag | `A` / `R` |
+| Temporarily show hidden rejected photos | `Shift+R` |
 | Edit tags and label | `K` |
 | Add to or remove from albums | `J` |
 | Red / Yellow / Green / Blue / Purple label | `6` / `7` / `8` / `9` / `P` |

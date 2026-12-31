@@ -415,9 +415,11 @@ pub struct OverviewFrame<'a> {
     pub bar: OverviewBar,
     pub status: String,
     /// Shown if there are no images.
-    pub empty_text: &'static str,
+    pub empty_text: std::borrow::Cow<'static, str>,
     /// File names below the images.
     pub show_names: bool,
+    /// Dim rejected cards even if `gallery_rejected_dim` is off (used during grace period or Show Rejected).
+    pub dim_all_rejected: bool,
 }
 
 /// Selection, keyboard cursor and scroll position of the open overview.

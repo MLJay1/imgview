@@ -108,7 +108,12 @@ impl FolderIndex {
 
     /// Images in the folder, before filtering. Pairs and closed stacks count once.
     pub fn total(&self) -> usize {
-        self.all_items.len() - self.pairs.len() - self.stacks.hidden_count() - self.hidden_videos
+        self.all_items
+            .len()
+            .saturating_sub(self.pairs.len())
+            .saturating_sub(self.stacks.hidden_count())
+            .saturating_sub(self.hidden_videos)
+            .saturating_sub(self.hidden_rejected)
     }
 
     /// How many of `total` are videos.
@@ -136,7 +141,11 @@ impl AppCore {
 
     /// Whether the visible list has to be rebuilt when more ratings have been read.
     pub fn list_follows_metadata(&self) -> bool {
-        self.folder_index.wants_ratings() || (self.config.stack_pairs && self.overview.is_some())
+        self.folder_index.wants_ratings()
+            || (self.config.stack_pairs && self.overview.is_some())
+            || (self.config.hide_rejected_in(self.active_view())
+                && !self.rejected_hide.show_temp
+                && !self.folder_index.filter.rejected)
     }
 
     /// Turns pairs on or off and returns what to tell the user. The visible list has to be

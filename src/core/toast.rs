@@ -4,6 +4,7 @@ use crate::core::app::AppCore;
 use crate::core::paint::{Ink, Panel, TextStyle};
 use crate::core::popup::PopupOutcome;
 use crate::core::ui::{DipRect, SEARCH_BAR_HEIGHT_DIP, TOOLBAR_HEIGHT_DIP};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 const HEIGHT: f32 = 32.0;
@@ -12,29 +13,52 @@ const SHOWN_FOR: Duration = Duration::from_millis(2400);
 /// Long enough to notice the mistake and get there with the mouse.
 const UNDO_SHOWN_FOR: Duration = Duration::from_secs(8);
 
+#[derive(Debug, Clone, Default)]
+pub enum ToastUndo {
+    #[default]
+    None,
+    /// Tag edit or folder removal.
+    Default,
+    /// Moves files back.
+    Move,
+    /// Reverts the Rejected flag on auto-hidden photos.
+    HiddenRejected(Vec<PathBuf>),
+}
+
 #[derive(Debug, Clone)]
 pub struct ToastState {
     message: String,
     expires_at: Instant,
-    has_undo: bool,
-    /// The button moves files back.
-    is_move: bool,
+    undo: ToastUndo,
     undo_hovered: bool,
 }
 
 impl ToastState {
     pub fn show(message: impl Into<String>) -> Self {
         let expires_at = Instant::now() + SHOWN_FOR;
-        Self { message: message.into(), expires_at, has_undo: false, is_move: false, undo_hovered: false }
+        Self { message: message.into(), expires_at, undo: ToastUndo::None, undo_hovered: false }
     }
 
     pub fn with_undo(message: impl Into<String>) -> Self {
         let expires_at = Instant::now() + UNDO_SHOWN_FOR;
-        Self { expires_at, has_undo: true, ..Self::show(message) }
+        Self { expires_at, undo: ToastUndo::Default, ..Self::show(message) }
     }
 
     pub fn for_move(message: impl Into<String>) -> Self {
-        Self { is_move: true, ..Self::with_undo(message) }
+        Self { undo: ToastUndo::Move, ..Self::with_undo(message) }
+    }
+
+    pub fn for_hidden_rejected(message: impl Into<String>, paths: Vec<PathBuf>) -> Self {
+        let expires_at = Instant::now() + UNDO_SHOWN_FOR;
+        Self {
+            expires_at,
+            undo: ToastUndo::HiddenRejected(paths),
+            ..Self::show(message)
+        }
+    }
+
+    pub fn has_undo(&self) -> bool {
+        !matches!(self.undo, ToastUndo::None)
     }
 
     pub fn is_active(&self) -> bool {
@@ -53,13 +77,14 @@ impl AppCore {
     }
 
     pub fn has_undo_toast(&self) -> bool {
-        self.active_toast().is_some_and(|t| t.has_undo)
+        self.active_toast().is_some_and(ToastState::has_undo)
     }
 
     /// The message and its button.
     fn toast_rects(&self, client_w_dip: f32, client_h_dip: f32) -> Option<(DipRect, Option<DipRect>)> {
         let toast = self.active_toast()?;
-        let button_w = if toast.has_undo { BUTTON_W } else { 0.0 };
+        let has_undo = toast.has_undo();
+        let button_w = if has_undo { BUTTON_W } else { 0.0 };
         let text_w = toast.message.chars().count() as f32 * 7.2 + 32.0;
         let w = (text_w.max(160.0) + button_w).min((client_w_dip - 40.0).max(160.0));
         let bar_h = self.bottom_bar_h_dip();
@@ -68,7 +93,7 @@ impl AppCore {
         let top = (client_h_dip - margin - HEIGHT).max(TOOLBAR_HEIGHT_DIP + 10.0);
         let rect = DipRect::new((client_w_dip - w) * 0.5, top, w, HEIGHT);
         let button = DipRect::new(rect.right - BUTTON_W - 5.0, top + 5.0, BUTTON_W, HEIGHT - 10.0);
-        Some((rect, toast.has_undo.then_some(button)))
+        Some((rect, has_undo.then_some(button)))
     }
 
     /// Whether the mouse is on a message that can be clicked.
@@ -85,13 +110,18 @@ impl AppCore {
 
     /// Takes back what the message says, if it has a button for that.
     pub fn undo_from_toast(&mut self) -> Option<PopupOutcome> {
-        if self.active_toast().is_some_and(|t| t.is_move) {
-            return Some(self.undo_move_from_toast());
+        let undo = self.active_toast().map(|t| t.undo.clone())?;
+        match undo {
+            ToastUndo::None => None,
+            ToastUndo::Move => Some(self.undo_move_from_toast()),
+            ToastUndo::HiddenRejected(paths) => Some(PopupOutcome::UndoHiddenRejected(paths)),
+            ToastUndo::Default => {
+                if let Some(undone) = self.undo_folder_removal() {
+                    return Some(undone);
+                }
+                self.plan_tag_undo()
+            }
         }
-        if let Some(undone) = self.undo_folder_removal() {
-            return Some(undone);
-        }
-        if self.has_undo_toast() { self.plan_tag_undo() } else { None }
     }
 
     /// Call before a click goes anywhere else; `None` if it wasn't meant for the message.

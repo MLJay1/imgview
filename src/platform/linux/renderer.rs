@@ -1,7 +1,7 @@
 use crate::core::cache::CacheKey;
 use crate::core::canvas::{CanvasCamera, ImageView, ViewTransform, ViewportRect};
 use crate::core::compare::{PaneFrame, LABEL_H};
-use crate::core::config::AppConfig;
+use crate::core::config::{AppConfig, BackgroundView};
 use crate::core::decode::{downscale_bgra_box, DecodeMode, ImageMeta, MAX_GPU_TEXTURE_DIM};
 use crate::core::folder::{FolderIndex, GalleryFilter};
 use crate::core::histogram::HistogramData;
@@ -480,6 +480,7 @@ pub struct RenderFrameParams<'a> {
     pub camera: &'a CanvasCamera,
     pub transform: ViewTransform,
     pub img_has_alpha: bool,
+    pub view: BackgroundView,
     pub config: &'a AppConfig,
     pub show_toolbar: bool,
     pub show_gallery: bool,
@@ -744,7 +745,12 @@ fn measure_text_width_dip(
 }
 
 impl WgpuRenderer {
-    pub fn new(window: Arc<Window>, event_loop: &ActiveEventLoop) -> Result<Self, String> {
+    pub fn new(
+        window: Arc<Window>,
+        event_loop: &ActiveEventLoop,
+        config: &AppConfig,
+        initial_view: BackgroundView,
+    ) -> Result<Self, String> {
         // Primary: Vulkan. Deterministic fallback: OpenGL / GLES.
         let (instance, surface, adapter, device, queue) = [wgpu::Backends::VULKAN, wgpu::Backends::GL]
             .into_iter()
@@ -1056,7 +1062,7 @@ impl WgpuRenderer {
             atlas,
             text_renderers,
             themes: ThemeCache::default(),
-            theme: Theme::new(&AppConfig::default()),
+            theme: Theme::new(config, initial_view),
             current_key: None,
             current_texture: None,
             vram_cache: HashMap::new(),
@@ -1658,7 +1664,7 @@ impl WgpuRenderer {
 
     pub fn render(&mut self, p: &RenderFrameParams<'_>) -> RenderOutcome {
         self.frame_count += 1;
-        self.theme = self.themes.update(p.config).0;
+        self.theme = self.themes.update(p.config, p.view).0;
         self.sync_compared_images(p.compared.unwrap_or_default());
         let win_size = self.window.inner_size();
         if win_size.width == 0 || win_size.height == 0 {
@@ -1958,6 +1964,7 @@ impl WgpuRenderer {
                     p.gallery_state.hovered_index == Some(item.index),
                     11,
                     strip_clip,
+                    false,
                 );
             }
 
@@ -1976,7 +1983,7 @@ impl WgpuRenderer {
         }
         // Folder overview
         if let Some(view) = &p.overview {
-            let OverviewFrame { state, grid, bar, status, empty_text, .. } = view;
+            let OverviewFrame { state, grid, bar, status, empty_text, dim_all_rejected, .. } = view;
             let text_spec = |text: String, rect: DipRect, size: f32, color: [u8; 4], center_h: bool| TextSpec {
                 text,
                 rect,
@@ -2026,6 +2033,7 @@ impl WgpuRenderer {
                     hover.is_some(),
                     name_chars,
                     grid.area,
+                    *dim_all_rejected,
                 );
                 if selected || hover.is_some() {
                     let circle = check_rect(card.card_rect);
@@ -2795,6 +2803,7 @@ fn push_card<F>(
     is_hovered: bool,
     name_chars: usize,
     clip: DipRect,
+    dim_all_rejected: bool,
 ) where
     F: Fn(&mut Vec<RectInstance>, DipRect, DipRect, [f32; 4], [f32; 4], f32, f32),
 {
@@ -2856,7 +2865,9 @@ fn push_card<F>(
                 flags: [frame.is_srgb, 0.0, 0.0, 0.0],
             },
         ));
-        if config.gallery_rejected_dim && rating_meta.pick_label == PICK_REJECTED {
+        if (config.gallery_rejected_dim || dim_all_rejected)
+            && rating_meta.pick_label == PICK_REJECTED
+        {
             push_rect(out.overlay, dim_rect, clip, [0.08, 0.08, 0.10, 0.54], [0.0; 4], 2.0, 0.0);
         }
     }

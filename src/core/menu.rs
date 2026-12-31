@@ -59,6 +59,7 @@ pub enum MenuItem {
 
     Accept,
     Reject,
+    ShowRejected,
     ClearRating,
     Tags,
     AddToAlbum,
@@ -108,7 +109,7 @@ pub const MENU_GROUPS: [MenuGroup; 8] = {
         ),
         ("View", &[Fit, ActualSize, Fullscreen, InfoHud, Slideshow, RawDemosaic]),
         ("Rotate and flip", &[RotateLeft, RotateRight, FlipHorizontal, FlipVertical, SaveRotations]),
-        ("Rating and tags", &[Accept, Reject, ClearRating, Tags, AddToAlbum, RemoveFromAlbum, Undo]),
+        ("Rating and tags", &[Accept, Reject, ShowRejected, ClearRating, Tags, AddToAlbum, RemoveFromAlbum, Undo]),
         (
             "Browse",
             &[
@@ -168,6 +169,7 @@ impl MenuItem {
             Self::SaveRotations => "Save Rotations",
             Self::Accept => "Accept",
             Self::Reject => "Reject",
+            Self::ShowRejected => "Show Rejected",
             Self::ClearRating => "Clear Star Rating",
             Self::Tags => "Tags and Label…",
             Self::AddToAlbum => "Add to Album…",
@@ -228,6 +230,7 @@ impl MenuItem {
             Self::SaveRotations => Action::SaveRotations,
             Self::Accept => Action::ToggleAccept,
             Self::Reject => Action::ToggleReject,
+            Self::ShowRejected => Action::ToggleShowRejected,
             Self::ClearRating => Action::ClearRating,
             Self::Tags => Action::EditTags,
             Self::AddToAlbum => Action::AddToAlbum,
@@ -319,6 +322,7 @@ impl AppCore {
             RawDemosaic => (self.current_is_raw(), self.current_raw_demosaiced()),
             Accept => (has_path, meta.pick_label == PICK_ACCEPTED),
             Reject => (has_path, meta.pick_label == PICK_REJECTED),
+            ShowRejected => (self.can_toggle_show_rejected(), self.rejected_hide.show_temp),
             ClearRating => (has_path && meta.rating > 0, false),
             Undo => (self.can_undo_current_meta() || self.can_undo_file_op(), false),
             FolderOverview => (has_path && self.config.grid_views.has_overview(), false),
@@ -357,6 +361,7 @@ impl AppCore {
             FindIdentical | FindSimilar => (several_shown && !duplicates, false),
             Accept => (any, selection.pick == Some(PICK_ACCEPTED)),
             Reject => (any, selection.pick == Some(PICK_REJECTED)),
+            ShowRejected => (self.can_toggle_show_rejected(), self.rejected_hide.show_temp),
             ClearRating => (any && selection.any_rated, false),
             Undo => (undo || self.can_undo_file_op(), false),
             // Only from one grid to the other.
@@ -444,6 +449,7 @@ impl AppCore {
             entry(config, Browse, false, true),
             entry(config, Filter, false, true),
             entry(config, ShowAll, false, filtered),
+            entry(config, ShowRejected, self.rejected_hide.show_temp, self.can_toggle_show_rejected()),
             entry(config, Sort, false, true),
             entry(config, Pairs, config.stack_pairs, true),
             entry(config, Bursts, config.stack_bursts, true),

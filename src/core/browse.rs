@@ -147,6 +147,7 @@ enum Choice {
 enum BarHit {
     Remove(Choice),
     ClearAll,
+    ToggleRejected,
 }
 
 struct Layout {
@@ -194,6 +195,7 @@ struct ContextBar {
     chips: Vec<Chip>,
     /// "+2", if there is no room for all of them.
     more: Option<(DipRect, String)>,
+    rejected: Option<(DipRect, String)>,
     clear: Option<DipRect>,
 }
 
@@ -799,9 +801,15 @@ impl AppCore {
         let rect = DipRect::new(left, top, (client_w_dip - left).max(1.0), CONTEXT_BAR_H);
         let choices = self.choices();
         let any = !choices.is_empty();
-        let end = rect.right - PAD - if any { CLEAR_W + GAP } else { 0.0 };
+        let rejected_label = self.rejected_bar_label();
+        let rejected_w = rejected_label
+            .as_deref()
+            .map_or(0.0, |label| text_width(label, TextStyle::Small) + 20.0);
+        let right_controls =
+            if any { CLEAR_W + GAP } else { 0.0 } + if rejected_label.is_some() { rejected_w + GAP } else { 0.0 };
+        let end = rect.right - PAD - right_controls;
         // The folder may take half of the bar if there is anything else to show.
-        let room = (end - left - PAD) * if any { 0.5 } else { 1.0 };
+        let room = (end - left - PAD) * if any || rejected_label.is_some() { 0.5 } else { 1.0 };
         let room = room.max(20.0);
         let title =
             fit_path(&self.context_title(), TextStyle::Title, room - 4.0, self.config.long_names);
@@ -825,7 +833,11 @@ impl AppCore {
         let more =
             (hidden > 0).then(|| (DipRect::new(x, y, MORE_W - 4.0, CHIP_H), format!("+{hidden}")));
         let clear = any.then(|| DipRect::new(rect.right - PAD - CLEAR_W, y, CLEAR_W, CHIP_H));
-        Some(ContextBar { rect, title: (title_rect, title), chips, more, clear })
+        let rejected = rejected_label.map(|label| {
+            let right = clear.map_or(rect.right - PAD, |c| c.left - GAP);
+            (DipRect::new(right - rejected_w, y, rejected_w, CHIP_H), label)
+        });
+        Some(ContextBar { rect, title: (title_rect, title), chips, more, rejected, clear })
     }
 
     /// The whole path, if the bar shows only a part of it at this place.
@@ -839,6 +851,9 @@ impl AppCore {
         let bar = self.context_bar(client_w_dip)?;
         if bar.clear.is_some_and(|r| r.contains(x, y)) {
             return Some(BarHit::ClearAll);
+        }
+        if bar.rejected.as_ref().is_some_and(|(r, _)| r.contains(x, y)) {
+            return Some(BarHit::ToggleRejected);
         }
         let chip = bar.chips.into_iter().find(|chip| chip.rect.contains(x, y))?;
         Some(BarHit::Remove(chip.choice))
@@ -854,6 +869,10 @@ impl AppCore {
         match self.bar_hit(client_w_dip, x, y) {
             Some(BarHit::ClearAll) => {
                 self.clear_filters();
+            }
+            Some(BarHit::ToggleRejected) => {
+                self.toggle_show_rejected();
+                return SidebarOutcome::RebuildFilter;
             }
             Some(BarHit::Remove(Choice::Option(option))) => self.folder_index.filter.toggle(option),
             Some(BarHit::Remove(Choice::Duplicates)) => {
@@ -909,6 +928,14 @@ impl AppCore {
         }
         if let Some((r, text)) = bar.more {
             p.text(r, text, TextStyle::SmallCenter, Ink::Muted);
+        }
+        if let Some((r, label)) = bar.rejected {
+            let hovered = self.browse.bar_hovered == Some(BarHit::ToggleRejected);
+            let showing = self.rejected_hide.show_temp;
+            let fill = if hovered { Ink::Hover } else if showing { Ink::Accent } else { Ink::Pill };
+            let border = if showing { Ink::AccentBorder } else { Ink::Border };
+            p.boxed(r, 5.0, Some(fill), Some((border, 1.0)));
+            p.text(r, label, TextStyle::SmallCenter, if hovered || showing { Ink::Text } else { Ink::Muted });
         }
         if let Some(r) = bar.clear {
             let hovered = self.browse.bar_hovered == Some(BarHit::ClearAll);

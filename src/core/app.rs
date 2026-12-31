@@ -10,7 +10,7 @@ use crate::core::catalog::Selection;
 use crate::core::cache::{CacheKey, DecodedRamCache, DEFAULT_RAM_CACHE_BYTES};
 use crate::core::canvas::{CanvasCamera, ViewTransform, ViewportRect};
 use crate::core::compare::{CompareState, LABEL_H};
-use crate::core::config::{Action, AppConfig, EscapeKey, ExcludeClick, KeyChord, ShowVideos, StartView};
+use crate::core::config::{Action, AppConfig, BackgroundView, EscapeKey, ExcludeClick, KeyChord, ShowVideos, StartView};
 use crate::core::drag::PhotoDrag;
 use crate::core::decode::{
     has_fast_scrub_preview, is_cr3_extension, is_raw_extension, DecodedAnimation, DecodeMode, ImageMeta,
@@ -35,6 +35,7 @@ use crate::core::overview::{
 };
 use crate::core::paint::{filter_menu_panel, sort_menu_panel, Panel};
 use crate::core::popup::TaskSender;
+use crate::core::rejected_hide::RejectedHideState;
 use crate::core::rename::RenameState;
 use crate::core::settings::SettingsState;
 use crate::core::tag_picker::TagPickerState;
@@ -94,7 +95,7 @@ impl OverviewCore {
     }
 
     /// The newest edit of `path` has been taken back on its own, on the light table.
-    fn forget_edit(&mut self, path: &Path) {
+    pub(crate) fn forget_edit(&mut self, path: &Path) {
         if let Some(changed) = self.undo.iter_mut().rev().find(|c| c.iter().any(|p| p == path)) {
             changed.retain(|p| p != path);
         }
@@ -311,6 +312,7 @@ pub struct AppCore {
     pub folder_scan_in_flight: bool,
     pub folder_scan_pending: bool,
     pub toast: Option<ToastState>,
+    pub rejected_hide: RejectedHideState,
     /// The library before a folder was removed, and the folder that was chosen in it.
     pub(crate) folder_undo: Option<(LibraryFolders, Selection)>,
     pub pending_tooltip: Option<TooltipState>,
@@ -410,6 +412,7 @@ impl AppCore {
             folder_scan_in_flight: false,
             folder_scan_pending: false,
             toast: None,
+            rejected_hide: RejectedHideState::default(),
             folder_undo: None,
             pending_tooltip: None,
             active_tooltip: None,
@@ -457,6 +460,18 @@ impl AppCore {
         self.fullscreen = !self.fullscreen;
         self.fullscreen_gallery_override = false;
         self.fullscreen_toolbar_override = false;
+    }
+
+    pub fn active_view(&self) -> BackgroundView {
+        if self.compare.is_some() {
+            BackgroundView::Viewing
+        } else if self.library.is_some() {
+            BackgroundView::Library
+        } else if self.overview.is_some() {
+            BackgroundView::Overview
+        } else {
+            BackgroundView::Viewing
+        }
     }
 
     pub fn is_gallery_shown(&self) -> bool {
@@ -723,12 +738,14 @@ impl AppCore {
     /// Brings the visible list up to date after a setting has changed, or before a grid opens:
     /// ratings changed in the meantime don't move an image while it is viewed.
     pub fn resort_shown(&mut self) {
+        self.sync_rejected_hide_to_index();
         let active = self.current_path.clone();
         self.folder_index.rebuild_filtered_items(&self.rating_cache, active.as_deref());
     }
 
     /// Call before a grid is laid out.
     pub fn grid_opening(&mut self) {
+        self.rejected_hide.reset_for_view_change();
         self.folder_index.show_videos = true;
         self.resort_shown();
     }
@@ -753,10 +770,9 @@ impl AppCore {
 
     /// Call as soon as a grid is closed.
     pub fn grid_closed(&mut self) {
+        self.rejected_hide.reset_for_view_change();
         self.folder_index.show_videos = false;
-        if self.folder_index.all_items.videos() > 0 {
-            self.resort_shown();
-        }
+        self.resort_shown();
     }
 
     pub fn close_search(&mut self) {
@@ -802,6 +818,7 @@ impl AppCore {
             panels.extend(self.settings_view(client_w_dip, client_h_dip).panels);
         }
         panels.extend(self.toast_panel(client_w_dip, client_h_dip));
+        panels.extend(self.empty_show_rejected_panel(client_w_dip, client_h_dip));
         panels.extend(self.drag_panel(client_w_dip, client_h_dip));
         panels
     }
@@ -821,6 +838,7 @@ impl AppCore {
     /// Updates what the mouse points at in the open popups; `true` to redraw.
     pub fn hover_popups(&mut self, client_w_dip: f32, client_h_dip: f32, x: f32, y: f32) -> bool {
         let mut changed = self.toast_hover(client_w_dip, client_h_dip, x, y);
+        changed |= self.empty_show_rejected_hover(client_w_dip, client_h_dip, x, y);
         if self.sort_menu.open {
             let hit = hit_test_sort_menu(&self.sort_menu_layout(client_w_dip, client_h_dip), x, y);
             changed |= std::mem::replace(&mut self.sort_menu.hovered_hit, hit) != hit;
@@ -984,6 +1002,7 @@ impl AppCore {
             ),
             empty_text: self.overview_empty_text(),
             show_names: self.config.grid_filenames(self.library.is_some()),
+            dim_all_rejected: self.should_dim_all_rejected_in_grid(),
         })
     }
 
@@ -1155,6 +1174,7 @@ impl AppCore {
         self.recent_histograms.clear();
         self.ram_cache.clear_folder_history();
         self.clear_filters();
+        self.rejected_hide.reset_for_view_change();
         self.close_menus();
         self.close_popups();
         self.last_rename = None;
@@ -1206,7 +1226,7 @@ impl AppCore {
 
     /// Records `prev` -> `next` for `path` and gives a hidden RAW/JPEG partner the same metadata.
     /// Returns the files that change.
-    fn commit_edit(
+    pub(crate) fn commit_edit(
         &mut self,
         meta_worker: &MetadataWorker,
         path: &Path,
@@ -1261,7 +1281,7 @@ impl AppCore {
     }
 
     /// Takes back the last edit of `path`. Returns its metadata before and after that.
-    fn undo_edit(
+    pub(crate) fn undo_edit(
         &mut self,
         meta_worker: &MetadataWorker,
         path: &Path,
@@ -1314,6 +1334,7 @@ impl AppCore {
             return SingleRatingOutcome::NoChange;
         }
         let changed = self.commit_edit(meta_worker, &path, &prev, &next);
+        self.note_rejected_rating_edit(&changed, Instant::now());
         if let Some(ov) = self.overview.as_mut() {
             ov.remember_edit(changed);
         }
@@ -1321,7 +1342,9 @@ impl AppCore {
         self.refresh_tag_lists();
         SingleRatingOutcome::Applied {
             toast: EditToast::new("", &prev, &next),
-            rebuild_filter: self.folder_index.needs_metadata(),
+            rebuild_filter: self.folder_index.needs_metadata()
+                || self.is_hiding_rejected()
+                || self.rejected_bar_label().is_some(),
             auto_advance: self.config.auto_advance_on_rate
                 && self.compare.is_none()
                 && matches!(edit, RatingEdit::Stars(_) | RatingEdit::Flag(_)),
@@ -1340,8 +1363,12 @@ impl AppCore {
             return UndoSingleOutcome::NoChange;
         }
         let mut undone = None;
+        let mut undone_files = Vec::new();
         for file in self.edited_together(&path) {
             let result = self.undo_edit(meta_worker, &file);
+            if result.is_some() {
+                undone_files.push(file.clone());
+            }
             undone = undone.or(result);
             if let Some(ov) = self.overview.as_mut() {
                 ov.forget_edit(&file);
@@ -1350,10 +1377,13 @@ impl AppCore {
         let Some((before, after)) = undone else {
             return UndoSingleOutcome::NoChange;
         };
+        self.note_rejected_rating_edit(&undone_files, Instant::now());
         self.refresh_tag_lists();
         UndoSingleOutcome::Undone {
             toast: EditToast::new("Undone: ", &before, &after),
-            rebuild_filter: self.folder_index.needs_metadata(),
+            rebuild_filter: self.folder_index.needs_metadata()
+                || self.is_hiding_rejected()
+                || self.rejected_bar_label().is_some(),
         }
     }
 
@@ -1452,10 +1482,11 @@ impl AppCore {
         }
         self.remember_tags(&edit);
         self.refresh_tag_lists();
-        if !changed.is_empty()
-            && let Some(ov) = self.overview.as_mut()
-        {
-            ov.remember_edit(changed);
+        if !changed.is_empty() {
+            self.note_rejected_rating_edit(&changed, Instant::now());
+            if let Some(ov) = self.overview.as_mut() {
+                ov.remember_edit(changed);
+            }
         }
         let mut message = edit.describe(paths.len());
         if paths.len() < selected {
@@ -1466,7 +1497,9 @@ impl AppCore {
         }
         OverviewRatingOutcome::Applied {
             message,
-            rebuild_filter: self.folder_index.wants_ratings(),
+            rebuild_filter: self.folder_index.wants_ratings()
+                || self.is_hiding_rejected()
+                || self.rejected_bar_label().is_some(),
         }
     }
 
@@ -1482,16 +1515,25 @@ impl AppCore {
             return OverviewUndoOutcome::NoChange;
         };
         let mut count = 0;
+        let mut undone_files = Vec::new();
         for path in &paths {
             let is_hidden = self.folder_index.pairs.values().any(|hidden| hidden == path);
-            if self.undo_edit(meta_worker, path).is_some() && !is_hidden {
-                count += 1;
+            if self.undo_edit(meta_worker, path).is_some() {
+                undone_files.push(path.clone());
+                if !is_hidden {
+                    count += 1;
+                }
             }
+        }
+        if !undone_files.is_empty() {
+            self.note_rejected_rating_edit(&undone_files, Instant::now());
         }
         self.refresh_tag_lists();
         OverviewUndoOutcome::Undone {
             message: format!("Undone for {count} image{}", if count == 1 { "" } else { "s" }),
-            rebuild_filter: self.folder_index.wants_ratings(),
+            rebuild_filter: self.folder_index.wants_ratings()
+                || self.is_hiding_rejected()
+                || self.rejected_bar_label().is_some(),
         }
     }
 
@@ -1520,7 +1562,7 @@ impl AppCore {
                     if !std::mem::replace(&mut ov.rebuild_due, true) {
                         fx.schedule_overview_rebuild = true;
                     }
-                } else if self.folder_index.wants_ratings() && inserted {
+                } else if self.list_follows_metadata() && inserted {
                     fx.schedule_strip_rebuild = true;
                 }
                 if inserted
@@ -1542,7 +1584,7 @@ impl AppCore {
                         if !std::mem::replace(&mut ov.rebuild_due, true) {
                             fx.schedule_overview_rebuild = true;
                         }
-                    } else if self.folder_index.wants_ratings() {
+                    } else if self.list_follows_metadata() {
                         fx.schedule_strip_rebuild = true;
                     }
                 }
@@ -1690,6 +1732,7 @@ impl AppCore {
     /// if the currently viewed image was among them.
     pub fn apply_file_op_removals(&mut self, removed: &HashSet<PathBuf>) -> (bool, Option<PathBuf>) {
         self.last_rename = None;
+        self.rejected_hide.remove_paths(removed);
         for path in removed {
             self.ram_cache.remove_path(path);
             self.rating_cache.remove(path);

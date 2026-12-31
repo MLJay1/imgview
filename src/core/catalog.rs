@@ -668,6 +668,8 @@ pub struct LibraryView {
     pub total: usize,
     /// Images of the album that aren't where they were.
     pub missing: Vec<PathBuf>,
+    /// Rejected photos across the whole library (for whole-folder confirmation counts).
+    pub rejected_paths: Vec<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -1601,6 +1603,9 @@ fn build_view<'a>(
         let left_out = selection.left_out(dir).is_some();
         let mut in_others = 0;
         for photo in photos {
+            if photo.meta.as_ref().is_some_and(|m| m.pick_label == crate::core::metadata::PICK_REJECTED) {
+                view.rejected_paths.push(dir.join(&photo.name));
+            }
             let shot = &photo.shot;
             // What isn't known might be what is excluded.
             let is_unread = photo.meta.is_none();

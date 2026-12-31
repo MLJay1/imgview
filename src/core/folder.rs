@@ -532,6 +532,16 @@ pub struct FolderIndex {
     pub show_videos: bool,
     /// Videos in `all_items` that are left out because of that.
     pub hidden_videos: usize,
+    /// Auto-hide rejected photos (synced from `AppCore` before rebuilding).
+    pub hide_rejected: bool,
+    /// Paths kept visible during the 3-second grace period.
+    pub keep_rejected: HashSet<PathBuf>,
+    /// Rejected items currently hidden by auto-hide.
+    pub hidden_rejected: usize,
+    /// Exact set of hidden rejected paths so `remove_paths` keeps `hidden_rejected` accurate.
+    hidden_rejected_set: HashSet<PathBuf>,
+    /// Rejected items currently visible (e.g. during temporary Show Rejected or grace period).
+    pub visible_rejected: usize,
     /// Only show these, in groups.
     pub duplicates: Option<DuplicateView>,
     pub current_index: Option<usize>,
@@ -646,6 +656,39 @@ impl FolderIndex {
             }
             self.hidden_videos = all.videos();
         }
+        self.hidden_rejected = 0;
+        self.hidden_rejected_set.clear();
+        self.visible_rejected = 0;
+        if self.hide_rejected {
+            let active_key = active_path.map(crate::core::albums::path_key);
+            let keep_keys: HashSet<String> = self
+                .keep_rejected
+                .iter()
+                .map(|p| crate::core::albums::path_key(p))
+                .collect();
+            for (i, p) in all.iter().enumerate() {
+                if hidden[i] {
+                    continue;
+                }
+                // Not known is not rejected: unread files stay visible.
+                if ratings.get(p).is_some_and(|m| m.pick_label == PICK_REJECTED) {
+                    let key = crate::core::albums::path_key(p);
+                    let partner_kept = partners
+                        .get(i)
+                        .copied()
+                        .flatten()
+                        .is_some_and(|partner| keep_keys.contains(&crate::core::albums::path_key(partner)));
+                    let kept = active_key.as_deref() == Some(key.as_str())
+                        || keep_keys.contains(&key)
+                        || partner_kept;
+                    if !kept {
+                        hidden[i] = true;
+                        self.hidden_rejected_set.insert(p.clone());
+                    }
+                }
+            }
+            self.hidden_rejected = self.hidden_rejected_set.len();
+        }
         let visible = all.iter().enumerate().filter(|(i, _)| !hidden[*i]);
         if !has_filter && words.is_empty() {
             self.items = visible.map(|(_, p)| p.clone()).collect();
@@ -694,6 +737,11 @@ impl FolderIndex {
         }
         self.show_duplicates_only();
         self.stack_bursts(ratings, active_path);
+        self.visible_rejected = self
+            .items
+            .iter()
+            .filter(|p| ratings.get(*p).is_some_and(|m| m.pick_label == PICK_REJECTED))
+            .count();
         self.update_sections();
         let previous = self.current_index.unwrap_or(self.resume_index);
         self.current_index = active_path.and_then(|p| self.find_index(p));
@@ -772,6 +820,10 @@ impl FolderIndex {
         if self.hidden_videos > 0 {
             self.hidden_videos = self.all_items.videos();
         }
+        if !self.hidden_rejected_set.is_empty() {
+            self.hidden_rejected_set.retain(|p| !is_removed(p));
+            self.hidden_rejected = self.hidden_rejected_set.len();
+        }
         self.pairs.retain(|shown, hidden| !is_removed(shown) && !is_removed(hidden));
         self.update_sections();
         self.resume_index = kept_before;
@@ -791,6 +843,9 @@ impl FolderIndex {
         self.sections = Arc::default();
         self.duplicates = None;
         self.hidden_videos = 0;
+        self.hidden_rejected = 0;
+        self.hidden_rejected_set.clear();
+        self.visible_rejected = 0;
         self.current_index = None;
         self.resume_index = 0;
     }
