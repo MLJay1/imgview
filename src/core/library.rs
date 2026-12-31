@@ -1901,6 +1901,7 @@ mod tests {
         w.settle();
         let core = &mut w.core;
         let leads = |core: &AppCore| (core.escape_closes_grid(), core.escape_opens_grid());
+        assert_eq!(core.active_view(), crate::core::config::BackgroundView::Library);
         assert!(core.grid_is_home, "there was no image to begin with");
         assert_eq!(leads(core), (false, false));
         core.config.escape_key = EscapeKey::ToImage;
@@ -1908,6 +1909,11 @@ mod tests {
         core.config.escape_key = EscapeKey::StepBack;
 
         let grid = core.overview.take();
+        assert_eq!(
+            core.active_view(),
+            crate::core::config::BackgroundView::Viewing,
+            "viewing an image opened from the library must use Viewing, not Library"
+        );
         assert_eq!(leads(core), (false, true));
         core.config.escape_key = EscapeKey::Off;
         assert_eq!(leads(core), (false, false));
@@ -1924,6 +1930,7 @@ mod tests {
         core.config.grid_views = GridViews::Both;
         assert!(!core.escape_opens_grid());
         core.overview = grid;
+        assert_eq!(core.active_view(), crate::core::config::BackgroundView::Overview);
         assert_eq!(leads(core), (true, false));
         core.fullscreen = true;
         assert_eq!(leads(core), (false, false), "leaves fullscreen first");

@@ -4,7 +4,6 @@
 
 use crate::core::albums::path_key;
 use crate::core::app::AppCore;
-use crate::core::config::BackgroundView;
 use crate::core::metadata::{ImageRatingMeta, MetadataWorker, PICK_NONE, PICK_REJECTED};
 use crate::core::paint::{Ink, Panel, TextStyle};
 use crate::core::toast::ToastState;
@@ -196,17 +195,6 @@ pub fn all_rejected_text(count: usize) -> String {
 }
 
 impl AppCore {
-    /// The underlying content view (`Viewing`, `Overview`, or `Library`), ignoring Compare overlay.
-    pub fn content_view(&self) -> BackgroundView {
-        if self.library.is_some() {
-            BackgroundView::Library
-        } else if self.overview.is_some() {
-            BackgroundView::Overview
-        } else {
-            BackgroundView::Viewing
-        }
-    }
-
     /// Whether auto-hide of rejected photos is actively hiding items right now.
     pub fn is_hiding_rejected(&self) -> bool {
         self.compare.is_none()

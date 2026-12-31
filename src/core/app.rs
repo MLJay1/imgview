@@ -462,15 +462,24 @@ impl AppCore {
         self.fullscreen_toolbar_override = false;
     }
 
-    pub fn active_view(&self) -> BackgroundView {
-        if self.compare.is_some() {
+    /// The underlying content view (`Viewing`, `Overview`, or `Library`), ignoring Compare overlay.
+    /// `self.library` stays `Some` while viewing an image opened from the library so `Esc` can
+    /// return to it; the Library grid is only on screen when `self.overview` is also `Some`.
+    pub fn content_view(&self) -> BackgroundView {
+        if self.overview.is_none() {
             BackgroundView::Viewing
         } else if self.library.is_some() {
             BackgroundView::Library
-        } else if self.overview.is_some() {
-            BackgroundView::Overview
         } else {
+            BackgroundView::Overview
+        }
+    }
+
+    pub fn active_view(&self) -> BackgroundView {
+        if self.compare.is_some() {
             BackgroundView::Viewing
+        } else {
+            self.content_view()
         }
     }
 
