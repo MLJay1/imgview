@@ -11,6 +11,7 @@ use crate::core::catalog::{
 };
 use crate::core::config::{Action, AppConfig, RemoveButton};
 use crate::core::dates::date_text;
+use crate::core::drag::DropTarget;
 use crate::core::fit::{fit, fit_path, text_width};
 use crate::core::folder_ops::FolderTask;
 use crate::core::library_folders::{Added, FolderMoves, LibraryFolders};
@@ -257,6 +258,10 @@ impl LibraryCore {
 
     pub(crate) fn known_photos(&self) -> Receiver<Vec<KnownPhoto>> {
         self.worker.known_photos()
+    }
+
+    pub(crate) fn forget_hover(&mut self) {
+        self.hovered = None;
     }
 
     /// Images of the album that weren't found, once all folders have been looked at.
@@ -1028,6 +1033,54 @@ impl AppCore {
         })
     }
 
+    /// The row of the sidebar at this place, if images can be dropped on it.
+    pub(crate) fn drop_target_at(&self, w: f32, h: f32, (x, y): (f32, f32)) -> Option<(usize, DropTarget)> {
+        if !self.is_over_sidebar(w, h, x, y) {
+            return None;
+        }
+        let library = self.library.as_ref()?;
+        let target = match self.sidebar_hit(h, x, y)? {
+            SidebarHit::Node(Facet::Folder(f)) | SidebarHit::Expander(Facet::Folder(f)) | SidebarHit::Remove(f) => {
+                let is_or_is_in = |n: &FacetNode| matches!(&n.facet, Facet::Folder(o) if f.starts_with(o));
+                let offline = library.nodes.iter().any(|n| n.offline && is_or_is_in(n));
+                if offline { DropTarget::Offline(f) } else { DropTarget::Folder(f) }
+            }
+            SidebarHit::Saved(Entry::Album(name)) => DropTarget::Album(name),
+            _ => return None,
+        };
+        let list = self.sidebar_layout(h).list;
+        Some((((y - list.top + library.scroll) / ROW_H).floor() as usize, target))
+    }
+
+    /// Scrolls while something is dragged to the upper or lower end of the list; `true` to redraw.
+    pub(crate) fn scroll_sidebar_at_edge(&mut self, w: f32, h: f32, (x, y): (f32, f32)) -> bool {
+        const EDGE: f32 = 20.0;
+        let list = self.sidebar_layout(h).list;
+        let lines = match y {
+            _ if x >= self.library_sidebar_w(w) => return false,
+            y if y < list.top + EDGE => -0.5,
+            y if y > list.bottom - EDGE => 0.5,
+            _ => return false,
+        };
+        let scroll = |core: &Self| core.library.as_ref().map(|l| l.scroll);
+        let before = scroll(self);
+        self.sidebar_scroll(h, lines);
+        scroll(self) != before
+    }
+
+    pub(crate) fn is_closed_folder(&self, folder: &Path) -> bool {
+        let facet = Facet::Folder(folder.to_path_buf());
+        self.library.as_ref().is_some_and(|l| {
+            !l.expanded.contains(&facet) && l.nodes.iter().any(|n| n.has_children && n.facet == facet)
+        })
+    }
+
+    pub(crate) fn open_folder_in_sidebar(&mut self, folder: PathBuf) {
+        if let Some(library) = &mut self.library {
+            library.expanded.insert(Facet::Folder(folder));
+        }
+    }
+
     pub fn is_over_sidebar(&self, client_w_dip: f32, client_h_dip: f32, x: f32, y: f32) -> bool {
         x < self.library_sidebar_w(client_w_dip) && self.sidebar_layout(client_h_dip).card.contains(x, y)
     }
@@ -1163,10 +1216,15 @@ impl AppCore {
         p.boxed(layout.card, 0.0, Some(Ink::Card), None);
         let rows = library.rows(!self.config.library_folders.is_empty(), &self.albums);
         let search = self.current_search();
+        let drop_on = self.drop_target(client_w_dip, client_h_dip).map(|(row, _)| row);
         for (index, row) in rows.iter().enumerate() {
             let r = layout.row(index, library.scroll);
             if r.bottom < layout.list.top || r.top > layout.list.bottom {
                 continue;
+            }
+            if drop_on == Some(index) {
+                let target = DipRect::new(r.left, r.top + 1.0, r.width(), ROW_H - 2.0);
+                p.boxed(target, 5.0, Some(Ink::Hover), Some((Ink::AccentBorder, 1.5)));
             }
             match row {
                 Row::All => {
@@ -2278,6 +2336,94 @@ mod tests {
         w.core.clear_filters();
         w.settle();
         assert_eq!(w.shown().len(), 5);
+    }
+
+    #[test]
+    fn images_are_dragged_onto_folders_and_albums() {
+        use crate::core::drag::DragStep;
+        let mut w = Window::new("drag");
+        for file in ["one/a.xmp", "one/a.arw", "one/a.arw.xmp", "one/trip/inner/x.txt", "one/trip/a.jpg"] {
+            let path = w.dir.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, file).unwrap();
+        }
+        w.core.albums.create("Best").unwrap();
+        w.core.sync_library_folders();
+        w.settle();
+        w.click("one");
+        w.settle();
+        assert_eq!(w.shown(), ["one/a.arw", "one/a.jpg", "one/b.jpg", "one/trip/a.jpg"]);
+        let on = |w: &Window, label: &str| {
+            let texts = w.sidebar_texts();
+            let rect = texts.iter().find(|(t, _)| t == label).unwrap_or_else(|| panic!("{texts:?}")).1;
+            (rect.left + 2.0, rect.top + 12.0)
+        };
+        let selected = |w: &Window| w.core.overview.as_ref().unwrap().ui.selected_count();
+        let grab = |w: &mut Window, to: (f32, f32)| {
+            let from = (600.0, 300.0);
+            w.core.press_image(0, false, false, false, from);
+            assert_eq!(w.core.drag_moved(W, (603.0, 300.0)), DragStep::Nothing, "still a click");
+            assert_eq!(w.core.drag_moved(W, to), DragStep::Begin);
+            let paths = w.core.file_op_targets().unwrap();
+            w.core.start_drag(paths);
+            w.core.drag_moved(W, to);
+        };
+        let label = |w: &mut Window, copy: bool| -> Vec<String> {
+            let start = Instant::now();
+            while !w.core.drag_tick(W, H, copy) && start.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let shapes = w.core.drag_panel(W, H).unwrap().shapes.into_iter();
+            shapes.filter_map(|s| if let Shape::Text { text, .. } = s { Some(text) } else { None }).collect()
+        };
+
+        // A click on one of several selected images selects only that one, but not before the button
+        // is released: they may be dragged.
+        w.core.press_image(0, false, false, false, (600.0, 300.0));
+        w.core.press_image(1, false, true, false, (600.0, 300.0));
+        assert_eq!(selected(&w), 2);
+        w.core.press_image(0, false, false, false, (600.0, 300.0));
+        assert_eq!(selected(&w), 2);
+        assert_eq!(w.core.drop_images(W, H, false), PopupOutcome::Redraw);
+        assert_eq!(selected(&w), 1);
+        w.core.press_image(1, false, true, false, (600.0, 300.0));
+
+        // Nothing happens beside a target.
+        let trip = on(&w, "trip");
+        grab(&mut w, (700.0, 400.0));
+        assert_eq!(label(&mut w, false)[1], "Drop on a folder (Ctrl: copy) or album");
+        assert_eq!(w.core.drop_images(W, H, false), PopupOutcome::Redraw);
+        assert_eq!(selected(&w), 2);
+
+        let to = on(&w, "Best");
+        grab(&mut w, to);
+        assert!(matches!(w.core.drop_images(W, H, false), PopupOutcome::Toast(t) if t == "Added 2 images to Best"));
+        assert_eq!(w.core.albums.album("Best").unwrap().images.len(), 2);
+
+        // Resting on a closed folder opens it.
+        grab(&mut w, trip);
+        assert!(w.core.is_closed_folder(&w.dir.join("one").join("trip")));
+        let text = label(&mut w, false);
+        assert!(text[0].starts_with("2 images + 2 XMP"), "{text:?}");
+        assert_eq!(text[1], "Move to trip");
+        assert_eq!(label(&mut w, true)[1], "Copy to trip");
+        assert_eq!(label(&mut w, false)[1], "Move to trip");
+        label(&mut w, false);
+        assert!(!w.core.is_closed_folder(&w.dir.join("one").join("trip")));
+
+        // The files of a picture stay together, and the one that is there is not replaced.
+        let PopupOutcome::FileOp(op) = w.core.drop_images(W, H, false) else { panic!() };
+        assert!(!w.core.is_dragging_images());
+        let FileOpStart::Run(op) = w.core.begin_file_op(op, false, false) else { panic!() };
+        let FileOpKind::Move(dest) = &op.kind else { panic!() };
+        let files: Vec<PathBuf> = op.paths.iter().cloned().chain(op.sidecars()).collect();
+        let mut moved = Vec::new();
+        assert!(crate::core::overview::transfer_files(&files, dest, false, &mut moved).is_empty());
+        for file in ["a (1).jpg", "a (1).arw", "a (1).xmp", "a (1).arw.xmp"] {
+            assert!(dest.join(file).exists(), "{file}");
+        }
+        assert_eq!(std::fs::read(dest.join("a.jpg")).unwrap(), b"one/trip/a.jpg");
+        assert_eq!(std::fs::read_dir(w.dir.join("one")).unwrap().count(), 2, "b.jpg and trip");
     }
 
     #[test]

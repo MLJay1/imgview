@@ -17,6 +17,7 @@ use crate::core::decode::{
     is_raw_extension, DecodedAnimation, DecodeMode, DecodedImage, ImageMeta,
 };
 use crate::core::dates::Days;
+use crate::core::drag::{self, DragStep};
 use crate::core::folder::{
     first_image_in_folder as first_image_in_folder_core, sort_scanned, with_on_disk_name,
 };
@@ -141,6 +142,7 @@ const LIVE_RESIZE_GAP_MS: u64 = 100;
 /// Checks whether everything is saved, so a window the user has closed can go away.
 const TIMER_CLOSE_WHEN_IDLE: usize = 9;
 const TIMER_HOVER_LOAD: usize = 10;
+const TIMER_DRAG: usize = 11;
 /// Windows waits about five seconds for an answer at shutdown.
 const SHUTDOWN_SAVE_TIME: Duration = Duration::from_millis(3500);
 
@@ -2806,7 +2808,9 @@ impl WindowState {
                 return self.open_overview_selection();
             }
             Some(OverviewHit::Card { index, on_check }) => {
-                ov.ui.click(items, index, ctrl || on_check, shift);
+                c.press_image(index, on_check, ctrl, shift, (x_dip, y_dip));
+                self.invalidate();
+                return if self.core.drag.is_some() { DeferredOp::CaptureMouse } else { DeferredOp::None };
             }
             Some(OverviewHit::Stack(_)) if double => {}
             Some(OverviewHit::Stack(index)) => return self.toggle_stack(Some(index)),
@@ -2819,6 +2823,29 @@ impl WindowState {
             Some(OverviewHit::Button(button)) => return self.press_overview_button(button),
             None if y_dip < grid.area.bottom && !ctrl && !shift => ov.ui.clear_selection(),
             None => {}
+        }
+        self.invalidate();
+        DeferredOp::None
+    }
+
+    /// The mouse was moved with the button down on an image.
+    fn drag_images(&mut self, x_dip: f32, y_dip: f32) -> DeferredOp {
+        let (client_w_dip, _) = self.renderer.client_size_dip();
+        match self.core.drag_moved(client_w_dip, (x_dip, y_dip)) {
+            DragStep::Nothing => return DeferredOp::None,
+            DragStep::Redraw => {}
+            DragStep::Begin => match self.overview_targets() {
+                Some(paths) => {
+                    self.core.start_drag(paths);
+                    unsafe {
+                        SetTimer(Some(self.hwnd), TIMER_DRAG, drag::TICK.as_millis() as u32, None);
+                    }
+                }
+                None => {
+                    self.core.cancel_drag();
+                    return DeferredOp::ReleaseMouse;
+                }
+            },
         }
         self.invalidate();
         DeferredOp::None
@@ -3939,6 +3966,19 @@ unsafe extern "system" fn wnd_proc(
             };
             (Some(LRESULT(0)), op)
         }
+        WM_TIMER if wparam.0 == TIMER_DRAG => {
+            let (w_dip, h_dip) = state.renderer.client_size_dip();
+            let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 };
+            if state.core.drag_tick(w_dip, h_dip, ctrl) {
+                state.invalidate();
+            }
+            if !state.core.is_dragging_images() {
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), TIMER_DRAG);
+                }
+            }
+            (Some(LRESULT(0)), DeferredOp::None)
+        }
         WM_TIMER => {
             if wparam.0 == TIMER_SETTLE_HQ {
                 unsafe {
@@ -4390,6 +4430,12 @@ unsafe extern "system" fn wnd_proc(
                 if state.core.settings_mouse_move(client_w_dip, client_h_dip, x_dip, y_dip) {
                     state.invalidate();
                 }
+            } else if state.core.drag.is_some() {
+                let (x_dip, y_dip) = state.px_to_dip(pt.0, pt.1);
+                let op = state.drag_images(x_dip, y_dip);
+                drop(state);
+                execute_deferred(hwnd, &cell, op);
+                return LRESULT(0);
             } else if state.overview.as_ref().is_some_and(|ov| ov.ui.scrollbar_grab.is_some()) {
                 let (_, y_dip) = state.px_to_dip(pt.0, pt.1);
                 let grid = state.overview_grid();
@@ -4604,6 +4650,15 @@ unsafe extern "system" fn wnd_proc(
             }
             (Some(LRESULT(0)), DeferredOp::None)
         }
+        WM_LBUTTONUP if state.core.drag.is_some() => {
+            let (w_dip, h_dip) = state.renderer.client_size_dip();
+            let outcome = state.core.drop_images(w_dip, h_dip, (wparam.0 & 0x0008) != 0);
+            let op = state.apply_popup_outcome(outcome);
+            drop(state);
+            execute_deferred(hwnd, &cell, DeferredOp::ReleaseMouse);
+            execute_deferred(hwnd, &cell, op);
+            return LRESULT(0);
+        }
         WM_LBUTTONUP => {
             if let Some(ov) = state.overview.as_mut()
                 && ov.ui.scrollbar_grab.take().is_some()
@@ -4667,7 +4722,11 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_RBUTTONUP => {
             state.clear_tooltip();
-            if state.settings.open || state.dragging || state.gallery_drag.is_some() {
+            if state.settings.open
+                || state.dragging
+                || state.gallery_drag.is_some()
+                || state.core.drag.is_some()
+            {
                 (Some(LRESULT(0)), DeferredOp::None)
             } else {
                 let pt = signed_point(lparam);
@@ -4698,6 +4757,9 @@ unsafe extern "system" fn wnd_proc(
             }
         }
         WM_CAPTURECHANGED => {
+            if state.core.cancel_drag() {
+                state.invalidate();
+            }
             if let Some(ov) = state.overview.as_mut()
                 && ov.ui.scrollbar_grab.take().is_some()
             {
@@ -4910,7 +4972,12 @@ unsafe extern "system" fn wnd_proc(
             // Bit 30: the key was already down, so its characters are still not wanted.
             state.ignore_char &= (lparam.0 >> 30) & 1 != 0;
             let vk = wparam.0 as u16;
-            if let Some(target_action) = state.settings.capturing_action {
+            if state.core.is_dragging_images() {
+                // Other keys must not change what is being dragged.
+                state.last_syskey_handled = msg == WM_SYSKEYDOWN;
+                let op = if vk == 0x1B { DeferredOp::ReleaseMouse } else { DeferredOp::None };
+                (Some(LRESULT(0)), op)
+            } else if let Some(target_action) = state.settings.capturing_action {
                 if vk == 0x1B {
                     state.settings.capturing_action = None;
                     state.invalidate();

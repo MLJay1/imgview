@@ -12,6 +12,7 @@ pub mod config;
 pub mod cr3;
 pub mod dates;
 pub mod decode;
+pub mod drag;
 pub mod duplicates;
 pub mod export;
 pub mod fit;

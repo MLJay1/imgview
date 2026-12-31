@@ -178,6 +178,7 @@ All shortcuts can be changed in Settings (`Ctrl+,`). Right-click for a menu; *Se
 | Find identical files / similar images | `Ctrl+D` / `Ctrl+Shift+D` |
 | Select all but the first of each group found | `Ctrl+Shift+A` |
 | Select in the overview | Click, `Ctrl`/`Shift`+click, `Space`, `Ctrl+A` for all shown images |
+| Move or copy the selection to a folder of the library | Drag it onto the folder in the sidebar; hold `Ctrl` to copy |
 | Move image or selection to a folder | `M` |
 | Rename / Export image or selection | `F2` / `Ctrl+E` |
 | Import from a memory card | `Ctrl+I` |

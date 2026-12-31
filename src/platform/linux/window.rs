@@ -18,6 +18,7 @@ use crate::core::decode::{
     is_raw_extension, DecodedAnimation, DecodeMode, DecodedImage, ImageMeta,
 };
 use crate::core::dates::Days;
+use crate::core::drag::{self, DragStep};
 use crate::core::folder::{first_image_in_folder as first_image_in_folder_core, sort_scanned};
 use crate::core::histogram::compute_histogram;
 use crate::core::metadata::{MetadataEvent, MetadataWorker, RecentSelfWrite};
@@ -241,6 +242,7 @@ struct LinuxState {
     timer_slideshow: Option<Instant>,
     timer_prefetch_promote: Option<Instant>,
     timer_hover_load: Option<Instant>,
+    timer_drag: Option<Instant>,
     timer_filter_rebuild: Option<Instant>,
     occluded: bool,
     should_close: bool,
@@ -1712,6 +1714,13 @@ impl LinuxState {
                 self.scheduler.load_ahead(key, self.decode_generation);
             }
         }
+        if self.timer_drag.is_some_and(|t| now >= t) {
+            let (w, h) = self.renderer.client_size_dip();
+            if self.core.drag_tick(w, h, self.modifiers.control_key()) {
+                self.request_redraw();
+            }
+            self.timer_drag = self.core.is_dragging_images().then(|| now + drag::TICK);
+        }
         if self.timer_prefetch_promote.is_some_and(|t| now >= t) {
             self.timer_prefetch_promote = None;
             if self
@@ -1794,6 +1803,7 @@ impl LinuxState {
             self.timer_slideshow,
             self.timer_prefetch_promote,
             self.timer_hover_load,
+            self.timer_drag,
             self.timer_filter_rebuild,
         ]
         .into_iter()
@@ -2461,7 +2471,7 @@ impl LinuxState {
                 return;
             }
             Some(OverviewHit::Card { index, on_check }) => {
-                ov.ui.click(items, index, ctrl || on_check, shift);
+                c.press_image(index, on_check, ctrl, shift, (x_dip, y_dip));
                 if !on_check && !ctrl && !shift {
                     self.last_left_click = Some((Instant::now(), self.last_mouse_px));
                 }
@@ -2474,6 +2484,25 @@ impl LinuxState {
             Some(OverviewHit::Button(button)) => self.press_overview_button(button),
             None if y_dip < grid.area.bottom && !ctrl && !shift => ov.ui.clear_selection(),
             None => {}
+        }
+        self.request_redraw();
+    }
+
+    /// The mouse was moved with the button down on an image.
+    fn drag_images(&mut self, x_dip: f32, y_dip: f32) {
+        let (client_w_dip, _) = self.renderer.client_size_dip();
+        match self.core.drag_moved(client_w_dip, (x_dip, y_dip)) {
+            DragStep::Nothing => return,
+            DragStep::Redraw => {}
+            DragStep::Begin => match self.overview_targets() {
+                Some(paths) => {
+                    self.core.start_drag(paths);
+                    self.timer_drag = Some(Instant::now() + drag::TICK);
+                }
+                None => {
+                    self.core.cancel_drag();
+                }
+            },
         }
         self.request_redraw();
     }
@@ -2927,6 +2956,7 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
             timer_slideshow: None,
             timer_prefetch_promote: None,
             timer_hover_load: None,
+            timer_drag: None,
             timer_filter_rebuild: None,
             occluded: false,
             should_close: false,
@@ -3224,6 +3254,7 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
             WindowEvent::Focused(true) => st.core.check_library_for_changes(),
             WindowEvent::Focused(false) => {
                 st.dragging = false;
+                st.core.cancel_drag();
                 st.gallery_drag = None;
                 st.gallery_state.scrollbar_dragging = false;
                 st.core.settings_cancel_drag();
@@ -3286,6 +3317,14 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                     // Other keys must not change what is behind the open menu.
                     if code == KeyCode::Escape {
                         st.popup_menu = None;
+                        st.request_redraw();
+                    }
+                    return;
+                }
+                if st.core.is_dragging_images() {
+                    // Other keys must not change what is being dragged.
+                    if code == KeyCode::Escape {
+                        st.core.cancel_drag();
                         st.request_redraw();
                     }
                     return;
@@ -3399,6 +3438,11 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                     if st.core.settings_mouse_move(cw_dip, ch_dip, x_dip, y_dip) {
                         st.request_redraw();
                     }
+                    return;
+                }
+
+                if st.core.drag.is_some() {
+                    st.drag_images(x_dip, y_dip);
                     return;
                 }
 
@@ -3559,7 +3603,11 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                         }
                     }
                     (MouseButton::Right, ElementState::Released) => {
-                        if st.settings.open || st.dragging || st.gallery_drag.is_some() {
+                        if st.settings.open
+                            || st.dragging
+                            || st.gallery_drag.is_some()
+                            || st.core.drag.is_some()
+                        {
                             return;
                         }
                         if st.overview.is_some() {
@@ -3712,6 +3760,11 @@ impl ApplicationHandler<AppUserEvent> for LinuxApp {
                         }
                         st.last_left_click = Some((now, st.last_mouse_px));
                         st.dragging = true;
+                    }
+                    (MouseButton::Left, ElementState::Released) if st.core.drag.is_some() => {
+                        let copy = st.modifiers.control_key();
+                        let outcome = st.core.drop_images(cw_dip, ch_dip, copy);
+                        st.apply_popup_outcome(outcome);
                     }
                     (MouseButton::Left, ElementState::Released) => {
                         st.dragging = false;

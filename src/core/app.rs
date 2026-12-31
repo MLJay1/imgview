@@ -11,6 +11,7 @@ use crate::core::cache::{CacheKey, DecodedRamCache, DEFAULT_RAM_CACHE_BYTES};
 use crate::core::canvas::{CanvasCamera, ViewTransform, ViewportRect};
 use crate::core::compare::{CompareState, LABEL_H};
 use crate::core::config::{Action, AppConfig, EscapeKey, KeyChord, ShowVideos, StartView};
+use crate::core::drag::PhotoDrag;
 use crate::core::decode::{
     has_fast_scrub_preview, is_cr3_extension, is_raw_extension, DecodedAnimation, DecodeMode, ImageMeta,
 };
@@ -323,6 +324,7 @@ pub struct AppCore {
     pub grid_is_home: bool,
     /// Replaces the folder as the source of images while it is open.
     pub library: Option<Box<LibraryCore>>,
+    pub(crate) drag: Option<PhotoDrag>,
     /// Waits until changed ratings are saved before starting a batch file operation.
     pub pending_file_op: Option<Box<FileOp>>,
     /// Images with an edit that couldn't be saved, until their metadata is read again.
@@ -418,6 +420,7 @@ impl AppCore {
             library: None,
             pending_file_op: None,
             failed_writes: HashSet::new(),
+            drag: None,
             last_transfer_dir: None,
             last_export_dir: None,
         }
@@ -797,6 +800,7 @@ impl AppCore {
             panels.extend(self.settings_view(client_w_dip, client_h_dip).panels);
         }
         panels.extend(self.toast_panel(client_w_dip, client_h_dip));
+        panels.extend(self.drag_panel(client_w_dip, client_h_dip));
         panels
     }
 
